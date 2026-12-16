@@ -1,6 +1,7 @@
 /* $Id: UIMachineViewFullscreen.cpp 111747 2025-11-14 16:43:28Z klaus.espenlaub@oracle.com $ */
 /** @file
  * VBox Qt GUI - UIMachineViewFullscreen class implementation.
+ * Modified 2026-12-16 in this fork to backport Roberto Nibali's macOS resize change (upstream PR 746).
  */
 
 /*
@@ -77,6 +78,10 @@ bool UIMachineViewFullscreen::eventFilter(QObject *pWatched, QEvent *pEvent)
 
                 /* Recalculate maximum guest size: */
                 setMaximumGuestSize();
+#ifdef VBOX_WS_MAC
+                if (m_fGuestAutoresizeEnabled && uimachine()->isGuestSupportsGraphics())
+                    sltPerformGuestResize(pResizeEvent->size());
+#endif
 
                 break;
             }
