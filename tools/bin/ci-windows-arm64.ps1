@@ -59,11 +59,8 @@ PATH_TOOL_VCC143ARM64 := $prefix/ci-vc
 PATH_SDK_WINSDK10 := $prefix/ci-kit
 SDK_WINSDK10_VERSION := $sdk
 "@ | Set-Content -Encoding ascii AutoConfig.kmk
-$targets = @('VBoxWddm','VBoxDispD3D','VBoxDX','VBoxNine','VBoxSVGA','VBoxGL','VBoxWddm-inf')
-& kmk.exe -j 3 VBOX_ONLY_ADDITIONS=1 VBOX_WITHOUT_ADDITIONS_ISO=1 VBOX_WITH_TESTCASES= VBOX_WITHOUT_DOCS=1 VBOX_SVN_REV=175245 VBOX_VCC_WERR= @targets
-if ($LASTEXITCODE -ne 0) { throw "kmk failed ($LASTEXITCODE)" }
-$null = New-Item -ItemType Directory -Force build-results
-foreach ($name in 'VBoxWddm.sys','VBoxDispD3D.dll','VBoxDX.dll','VBoxNine.dll','VBoxSVGA.dll','VBoxGL.dll') {
+$options = @('-j', '4', 'VBOX_ONLY_ADDITIONS=1', 'VBOX_WITHOUT_ADDITIONS_ISO=1', 'VBOX_WITH_TESTCASES=', 'VBOX_WITHOUT_DOCS=1', 'VBOX_SVN_REV=175245', 'VBOX_VCC_WERR=')
+function Save-Arm64Binary([string]$name, [string]$dest) {
     $file = Get-ChildItem 'out\win.arm64\release' -Recurse -Filter $name -File | Select-Object -First 1
     if (!$file) { throw "Missing $name" }
     $bytes = [IO.File]::ReadAllBytes($file.FullName)
@@ -71,7 +68,29 @@ foreach ($name in 'VBoxWddm.sys','VBoxDispD3D.dll','VBoxDX.dll','VBoxNine.dll','
     if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0xaa64) {
         throw "Expected ARM64 PE for $name"
     }
-    Copy-Item $file.FullName build-results
+    Copy-Item $file.FullName $dest
+}
+
+# Build the modified driver targets first. Keep their output separate from a complete package.
+& kmk.exe @options VBoxWddm VBoxDispD3D VBoxDX VBoxWddm-inf
+if ($LASTEXITCODE -ne 0) { throw "WDDM build failed ($LASTEXITCODE)" }
+$null = New-Item -ItemType Directory -Force verified-components
+foreach ($name in 'VBoxWddm.sys','VBoxDispD3D.dll','VBoxDX.dll') {
+    Save-Arm64Binary $name 'verified-components'
+}
+Get-FileHash verified-components\* -Algorithm SHA256
+& python.exe -m pip install --disable-pip-version-check Mako==1.3.10 PyYAML==6.0.2 packaging==24.2
+if ($LASTEXITCODE -ne 0) { throw 'Mesa Python dependencies failed' }
+if (!(Get-Command win_bison.exe -ErrorAction SilentlyContinue)) {
+    & choco install winflexbison3 --yes --no-progress
+    if ($LASTEXITCODE -ne 0) { throw 'WinFlexBison installation failed' }
+}
+& kmk.exe @options TOOL_BISON_YACC=win_bison.exe TOOL_FLEX_LEX=win_flex.exe VBoxNine VBoxSVGA VBoxGL
+if ($LASTEXITCODE -ne 0) { throw "Mesa build failed ($LASTEXITCODE)" }
+$null = New-Item -ItemType Directory -Force build-results
+Copy-Item verified-components\* build-results
+foreach ($name in 'VBoxNine.dll','VBoxSVGA.dll','VBoxGL.dll') {
+    Save-Arm64Binary $name 'build-results'
 }
 $inf = Get-ChildItem 'out\win.arm64\release' -Recurse -Filter VBoxWddm.inf -File | Select-Object -First 1
 if (!$inf) { throw 'Missing generated VBoxWddm.inf' }
