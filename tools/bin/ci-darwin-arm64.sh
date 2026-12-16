@@ -14,8 +14,10 @@ xcrun --sdk macosx --find metal
 xcrun --sdk macosx --find metallib
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 bin=$(dirname "$(xcrun --find clang)")
-brew install nasm pkgconf llvm@15 qtbase qttools qtsvg qt5compat
+brew install nasm pkgconf llvm@15 zstd qtbase qttools qtsvg qt5compat
 llvm=$(brew --prefix llvm@15)
+zstd=$(brew --prefix zstd)/lib/libzstd.a
+[[ -f $zstd ]]
 [[ $("$llvm/bin/llvm-config" --version) == 15.* ]]
 qt=$(brew --prefix)
 if [[ ! -e "$qt/lib/QtCore.framework/QtCore" ]]; then qt=$(brew --prefix qtbase); fi
@@ -30,10 +32,15 @@ opts=(KBUILD_TYPE=release VBOX_WITHOUT_ADDITIONS=1 VBOX_WITH_TESTCASES= VBOX_WIT
       VBOX_DEF_MACOSX_VERSION_MIN=14.5 PATH_SDK_MACOSX110="$sdk" PATH_SDK_MACOSX145="$sdk"
       PATH_TOOL_VBoxXClangMacho="$bin" TOOL_VBoxXClangMacho_AR="$bin/ar"
       TOOL_VBoxXClangMacho_STRIP="$bin/strip" PATH_TOOL_QT6_BIN="$tools" PATH_TOOL_QT6_LIBEXEC="$tools"
-      VBOX_LLVM_PATH="$llvm" VBOX_GCC_WERR=)
+      VBOX_LLVM_PATH="$llvm" "VBoxDxMt_LIBS.darwin=$zstd $sdk/usr/lib/libz.tbd $sdk/usr/lib/libncurses.tbd" VBOX_GCC_WERR=)
 kmk -j3 "${opts[@]}" VBoxDxMt
-kmk -j3 "${opts[@]}"
 app=out/darwin.arm64/release/dist/VirtualBox.app
+lipo -verify_arch arm64 "$app/Contents/MacOS/VBoxDxMt.dylib"
+mkdir -p verified-components
+cp "$app/Contents/MacOS/VBoxDxMt.dylib" verified-components/
+otool -L verified-components/VBoxDxMt.dylib
+shasum -a 256 verified-components/VBoxDxMt.dylib
+kmk -j3 "${opts[@]}"
 for file in VirtualBox VBoxManage VBoxDxMt.dylib; do
     lipo -verify_arch arm64 "$app/Contents/MacOS/$file"
 done
