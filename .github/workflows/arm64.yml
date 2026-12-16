@@ -11,7 +11,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        # Limit runner usage for platform-specific CI fixes. Default to both.
+        os: ${{ fromJSON(startsWith(github.event.head_commit.message, 'CI(win) ') && '["windows-2022"]' || startsWith(github.event.head_commit.message, 'CI(mac) ') && '["macos-15"]' || '["macos-15","windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
