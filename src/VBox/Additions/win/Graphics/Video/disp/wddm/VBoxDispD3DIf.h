@@ -22,6 +22,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <https://www.gnu.org/licenses>.
  *
+ * Modified 2026-12-16: Report display-only formats for legacy DirectDraw queries.
+ *
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
@@ -67,6 +69,7 @@ typedef struct VBOXWDDMDISP_D3D
 #endif
 } VBOXWDDMDISP_D3D;
 
+void VBoxDispD3DInitDDrawFormats(PVBOXWDDMDISP_FORMATS pFormats);
 void VBoxDispD3DGlobalInit(void);
 void VBoxDispD3DGlobalTerm(void);
 HRESULT VBoxDispD3DGlobalOpen(PVBOXWDDMDISP_D3D pD3D, PVBOXWDDMDISP_FORMATS pFormats, VBOXWDDM_QAI const *pAdapterInfo);
