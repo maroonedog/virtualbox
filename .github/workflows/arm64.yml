@@ -27,6 +27,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./tools/bin/ci-windows-arm64.ps1
+      - name: Preserve verified graphics components if the full build fails
+        if: failure() && hashFiles('verified-components/*') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VirtualBox-7.2.22-${{ runner.os }}-arm64-components-only
+          path: verified-components/*
+          retention-days: 7
+          if-no-files-found: error
       - name: Collect build output
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
