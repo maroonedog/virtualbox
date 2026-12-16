@@ -55,6 +55,10 @@ def bundle(app):
         path = contents / "MacOS" / sub
         if path.is_dir():
             shutil.rmtree(path)
+    # Qt's default plugin directory is Contents/PlugIns (case sensitive).
+    plugins = contents / "plugins"
+    if plugins.exists():
+        plugins.rename(contents / "PlugIns")
     # Give the helper a private main executable so signing it does not
     # mutate the parent's MacOS directory through the build-time symlink.
     helper = contents / "Resources/vmstarter.app/Contents/MacOS"
@@ -77,7 +81,8 @@ def bundle(app):
                 continue
             if kind == "LC_ID_DYLIB":
                 if old.startswith("/"):
-                    args.extend(["-id", "@rpath/" + str(path.relative_to(frameworks))])
+                    args.extend(["-id", "@rpath/" + (str(path.relative_to(frameworks))
+                                                  if frameworks in path.parents else path.name)])
                 continue
             if old.startswith(("@loader_path/", "@executable_path/")):
                 continue
