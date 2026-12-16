@@ -6,6 +6,8 @@
 /*
  * Copyright (C) 2011-2025 Oracle and/or its affiliates.
  *
+ * Modified 2026-12-16: Release adapter info on a miniport version mismatch.
+ *
  * This file is part of VirtualBox base platform packages, as
  * available from https://www.virtualbox.org.
  *
@@ -96,6 +98,7 @@ static HRESULT vboxDispQueryAdapterInfo(D3DDDIARG_OPENADAPTER const *pOpenData, 
     {
         LOGREL_EXACT((__FUNCTION__": miniport version mismatch, expected (%d), but was (%d)\n",
                       VBOXVIDEOIF_VERSION, pAdapterInfo->u32Version));
+        RTMemFree(pAdapterInfo);
         hr = E_FAIL;
     }
 
