@@ -18,6 +18,23 @@ if (!$sdk) { throw 'ARM64 WDK and matching SDK required' }
 Write-Host "MSVC $ver   SDK/WDK $sdk"
 $null = New-Item -ItemType Junction -Path "$root\ci-vc" -Target $vc
 $null = New-Item -ItemType Junction -Path "$root\ci-kit" -Target $kit
+# An x64 assembler is required for the host-side build tools even on Arm targets.
+$nasm = "$env:ProgramFiles\NASM"
+if (!(Test-Path "$nasm\nasm.exe") -and !(Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
+    & choco install nasm --yes --no-progress
+    if ($LASTEXITCODE -ne 0) { throw 'NASM installation failed' }
+}
+$env:Path = "$nasm;$env:Path"
+& nasm.exe -v
+& python.exe --version
+$llvm = "$vs\VC\Tools\Llvm"
+if (Test-Path "$llvm\x64\bin\clang.exe") {
+    $null = New-Item -ItemType Junction -Path "$root\ci-llvm" -Target $llvm
+} else {
+    $null = New-Item -ItemType Directory -Path "$root\ci-llvm"
+    $clang = (Get-Command clang.exe).Source
+    $null = New-Item -ItemType Junction -Path "$root\ci-llvm\x64" -Target (Split-Path (Split-Path $clang))
+}
 $env:KBUILD_PATH = "$root\kBuild\kBuild"
 $env:KBUILD_DEVTOOLS = "$root\tools"
 $env:KBUILD_HOST = 'win'
@@ -31,6 +48,10 @@ $prefix = $root.Replace('\','/')
 VBOX_OSE := 1
 VBOX_VCC_TOOL_STEM := VCC143
 VBOX_WITH_NEW_VCC := 1
+VBOX_BLD_PYTHON := python.exe
+DONT_USE_YASM := 1
+TOOL_NASM_AS := nasm.exe
+PATH_TOOL_VCC143-CLANGXX_LLVM := $prefix/ci-llvm
 PATH_TOOL_VCC143 := $prefix/ci-vc
 PATH_TOOL_VCC143X86 := $prefix/ci-vc
 PATH_TOOL_VCC143AMD64 := $prefix/ci-vc
