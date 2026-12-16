@@ -38,11 +38,11 @@ PATH_TOOL_VCC143ARM64 := $prefix/ci-vc
 PATH_SDK_WINSDK10 := $prefix/ci-kit
 SDK_WINSDK10_VERSION := $sdk
 "@ | Set-Content -Encoding ascii AutoConfig.kmk
-$targets = @('VBoxWddm','VBoxDispD3D','VBoxDX','VBoxWddm-inf')
+$targets = @('VBoxWddm','VBoxDispD3D','VBoxDX','VBoxNine','VBoxSVGA','VBoxGL','VBoxWddm-inf')
 & kmk.exe -j 3 VBOX_ONLY_ADDITIONS=1 VBOX_WITHOUT_ADDITIONS_ISO=1 VBOX_WITH_TESTCASES= VBOX_WITHOUT_DOCS=1 VBOX_SVN_REV=175245 VBOX_VCC_WERR= @targets
 if ($LASTEXITCODE -ne 0) { throw "kmk failed ($LASTEXITCODE)" }
 $null = New-Item -ItemType Directory -Force build-results
-foreach ($name in 'VBoxWddm.sys','VBoxDispD3D.dll','VBoxDX.dll') {
+foreach ($name in 'VBoxWddm.sys','VBoxDispD3D.dll','VBoxDX.dll','VBoxNine.dll','VBoxSVGA.dll','VBoxGL.dll') {
     $file = Get-ChildItem 'out\win.arm64\release' -Recurse -Filter $name -File | Select-Object -First 1
     if (!$file) { throw "Missing $name" }
     $bytes = [IO.File]::ReadAllBytes($file.FullName)
