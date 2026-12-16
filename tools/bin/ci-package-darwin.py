@@ -77,6 +77,15 @@ def bundle(app):
         helper.mkdir()
         shutil.copy2(contents / "MacOS/vmstarter", helper / "vmstarter")
 
+    # A nested app cannot seal a symlink pointing outside its own bundle.
+    for link in contents.glob("Resources/*.app/Contents/XPCServices"):
+        if link.is_symlink():
+            link.unlink()
+            shutil.copytree(contents / "XPCServices", link, symlinks=True)
+            for exe in link.glob("*.xpc/Contents/MacOS/VBoxIntNetSwitch"):
+                run("install_name_tool", "-rpath", "@executable_path/../../../../MacOS",
+                    "@executable_path/" + os.path.relpath(mac, exe.parent), exe)
+
     queue = list(binaries(app))
     origins = {}
     while queue:
