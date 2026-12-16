@@ -23,6 +23,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <https://www.gnu.org/licenses>.
  *
+ * Modified 2026-12-16: Correct sorted mode intersection and union.
+ *
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
@@ -242,24 +244,24 @@ static int crSaIntersected(const CR_SORTARRAY *pArray1, const CR_SORTARRAY *pArr
 
 static void crSaIntersect(CR_SORTARRAY *pArray1, const CR_SORTARRAY *pArray2)
 {
+    /* Compact matching entries in place. The write cursor never passes i. */
+    uint32_t cMatches = 0;
     for (uint32_t i = 0, j = 0; i < pArray1->cSize && j < pArray2->cSize; )
     {
         if (pArray1->pElements[i] == pArray2->pElements[j])
         {
+            pArray1->pElements[cMatches++] = pArray1->pElements[i];
             ++i;
             ++j;
         }
         else if (pArray1->pElements[i] < pArray2->pElements[j])
-            crSaDelAt(pArray1, i);
+            ++i;
         else
             ++j;
     }
+    pArray1->cSize = cMatches;
 }
 
-/*
- * @return >= 0 success
- * < 0 - no memory
- *  */
 VBOXSADECL(void) CrSaIntersect(CR_SORTARRAY *pArray1, const CR_SORTARRAY *pArray2)
 {
     crSaIntersect(pArray1, pArray2);
@@ -293,7 +295,7 @@ static int crSaUnited(const CR_SORTARRAY *pArray1, const CR_SORTARRAY *pArray2, 
         }
         else
         {
-            element = pArray1->pElements[j];
+            element = pArray2->pElements[j];
             ++j;
         }
 
