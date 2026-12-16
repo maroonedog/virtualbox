@@ -207,14 +207,15 @@ static DECLCALLBACK(int) drvVMNetUp_FreeBuf(PPDMINETWORKUP pInterface, PPDMSCATT
 
 
 /* Keep the serial dispatch queue responsive.  Some emulated NICs repeat
- * finite waits internally, so use non-blocking probes and at most one
- * brief retry per notification, not a blocking wait per frame. */
+ * finite waits internally. Use non-blocking probes with a shared backoff
+ * budget per notification (1 + 2 + 4 + 8 ms), never per packet. */
 static void drvVMNetReceiveBatch(PDRVVMNET pThis, size_t cbMax, uint64_t cEstimated)
 {
     uint8_t *pbFrame = (uint8_t *)RTMemAlloc(cbMax);
     if (!pbFrame)
         return;
     unsigned const cBudget = (unsigned)RT_MIN(RT_MAX(cEstimated, 1), 32);
+    unsigned cDelayMs = 1;
     for (unsigned i = 0; i < cBudget; ++i)
     {
         struct iovec Io = { pbFrame, cbMax };
@@ -240,11 +241,12 @@ static void drvVMNetReceiveBatch(PDRVVMNET pThis, size_t cbMax, uint64_t cEstima
 
         PPDMINETWORKDOWN pNet = pThis->pIAboveNet;
         int rc = pNet->pfnWaitReceiveAvail(pNet, 0);
-        bool const fRetry = rc == VERR_NET_NO_BUFFER_SPACE || rc == VERR_TIMEOUT;
-        if (fRetry)
+        while (   (rc == VERR_NET_NO_BUFFER_SPACE || rc == VERR_TIMEOUT)
+               && cDelayMs <= 8 && pThis->enmState == VMNETSTATE_RUNNING)
         {
             uint64_t const nsStart = RTTimeNanoTS();
-            RTThreadSleep(1);
+            RTThreadSleep(cDelayMs);
+            cDelayMs *= 2;
             STAM_REL_COUNTER_ADD(&pThis->StatRxWaitNs, RTTimeNanoTS() - nsStart);
             if (pThis->enmState == VMNETSTATE_RUNNING)
                 rc = pNet->pfnWaitReceiveAvail(pNet, 0);
@@ -254,9 +256,10 @@ static void drvVMNetReceiveBatch(PDRVVMNET pThis, size_t cbMax, uint64_t cEstima
         else
             rc = VERR_NET_NO_BUFFER_SPACE;
         if (RT_FAILURE(rc))
+        {
             STAM_REL_COUNTER_INC(&pThis->StatRxDropped);
-        if (fRetry || RT_FAILURE(rc))
             break;
+        }
     }
     RTMemFree(pbFrame);
 }
@@ -483,6 +486,7 @@ static int drvVMNetDetach(PDRVVMNET pThis)
 {
     if (pThis->Interface)
     {
+        ASMAtomicXchgSize(&pThis->enmState, VMNETSTATE_SUSPENDED);
         /* Stop notifications and drain any in-flight batch before releasing the instance. */
         vmnet_interface_set_event_callback(pThis->Interface, VMNET_INTERFACE_PACKETS_AVAILABLE, NULL, NULL);
         dispatch_sync(pThis->InterfaceQueue, ^{});
