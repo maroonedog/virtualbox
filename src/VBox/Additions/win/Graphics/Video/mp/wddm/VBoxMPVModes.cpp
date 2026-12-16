@@ -22,6 +22,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <https://www.gnu.org/licenses>.
  *
+ * Modified 2026-12-16: Keep preferred display modes in sync with supported modes.
+ *
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
@@ -100,6 +102,9 @@ static void vboxWddmVModesInit(VBOXWDDM_VMODES *pModes, uint32_t cTargets)
 static void vboxWddmVModesCleanup(VBOXWDDM_VMODES *pModes)
 {
     VBoxVModesCleanup(&pModes->Modes);
+#ifdef VBOXWDDM_NEW_VIDPN
+    RT_ZERO(pModes->aPreferredModes);
+#endif
     memset(pModes->aTransientResolutions, 0, sizeof (pModes->aTransientResolutions));
     memset(pModes->aPendingRemoveCurResolutions, 0, sizeof (pModes->aPendingRemoveCurResolutions));
 }
@@ -618,7 +623,14 @@ void VBoxWddmVModesQueryPreferred(PVBOXMP_DEVEXT pExt, uint32_t u32Target, RTREC
         return;
     }
 
-    *pResolution = g_VBoxWddmVModes.aPreferredModes[u32Target];
+    /* A transient mode may have disappeared since the preference was set.
+       In that case VidPN must consider the full set of supported modes. */
+    RTRECTSIZE const preferred = g_VBoxWddmVModes.aPreferredModes[u32Target];
+    if (   preferred.cx
+        && CrSaContains(&g_VBoxWddmVModes.Modes.aTargets[u32Target], CR_RSIZE2U64(preferred)))
+        *pResolution = preferred;
+    else
+        RT_ZERO(*pResolution);
 }
 #endif
 
@@ -630,16 +642,24 @@ int VBoxWddmVModesRemove(PVBOXMP_DEVEXT pExt, uint32_t u32Target, const RTRECTSI
 int VBoxWddmVModesAdd(PVBOXMP_DEVEXT pExt, uint32_t u32Target, const RTRECTSIZE *pResolution, BOOLEAN fTrancient, BOOLEAN fPreferred)
 {
 #ifdef VBOXWDDM_NEW_VIDPN
-    if (fPreferred)
+    if (fPreferred && !pResolution->cx)
     {
-        g_VBoxWddmVModes.aPreferredModes[u32Target] = *pResolution;
-        if (pResolution->cx == 0)
-            return VINF_SUCCESS;
+        if (u32Target >= g_VBoxWddmVModes.Modes.cTargets)
+            return VERR_INVALID_PARAMETER;
+        RT_ZERO(g_VBoxWddmVModes.aPreferredModes[u32Target]);
+        return VINF_SUCCESS;
     }
+#endif
+
+    int rc = vboxWddmVModesAdd(pExt, &g_VBoxWddmVModes, u32Target, pResolution, fTrancient);
+#ifdef VBOXWDDM_NEW_VIDPN
+    /* An existing mode is also a valid preference. Keep the old one on failure. */
+    if (fPreferred && RT_SUCCESS(rc))
+        g_VBoxWddmVModes.aPreferredModes[u32Target] = *pResolution;
 #else
     RT_NOREF(fPreferred);
 #endif
-    return vboxWddmVModesAdd(pExt, &g_VBoxWddmVModes, u32Target, pResolution, fTrancient);
+    return rc;
 }
 
 
