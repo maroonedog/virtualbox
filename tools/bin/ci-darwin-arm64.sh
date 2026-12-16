@@ -14,7 +14,8 @@ xcrun --sdk macosx --find metal
 xcrun --sdk macosx --find metallib
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 bin=$(dirname "$(xcrun --find clang)")
-brew install nasm pkgconf llvm@15 zstd qtbase qttools qtsvg qt5compat qtscxml
+brew install nasm pkgconf llvm@15 zstd qtbase qttools qtsvg qt5compat qtscxml docbook
+export XML_CATALOG_FILES="$(brew --prefix)/etc/xml/catalog"
 llvm=$(brew --prefix llvm@15)
 zstd=$(brew --prefix zstd)/lib/libzstd.a
 [[ -f $zstd ]]
@@ -45,10 +46,16 @@ mkdir -p verified-components
 cp "$app/Contents/MacOS/VBoxDxMt.dylib" verified-components/
 otool -L verified-components/VBoxDxMt.dylib
 shasum -a 256 verified-components/VBoxDxMt.dylib
-# Keep compiler diagnostics visible without repeating Qt deprecation notes in the CI log.
-kmk -j3 -k "${opts[@]}" 2>&1 | awk '/warning: .*\[-Wdeprecated-pragma\]/{skip=1; next}
-    /^(kBuild:|kmk:|ld:|clang)|error:|warning:|Undefined symbols|generated\.$/ {skip=0}
-    !skip {print}'
+# Keep the full log off the console. A diagnostic containing non-UTF-8 bytes
+# must not terminate the compiler or change its status.
+if kmk -j4 -k "${opts[@]}" >host-build.log 2>&1; then
+    tail -n 12 host-build.log
+else
+    status=$?
+    LC_ALL=C grep -a -E -C 2 'error[: ]|kmk:|No such file|not found|Undefined symbols|^ld:|^clang' host-build.log || true
+    tail -n 30 host-build.log
+    exit "$status"
+fi
 for file in VirtualBox VBoxManage VBoxDxMt.dylib; do
     lipo "$app/Contents/MacOS/$file" -verify_arch arm64
 done
