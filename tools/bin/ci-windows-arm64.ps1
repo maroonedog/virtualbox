@@ -60,23 +60,25 @@ PATH_SDK_WINSDK10 := $prefix/ci-kit
 SDK_WINSDK10_VERSION := $sdk
 "@ | Set-Content -Encoding ascii AutoConfig.kmk
 $options = @('-j', '4', 'VBOX_ONLY_ADDITIONS=1', 'VBOX_WITHOUT_ADDITIONS_ISO=1', 'VBOX_WITH_TESTCASES=', 'VBOX_WITHOUT_DOCS=1', 'VBOX_SVN_REV=175245', 'VBOX_VCC_WERR=')
-function Save-Arm64Binary([string]$name, [string]$dest) {
-    $file = Get-ChildItem 'out\win.arm64\release' -Recurse -Filter $name -File | Select-Object -First 1
+function Save-DriverBinary([string]$name, [string]$dest, [switch]$Wow64) {
+    $tree = if ($Wow64) { 'amd64' } else { 'arm64' }
+    $machine = if ($Wow64) { 0x14c } else { 0xaa64 }
+    $file = Get-ChildItem "out\win.$tree\release" -Recurse -Filter $name -File | Select-Object -First 1
     if (!$file) { throw "Missing $name" }
     $bytes = [IO.File]::ReadAllBytes($file.FullName)
     $pe = [BitConverter]::ToInt32($bytes,60)
-    if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0xaa64) {
-        throw "Expected ARM64 PE for $name"
+    if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne $machine) {
+        throw ("Expected PE machine 0x{0:x} for {1}" -f $machine, $name)
     }
     Copy-Item $file.FullName $dest
 }
 
 # Build the modified driver targets first. Keep their output separate from a complete package.
-& kmk.exe @options VBoxWddm VBoxDispD3D VBoxDX VBoxWddm-inf
+& kmk.exe @options VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxWddm VBoxDispD3D VBoxDX VBoxWddm-inf
 if ($LASTEXITCODE -ne 0) { throw "WDDM build failed ($LASTEXITCODE)" }
 $null = New-Item -ItemType Directory -Force verified-components
 foreach ($name in 'VBoxWddm.sys','VBoxDispD3D.dll','VBoxDX.dll') {
-    Save-Arm64Binary $name 'verified-components'
+    Save-DriverBinary $name 'verified-components'
 }
 Get-FileHash verified-components\* -Algorithm SHA256
 & python.exe -m pip install --disable-pip-version-check --target "$root\ci-python" Mako==1.3.10 PyYAML==6.0.2 packaging==24.2
@@ -86,16 +88,38 @@ if (!(Get-Command win_bison.exe -ErrorAction SilentlyContinue)) {
     & choco install winflexbison3 --yes --no-progress
     if ($LASTEXITCODE -ne 0) { throw 'WinFlexBison installation failed' }
 }
-# The standalone target depends on this directory before any of its subdirectories.
-$null = New-Item -ItemType Directory -Force 'out\win.arm64\release\obj\VBoxMesaGalliumAuxLib\mesa-24.0.2\src\gallium\auxiliary'
-& kmk.exe @options -k TOOL_BISON_YACC=win_bison.exe TOOL_FLEX_LEX=win_flex.exe VBoxNine VBoxSVGA VBoxGL
+# Reuse the amd64 build's existing WOW64 targets, including the x86 Mesa
+# libraries and DLL name selection. Never stage an amd64 miniport or INF.
+$mesaOptions = @('TOOL_BISON_YACC=win_bison.exe', 'TOOL_FLEX_LEX=win_flex.exe')
+$wowTargets = 'VBoxDispD3D-x86','VBoxDX-x86','VBoxNine-x86','VBoxSVGA-x86','VBoxGL-x86'
+# Both trees generate Mesa sources under the unsuffixed target directory.
+foreach ($arch in 'amd64','arm64') {
+    $null = New-Item -ItemType Directory -Force "out\win.$arch\release\obj\VBoxMesaGalliumAuxLib\mesa-24.0.2\src\gallium\auxiliary"
+}
+& kmk.exe @options @mesaOptions KBUILD_TARGET_ARCH=amd64 @wowTargets
+if ($LASTEXITCODE -ne 0) { throw "WOW64 graphics build failed ($LASTEXITCODE)" }
+foreach ($target in $wowTargets) {
+    Save-DriverBinary "$target.dll" 'verified-components' -Wow64
+}
+& kmk.exe @options @mesaOptions VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxNine VBoxSVGA VBoxGL
 if ($LASTEXITCODE -ne 0) { throw "Mesa build failed ($LASTEXITCODE)" }
 $null = New-Item -ItemType Directory -Force build-results
 Copy-Item verified-components\* build-results
 foreach ($name in 'VBoxNine.dll','VBoxSVGA.dll','VBoxGL.dll') {
-    Save-Arm64Binary $name 'build-results'
+    Save-DriverBinary $name 'build-results'
 }
 $inf = Get-ChildItem 'out\win.arm64\release' -Recurse -Filter VBoxWddm.inf -File | Select-Object -First 1
 if (!$inf) { throw 'Missing generated VBoxWddm.inf' }
 Copy-Item $inf.FullName build-results
+$driverInf = Get-Content build-results\VBoxWddm.inf -Raw
+foreach ($entry in 'NTARM64.6.0','VBoxWDDM.Display_wow64  = 10,SysWow64',
+                    'UserModeDriverNameWow,   %REG_MULTI_SZ%, VBoxDispD3D-x86.dll, VBoxDX-x86.dll, VBoxDX-x86.dll',
+                    'OpenGLDriverNameWoW, %REG_MULTI_SZ%, VBoxGL-x86') {
+    if (!$driverInf.Contains($entry)) { throw "Missing ARM64/WOW64 INF setting: $entry" }
+}
+foreach ($target in $wowTargets) {
+    if (!$driverInf.Contains("$target.dll,,,") -or !$driverInf.Contains("$target.dll = 1")) {
+        throw "Missing copy or source entry for $target"
+    }
+}
 Get-FileHash build-results\* -Algorithm SHA256

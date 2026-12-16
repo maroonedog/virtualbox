@@ -108,6 +108,13 @@ ifdef VBOX_WITH_WDDM
  VBoxWddm-inf_CLEAN.amd64 = $(VBoxWddm-inf_SOURCES.amd64)
  VBoxWddm-inf_BLDDIRS = $(PATH_TARGET)/VBoxWddmCat.dir
 
+ # The standalone Arm64 package can supply the same x86 UMDs as the amd64
+ # build. Only opt in when both sets of binaries are being staged together.
+ if "$(KBUILD_TARGET_ARCH)" == "amd64" || ("$(KBUILD_TARGET_ARCH)" == "arm64" && defined(VBOX_WDDM_ARM64_PACKAGE_X86))
+  VBOXWDDM_EDIT_INF_ARCH_FN_ARG = -e 's/^;wow64  *//' -e '/^;native /d'
+ else
+  VBOXWDDM_EDIT_INF_ARCH_FN_ARG = -e '/^;wow64 /d' -e 's/^;native  *//'
+ endif
  VBOXWDDM_EDIT_INF_DISPD3D_FN_ARG = $(if $(VBOXWDDM_WITH_DISPD3D),-e 's/^;dispd3d  *//', -e '/^;dispd3d /d')
  VBOXWDDM_EDIT_INF_DISPDX_FN_ARG = $(if $(VBOX_WITH_WDDM_DX),-e 's/^;dispdx  *//', -e '/^;dispdx /d')
  VBOXWDDM_EDIT_INF_MESA3D_FN_ARG = $(if $(VBOX_WITH_MESA3D),-e 's/^;mesa3d  *//', -e '/^;mesa3d /d')
@@ -115,7 +122,7 @@ ifdef VBOX_WITH_WDDM
  $(PATH_TARGET)/VBoxWddmCat.dir/VBoxWddm.inf: \
  		$(PATH_SUB_CURRENT)/mp/wddm/VBoxWddm.inf $(MAKEFILE_CURRENT) | $$(dir $$@)
 	$(call MSG_GENERATE,VBoxWddm-inf,$@,$<)
-	$(call VBOX_EDIT_INF_FN,$<,$@ $(VBOXWDDM_EDIT_INF_DISPD3D_FN_ARG) $(VBOXWDDM_EDIT_INF_DISPDX_FN_ARG) $(VBOXWDDM_EDIT_INF_MESA3D_FN_ARG))
+	$(call VBOX_EDIT_INF_FN,$<,$@ $(VBOXWDDM_EDIT_INF_ARCH_FN_ARG) $(VBOXWDDM_EDIT_INF_DISPD3D_FN_ARG) $(VBOXWDDM_EDIT_INF_DISPDX_FN_ARG) $(VBOXWDDM_EDIT_INF_MESA3D_FN_ARG))
 
  if defined(VBOX_SIGNING_MODE) && defined(VBOX_SIGN_ADDITIONS)
   VBoxWddm-inf_SOURCES += \
