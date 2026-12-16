@@ -29,6 +29,7 @@
 #include <QApplication>
 #include <QAction>
 #include <QCheckBox>
+#include <QFileInfo>
 #include <QHeaderView>
 #include <QLabel>
 #include <QMenuBar>
