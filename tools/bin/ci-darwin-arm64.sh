@@ -35,14 +35,14 @@ opts=(KBUILD_TYPE=release VBOX_WITHOUT_ADDITIONS=1 VBOX_WITH_TESTCASES= VBOX_WIT
       VBOX_LLVM_PATH="$llvm" "VBoxDxMt_LIBS.darwin=$zstd $sdk/usr/lib/libz.tbd $sdk/usr/lib/libncurses.tbd" VBOX_GCC_WERR=)
 kmk -j3 "${opts[@]}" VBoxDxMt
 app=out/darwin.arm64/release/dist/VirtualBox.app
-lipo -verify_arch arm64 "$app/Contents/MacOS/VBoxDxMt.dylib"
+lipo "$app/Contents/MacOS/VBoxDxMt.dylib" -verify_arch arm64
 mkdir -p verified-components
 cp "$app/Contents/MacOS/VBoxDxMt.dylib" verified-components/
 otool -L verified-components/VBoxDxMt.dylib
 shasum -a 256 verified-components/VBoxDxMt.dylib
 kmk -j3 "${opts[@]}"
 for file in VirtualBox VBoxManage VBoxDxMt.dylib; do
-    lipo -verify_arch arm64 "$app/Contents/MacOS/$file"
+    lipo "$app/Contents/MacOS/$file" -verify_arch arm64
 done
 mkdir -p build-results
 ditto -c -k --keepParent "$app" build-results/VirtualBox-7.2.22-darwin-arm64.zip
