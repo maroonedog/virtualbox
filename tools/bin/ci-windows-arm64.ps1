@@ -79,13 +79,16 @@ foreach ($name in 'VBoxWddm.sys','VBoxDispD3D.dll','VBoxDX.dll') {
     Save-Arm64Binary $name 'verified-components'
 }
 Get-FileHash verified-components\* -Algorithm SHA256
-& python.exe -m pip install --disable-pip-version-check Mako==1.3.10 PyYAML==6.0.2 packaging==24.2
+& python.exe -m pip install --disable-pip-version-check --target "$root\ci-python" Mako==1.3.10 PyYAML==6.0.2 packaging==24.2
 if ($LASTEXITCODE -ne 0) { throw 'Mesa Python dependencies failed' }
+$env:PYTHONPATH = "$root\ci-python"
 if (!(Get-Command win_bison.exe -ErrorAction SilentlyContinue)) {
     & choco install winflexbison3 --yes --no-progress
     if ($LASTEXITCODE -ne 0) { throw 'WinFlexBison installation failed' }
 }
-& kmk.exe @options TOOL_BISON_YACC=win_bison.exe TOOL_FLEX_LEX=win_flex.exe VBoxNine VBoxSVGA VBoxGL
+# The standalone target depends on this directory before any of its subdirectories.
+$null = New-Item -ItemType Directory -Force 'out\win.arm64\release\obj\VBoxMesaGalliumAuxLib\mesa-24.0.2\src\gallium\auxiliary'
+& kmk.exe @options -k TOOL_BISON_YACC=win_bison.exe TOOL_FLEX_LEX=win_flex.exe VBoxNine VBoxSVGA VBoxGL
 if ($LASTEXITCODE -ne 0) { throw "Mesa build failed ($LASTEXITCODE)" }
 $null = New-Item -ItemType Directory -Force build-results
 Copy-Item verified-components\* build-results
