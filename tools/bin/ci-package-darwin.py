@@ -89,7 +89,12 @@ def bundle(app):
             if old.startswith("@rpath/") and (contents / "MacOS" / Path(old).name).is_file():
                 continue
             if old.startswith("@rpath/"):
-                source = qtbase / old[len("@rpath/"):]
+                rel = old[len("@rpath/"):]
+                candidates = (origins.get(path, path).parent / rel, qtbase / rel,
+                              Path("/opt/homebrew/lib") / rel, frameworks / rel)
+                source = next((p for p in candidates if p.is_file()), None)
+                if not source:
+                    raise RuntimeError(f"Cannot resolve {old} for {path}")
             elif old.startswith("/opt/homebrew/"):
                 source = Path(old)
             else:
@@ -110,7 +115,7 @@ def bundle(app):
                     queue.append(target)
             else:
                 target = frameworks / source.name
-                if origins.setdefault(target, source.resolve()) != source.resolve():
+                if source != target and origins.setdefault(target, source.resolve()) != source.resolve():
                     raise RuntimeError(f"Conflicting dependencies: {target}")
                 if not target.exists():
                     shutil.copy2(source, target)
