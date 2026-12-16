@@ -541,8 +541,7 @@ public:
     if (metal_format.PixelFormat) {
       // All graphics and compute kernels can read or sample a texture with any pixel format.
       outFormatSupport |= D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
-                          D3D11_FORMAT_SUPPORT_SHADER_GATHER | D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD |
-                          D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+                          D3D11_FORMAT_SUPPORT_SHADER_GATHER | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
 
       /* UNCHECKED */
       outFormatSupport |= D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE2D |
@@ -590,7 +589,7 @@ public:
     }
 
     if (any_bit_set(Capability & FormatCapability::MSAA)) {
-      outFormatSupport |= D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+      outFormatSupport |= D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET | D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
     }
 
     if (any_bit_set(Capability & FormatCapability::Write)) {
@@ -875,13 +874,9 @@ public:
       return E_INVALIDARG;
     }
 
-    // MSDN:
-    // FEATURE_LEVEL_11_0 devices are required to support 4x MSAA for all render
-    // target formats, and 8x MSAA for all render target formats except
-    // R32G32B32A32 formats.
-
-    // seems some pixel format doesn't support MSAA
-    // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
+    // Metal reports sample counts per device. A format such as BC1 can still be single-sample only.
+    if (SampleCount > 1 && !any_bit_set(GetMTLPixelFormatCapability(desc.PixelFormat) & FormatCapability::MSAA))
+      return S_OK;
 
     if (GetMTLDevice().supportsTextureSampleCount(SampleCount)) {
       *pNumQualityLevels = 1; // always 1: in metal there is no concept of
