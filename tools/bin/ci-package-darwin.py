@@ -55,6 +55,16 @@ def bundle(app):
         path = contents / "MacOS" / sub
         if path.is_dir():
             shutil.rmtree(path)
+    # Only code belongs under MacOS. Keep VirtualBox's runtime paths via
+    # in-bundle symlinks to resources sealed by the outer signature.
+    mac = contents / "MacOS"
+    for item in (mac / "nls", mac / "UnattendedTemplates", mac / ".autoreg",
+                 *mac.glob("*.fd"), *mac.glob("components/*.xpt")):
+        if item.exists():
+            dest = contents / "Resources/VBoxData" / item.relative_to(mac)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            item.rename(dest)
+            item.symlink_to(os.path.relpath(dest, item.parent))
     # Qt's default plugin directory is Contents/PlugIns (case sensitive).
     plugins = contents / "plugins"
     if plugins.exists():
@@ -132,10 +142,18 @@ def bundle(app):
 def sign(app, work):
     entitlements = work / "hypervisor.plist"
     entitlements.write_bytes(plistlib.dumps({"com.apple.security.hypervisor": True}))
-    targets = list(binaries(app))
-    targets.extend(p for p in app.rglob("*") if p.suffix in (".app", ".framework", ".xpc")
-                   and p.is_dir() and not p.is_symlink())
-    targets.append(app)
+    # codesign treats the main executable as the whole bundle. Sign it
+    # only after every subordinate code object has its final signature.
+    bundles = [app] + [p for p in app.rglob("*") if p.suffix in (".app", ".framework", ".xpc")
+                       and p.is_dir() and not p.is_symlink()]
+    mains = set()
+    for root in bundles:
+        if root.suffix == ".framework":
+            mains.add(root / "Versions/A" / root.stem)
+        else:
+            info = plistlib.loads((root / "Contents/Info.plist").read_bytes())
+            mains.add(root / "Contents/MacOS" / info["CFBundleExecutable"])
+    targets = bundles + [p for p in binaries(app) if p not in mains]
     for path in sorted(targets, key=lambda p: len(p.parts), reverse=True):
         flags = []
         if path.stem in ("VirtualBoxVM", "VBoxHeadless"):
