@@ -1,0 +1,42 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Compile the host and its Metal backend in a fresh VirtualBox 7.2.22 checkout.
+set -eo pipefail
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || { echo 'Requires Apple silicon macOS and Xcode.' >&2; exit 1; }
+[[ -f Config.kmk && -x kBuild/kBuild/bin/darwin.arm64/kmk && ! -e AutoConfig.kmk && ! -e LocalConfig.kmk ]] ||
+    { echo 'Start in a clean checkout including the kBuild submodule.' >&2; exit 1; }
+export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+if [[ -d /Applications/Xcode_16.4.app ]]; then
+    export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+fi
+xcodebuild -version
+xcrun --sdk macosx --find metal
+xcrun --sdk macosx --find metallib
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+bin=$(dirname "$(xcrun --find clang)")
+brew install nasm pkgconf llvm@15 qtbase qttools qtsvg qt5compat
+llvm=$(brew --prefix llvm@15)
+[[ $("$llvm/bin/llvm-config" --version) == 15.* ]]
+qt=$(brew --prefix)
+if [[ ! -e "$qt/lib/QtCore.framework/QtCore" ]]; then qt=$(brew --prefix qtbase); fi
+tools=$(dirname "$(find -L "$(brew --prefix qtbase)" -type f -name moc -print -quit)")
+[[ -x $tools/moc && -x $tools/rcc && -x $tools/uic ]]
+export PATH="$PWD/kBuild/kBuild/bin/darwin.arm64:$PATH"
+bash ./configure --build-libjpeg --build-liblzma --build-libtpms --with-kbuild="$PWD/kBuild/kBuild" --with-qt-dir="$qt" \
+    --disable-python --disable-java --disable-docs --disable-dxvk
+source ./env.sh
+opts=(KBUILD_TYPE=release VBOX_WITHOUT_ADDITIONS=1 VBOX_WITH_TESTCASES= VBOX_WITH_VALIDATIONKIT=
+      VBOX_WITHOUT_DOCS=1 VBOX_WITHOUT_ADDITIONS_ISO=1 VBOX_SVN_REV=175245
+      VBOX_DEF_MACOSX_VERSION_MIN=14.5 PATH_SDK_MACOSX110="$sdk" PATH_SDK_MACOSX145="$sdk"
+      PATH_TOOL_VBoxXClangMacho="$bin" TOOL_VBoxXClangMacho_AR="$bin/ar"
+      TOOL_VBoxXClangMacho_STRIP="$bin/strip" PATH_TOOL_QT6_BIN="$tools" PATH_TOOL_QT6_LIBEXEC="$tools"
+      VBOX_LLVM_PATH="$llvm" VBOX_GCC_WERR=)
+kmk -j3 "${opts[@]}" VBoxDxMt
+kmk -j3 "${opts[@]}"
+app=out/darwin.arm64/release/dist/VirtualBox.app
+for file in VirtualBox VBoxManage VBoxDxMt.dylib; do
+    lipo -verify_arch arm64 "$app/Contents/MacOS/$file"
+done
+mkdir -p build-results
+ditto -c -k --keepParent "$app" build-results/VirtualBox-7.2.22-darwin-arm64.zip
+shasum -a 256 build-results/*.zip
