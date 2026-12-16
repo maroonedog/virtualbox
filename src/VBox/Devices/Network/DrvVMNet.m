@@ -42,6 +42,7 @@
 #include <iprt/mem.h>
 #include <iprt/process.h>
 #include <iprt/string.h>
+#include <iprt/thread.h>
 #include <iprt/time.h>
 #include <iprt/uuid.h>
 #include <iprt/path.h>
@@ -113,6 +114,8 @@ typedef struct DRVVMNET
     uint32_t                uMode;
     /** The operational state: suspended or running. */
     VMNETSTATE volatile     enmState;
+    STAMCOUNTER             StatRxDropped;
+    STAMCOUNTER             StatRxWaitNs;
     /** The host interface name for bridge mode. */
     char                    szHostInterface[VMNET_MAX_HOST_INTERFACE_NAME_LENGTH];
     /** The network mask for host mode. */
@@ -203,19 +206,59 @@ static DECLCALLBACK(int) drvVMNetUp_FreeBuf(PPDMINETWORKUP pInterface, PPDMSCATT
 }
 
 
-static int drvVMNetReceive(PDRVVMNET pThis, const uint8_t *pbFrame, uint32_t cbFrame)
+/* Keep the serial dispatch queue responsive.  Some emulated NICs repeat
+ * finite waits internally, so use non-blocking probes and at most one
+ * brief retry per notification, not a blocking wait per frame. */
+static void drvVMNetReceiveBatch(PDRVVMNET pThis, size_t cbMax, uint64_t cEstimated)
 {
-    if (pThis->enmState != VMNETSTATE_RUNNING)
+    uint8_t *pbFrame = (uint8_t *)RTMemAlloc(cbMax);
+    if (!pbFrame)
+        return;
+    unsigned const cBudget = (unsigned)RT_MIN(RT_MAX(cEstimated, 1), 32);
+    for (unsigned i = 0; i < cBudget; ++i)
     {
-        Log(("drvVMNetReceive: Ignoring incoming packet (%d bytes) in suspended state\n", cbFrame));
-        return VINF_SUCCESS;
-    }
+        struct iovec Io = { pbFrame, cbMax };
+        struct vmpktdesc Pkt;
+        Pkt.vm_pkt_iov    = &Io;
+        Pkt.vm_pkt_iovcnt = 1;
+        Pkt.vm_pkt_size   = cbMax;
+        Pkt.vm_flags      = 0;
+        int cPackets = 1;
+        vmnet_return_t const rcRead = vmnet_read(pThis->Interface, &Pkt, &cPackets);
+        if (rcRead != VMNET_SUCCESS)
+        {
+            Log(("VMNet: vmnet_read failed: %d\n", rcRead));
+            break;
+        }
+        if (!cPackets)
+            break;
+        if (pThis->enmState != VMNETSTATE_RUNNING)
+        {
+            STAM_REL_COUNTER_INC(&pThis->StatRxDropped);
+            continue;
+        }
 
-    Log(("drvVMNetReceive: Incoming packet: %RTmac <= %RTmac (%d bytes)\n", pbFrame, pbFrame + 6, cbFrame));
-    Log2(("%.*Rhxd\n", cbFrame, pbFrame));
-    if (pThis->pIAboveNet && pThis->pIAboveNet->pfnReceive)
-        return pThis->pIAboveNet->pfnReceive(pThis->pIAboveNet, pbFrame, cbFrame);
-    return VERR_TRY_AGAIN;
+        PPDMINETWORKDOWN pNet = pThis->pIAboveNet;
+        int rc = pNet->pfnWaitReceiveAvail(pNet, 0);
+        bool const fRetry = rc == VERR_NET_NO_BUFFER_SPACE || rc == VERR_TIMEOUT;
+        if (fRetry)
+        {
+            uint64_t const nsStart = RTTimeNanoTS();
+            RTThreadSleep(1);
+            STAM_REL_COUNTER_ADD(&pThis->StatRxWaitNs, RTTimeNanoTS() - nsStart);
+            if (pThis->enmState == VMNETSTATE_RUNNING)
+                rc = pNet->pfnWaitReceiveAvail(pNet, 0);
+        }
+        if (rc == VINF_SUCCESS && pThis->enmState == VMNETSTATE_RUNNING)
+            rc = pNet->pfnReceive(pNet, pbFrame, Pkt.vm_pkt_size);
+        else
+            rc = VERR_NET_NO_BUFFER_SPACE;
+        if (RT_FAILURE(rc))
+            STAM_REL_COUNTER_INC(&pThis->StatRxDropped);
+        if (fRetry || RT_FAILURE(rc))
+            break;
+    }
+    RTMemFree(pbFrame);
 }
 
 
@@ -426,38 +469,12 @@ static vmnet_return_t drvVMNetAttach(PDRVVMNET pThis)
 
     LogRel(("VMNet: Max packet size is %zu\n", max_packet_size));
 
-    vmnet_interface_set_event_callback(pThis->Interface, VMNET_INTERFACE_PACKETS_AVAILABLE, pThis->InterfaceQueue, ^(interface_event_t event_mask, xpc_object_t  _Nonnull event) {
-        if (event_mask & VMNET_INTERFACE_PACKETS_AVAILABLE)
-        {
-            int rc;
-            struct vmpktdesc packets;
-            struct iovec io;
-            int packet_count = (int)xpc_dictionary_get_uint64(event, vmnet_estimated_packets_available_key);
-            if (packet_count == 1)
-                Log3(("Incoming packets available: %d\n", packet_count));
-            else
-                Log(("WARNING! %d incoming packets available, but we will fetch just one.\n", packet_count));
-            packet_count = 1;
-            io.iov_base = malloc(max_packet_size);
-            io.iov_len = max_packet_size;
-            packets.vm_pkt_iov = &io;
-            packets.vm_pkt_iovcnt = 1;
-            packets.vm_pkt_size = max_packet_size;
-            packets.vm_flags = 0;
-            rc = vmnet_read(pThis->Interface, &packets, &packet_count);
-            if (rc != VMNET_SUCCESS)
-                Log(("Failed to read packets with error code %d\n", rc));
-            else
-            {
-                Log3(("Successfully read %d packets:\n", packet_count));
-                for (int i = 0; i < packet_count; ++i)
-                {
-                    rc = drvVMNetReceive(pThis, io.iov_base, packets.vm_pkt_size);
-                }
-            }
-            free(io.iov_base);
-        }
-    });
+    vmnet_status = vmnet_interface_set_event_callback(pThis->Interface, VMNET_INTERFACE_PACKETS_AVAILABLE, pThis->InterfaceQueue,
+        ^(interface_event_t event_mask, xpc_object_t _Nonnull event) {
+            if (event_mask & VMNET_INTERFACE_PACKETS_AVAILABLE)
+                drvVMNetReceiveBatch(pThis, max_packet_size,
+                                     xpc_dictionary_get_uint64(event, vmnet_estimated_packets_available_key));
+        });
 
     return vmnet_status;
 }
@@ -466,6 +483,9 @@ static int drvVMNetDetach(PDRVVMNET pThis)
 {
     if (pThis->Interface)
     {
+        /* Stop notifications and drain any in-flight batch before releasing the instance. */
+        vmnet_interface_set_event_callback(pThis->Interface, VMNET_INTERFACE_PACKETS_AVAILABLE, NULL, NULL);
+        dispatch_sync(pThis->InterfaceQueue, ^{});
         vmnet_stop_interface(pThis->Interface, pThis->InterfaceQueue, ^(vmnet_return_t status){
             RT_NOREF(status);
             Log(("VMNET interface has been stopped. Status = %d.\n", status));
@@ -645,6 +665,10 @@ static DECLCALLBACK(int) drvVMNetConstruct(PPDMDRVINS pDrvIns, PCFGMNODE pCfg, u
         return VERR_PDM_MISSING_INTERFACE_ABOVE;
     }
 
+    PDMDrvHlpSTAMRegCounterEx(pDrvIns, &pThis->StatRxDropped, "RxDropped", STAMUNIT_COUNT,
+                               "Frames discarded before or during delivery to the NIC");
+    PDMDrvHlpSTAMRegCounterEx(pDrvIns, &pThis->StatRxWaitNs, "RxWaitNs", STAMUNIT_NS,
+                               "Total time backing off for NIC receive space");
     vmnet_return_t status = drvVMNetAttach(pThis);
     if (status != VMNET_SUCCESS)
         return PDMDrvHlpVMSetError(pDrvIns, VERR_INVALID_PARAMETER, RT_SRC_POS,
