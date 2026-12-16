@@ -22,6 +22,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <https://www.gnu.org/licenses>.
  *
+ * Modified 2026-12-16: Report display-only formats for legacy DirectDraw queries.
+ *
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
@@ -119,6 +121,13 @@ static HRESULT vboxDispAdapterInit(D3DDDIARG_OPENADAPTER const *pOpenData, VBOXW
     pAdapter->AdapterInfo = *pAdapterInfo;
     pAdapter->f3D         =    RT_BOOL(pAdapterInfo->u32AdapterCaps & VBOXWDDM_QAI_CAP_3D)
                             && !vboxDispIsDDraw(pOpenData);
+
+    /* A DirectDraw open skips VBoxDispD3DGlobalOpen, including its format
+       initialization. Report display modes without opening a 3D backend. */
+    if (   !pAdapter->f3D
+        && pAdapter->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA
+        && (pAdapterInfo->u32AdapterCaps & VBOXWDDM_QAI_CAP_3D))
+        VBoxDispD3DInitDDrawFormats(&pAdapter->Formats);
 
     *ppAdapter = pAdapter;
     return S_OK;

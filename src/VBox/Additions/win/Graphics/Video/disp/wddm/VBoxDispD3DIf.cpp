@@ -22,6 +22,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <https://www.gnu.org/licenses>.
  *
+ * Modified 2026-12-16: Report display-only formats for legacy DirectDraw queries.
+ *
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
@@ -34,15 +36,18 @@
 #define VBOXWDDM_D3DDDIFORMAT_FROM_FOURCC(_a, _b, _c, _d) \
     ((D3DDDIFORMAT)MAKEFOURCC(_a, _b, _c, _d))
 
-static FORMATOP gVBoxFormatOpsBase[] = {
-    {D3DDDIFMT_X8R8G8B8, FORMATOP_DISPLAYMODE, 0, 0, 0},
-
-    {D3DDDIFMT_R8G8B8, FORMATOP_DISPLAYMODE, 0, 0, 0},
-
-    {D3DDDIFMT_R5G6B5, FORMATOP_DISPLAYMODE, 0, 0, 0},
-
-    {D3DDDIFMT_P8, FORMATOP_DISPLAYMODE, 0, 0, 0},
-};
+void VBoxDispD3DInitDDrawFormats(PVBOXWDDMDISP_FORMATS pFormats)
+{
+    /* Restrict the legacy table to RGB display formats also advertised by
+       gGaFormatOps3D. Do not claim hardware acceleration on this handle. */
+    static const FORMATOP s_aDisplayFormats[] =
+    {
+        {D3DDDIFMT_X8R8G8B8, FORMATOP_DISPLAYMODE, 0, 0, 0},
+        {D3DDDIFMT_R5G6B5,   FORMATOP_DISPLAYMODE, 0, 0, 0}
+    };
+    pFormats->paFormatOps = s_aDisplayFormats;
+    pFormats->cFormatOps  = RT_ELEMENTS(s_aDisplayFormats);
+}
 
 static DDSURFACEDESC gVBoxSurfDescsBase[] = {
         {
