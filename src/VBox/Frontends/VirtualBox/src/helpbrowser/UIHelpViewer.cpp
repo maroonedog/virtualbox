@@ -28,6 +28,7 @@
 /* Qt includes: */
 #include <QApplication>
 #include <QClipboard>
+#include <QFileInfo>
 #include <QtGlobal>
 #include <QtHelp/QHelpEngine>
 #include <QtHelp/QHelpContentWidget>

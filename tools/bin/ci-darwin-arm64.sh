@@ -22,7 +22,8 @@ zstd=$(brew --prefix zstd)/lib/libzstd.a
 qt=$(brew --prefix)
 if [[ ! -e "$qt/lib/QtCore.framework/QtCore" ]]; then qt=$(brew --prefix qtbase); fi
 tools=$(dirname "$(find -L "$(brew --prefix qtbase)" -type f -name moc -print -quit)")
-[[ -x $tools/moc && -x $tools/rcc && -x $tools/uic ]]
+lrelease=$(find -L "$(brew --prefix qttools)" -type f -name lrelease -print -quit)
+[[ -x $tools/moc && -x $tools/rcc && -x $tools/uic && -x $lrelease ]]
 export PATH="$PWD/kBuild/kBuild/bin/darwin.arm64:$PATH"
 bash ./configure --build-libjpeg --build-liblzma --build-libtpms --with-kbuild="$PWD/kBuild/kBuild" --with-qt-dir="$qt" \
     --disable-python --disable-java --disable-docs --disable-dxvk
@@ -32,6 +33,7 @@ opts=(KBUILD_TYPE=release VBOX_WITHOUT_ADDITIONS=1 VBOX_WITH_TESTCASES= VBOX_WIT
       VBOX_DEF_MACOSX_VERSION_MIN=15.0 PATH_SDK_MACOSX110="$sdk" PATH_SDK_MACOSX145="$sdk" PATH_SDK_MACOSX150="$sdk"
       PATH_TOOL_VBoxXClangMacho="$bin" TOOL_VBoxXClangMacho_AR="$bin/ar"
       TOOL_VBoxXClangMacho_STRIP="$bin/strip" PATH_TOOL_QT6_BIN="$tools" PATH_TOOL_QT6_LIBEXEC="$tools"
+      TOOL_QT6_LRC="$lrelease"
       VBOX_LLVM_PATH="$llvm" "VBoxDxMt_LIBS.darwin=$zstd $sdk/usr/lib/libz.tbd $sdk/usr/lib/libncurses.tbd" VBOX_GCC_WERR=)
 if [[ -d "$qt/share/qt/plugins" ]]; then
     opts+=(PATH_SDK_QT6="$qt/share/qt" PATH_SDK_QT6_LIB="$qt/lib" PATH_SDK_QT6_INC="$qt/lib")
@@ -43,7 +45,10 @@ mkdir -p verified-components
 cp "$app/Contents/MacOS/VBoxDxMt.dylib" verified-components/
 otool -L verified-components/VBoxDxMt.dylib
 shasum -a 256 verified-components/VBoxDxMt.dylib
-kmk -j3 -k "${opts[@]}"
+# Keep compiler diagnostics visible without repeating Qt deprecation notes in the CI log.
+kmk -j3 -k "${opts[@]}" 2>&1 | awk '/warning: .*\[-Wdeprecated-pragma\]/{skip=1; next}
+    /^(kBuild:|kmk:|ld:|clang)|error:|warning:|Undefined symbols|generated\.$/ {skip=0}
+    !skip {print}'
 for file in VirtualBox VBoxManage VBoxDxMt.dylib; do
     lipo "$app/Contents/MacOS/$file" -verify_arch arm64
 done
