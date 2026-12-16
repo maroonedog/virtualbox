@@ -4,7 +4,6 @@ on:
     branches: ['build/arm64-7.2.22']
 permissions:
   contents: read
-  actions: read
 jobs:
   build:
     if: github.repository == 'maroonedog/virtualbox'
@@ -18,23 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          submodules: false
+          submodules: true
           persist-credentials: false
           fetch-depth: 1
       - name: Compile macOS ARM64 host and Metal backend
         if: runner.os == 'macOS'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HOMEBREW_NO_AUTO_UPDATE: 1
-        run: |
-          gh run download 49770017991 -n VirtualBox-7.2.22-macOS-arm64-development
-          unset GH_TOKEN
-          zip=VirtualBox-7.2.22-darwin-arm64.zip
-          echo "bc5a2b42a1f5e59aefea70d2bf7ca1d88f7fb6e908c1b14c60c8a87a7ed6adf5  $zip" | shasum -a 256 -c -
-          ditto -x -k "$zip" old
-          brew install qtbase qttools qtsvg qt5compat qtscxml
-          python3 tools/bin/ci-package-darwin.py old/VirtualBox.app build-results/"$zip"
-          shasum -a 256 build-results/*.zip
+        run: bash tools/bin/ci-darwin-arm64.sh
       - name: Cross-compile Windows ARM64 WDDM drivers
         if: runner.os == 'Windows'
         shell: pwsh
