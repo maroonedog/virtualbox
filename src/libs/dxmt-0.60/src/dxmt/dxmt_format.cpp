@@ -23,13 +23,17 @@ constexpr FormatCapability NO_ATOMIC_RESOLVE = static_cast<FormatCapability>(
     FormatCapability::Filter | FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA |
     FormatCapability::Blend | FormatCapability::Sparse
 );
+// Apple family 7 and later can resolve packed 16-bit colors, but cannot shader-write them.
+constexpr FormatCapability APPLE_PACKED_16_CAP =
+    FormatCapability::Filter | FormatCapability::Color | FormatCapability::MSAA | FormatCapability::Resolve |
+    FormatCapability::Blend | FormatCapability::Sparse;
 constexpr FormatCapability APPLE_INT_FORMAT_CAP =
     FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA | FormatCapability::Sparse;
 constexpr FormatCapability NONAPPLE_INT_FORMAT_CAP =
     FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA | FormatCapability::Sparse;
 
 constexpr FormatCapability APPLE_INT_FORMAT_CAP_32 =
-    FormatCapability::Write | FormatCapability::Color | FormatCapability::Sparse | FormatCapability::Atomic;
+    APPLE_INT_FORMAT_CAP | FormatCapability::Atomic;
 
 void
 FormatCapabilityInspector::Inspect(WMT::Device device) {
@@ -53,10 +57,10 @@ FormatCapabilityInspector::Inspect(WMT::Device device) {
     APPEND_CAP(WMTPixelFormatRG8Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
     APPEND_CAP(WMTPixelFormatRG8Sint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
 
-    APPEND_CAP(WMTPixelFormatB5G6R5Unorm, NO_ATOMIC_RESOLVE)
-    APPEND_CAP(WMTPixelFormatA1BGR5Unorm, NO_ATOMIC_RESOLVE)
-    APPEND_CAP(WMTPixelFormatABGR4Unorm, NO_ATOMIC_RESOLVE)
-    APPEND_CAP(WMTPixelFormatBGR5A1Unorm, NO_ATOMIC_RESOLVE)
+    APPEND_CAP(WMTPixelFormatB5G6R5Unorm, APPLE_PACKED_16_CAP)
+    APPEND_CAP(WMTPixelFormatA1BGR5Unorm, APPLE_PACKED_16_CAP)
+    APPEND_CAP(WMTPixelFormatABGR4Unorm, APPLE_PACKED_16_CAP)
+    APPEND_CAP(WMTPixelFormatBGR5A1Unorm, APPLE_PACKED_16_CAP)
 
     APPEND_CAP(WMTPixelFormatR32Uint, APPLE_INT_FORMAT_CAP_32 | TEXTURE_BUFFER_ALL_CAP)
     APPEND_CAP(WMTPixelFormatR32Sint, APPLE_INT_FORMAT_CAP_32 | TEXTURE_BUFFER_ALL_CAP)
@@ -98,14 +102,8 @@ FormatCapabilityInspector::Inspect(WMT::Device device) {
     APPEND_CAP(WMTPixelFormatRGBA16Float, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
 
     // 128-bit
-    APPEND_CAP(
-        WMTPixelFormatRGBA32Uint,
-        FormatCapability::Write | FormatCapability::Color | FormatCapability::Sparse | TEXTURE_BUFFER_ALL_CAP
-    )
-    APPEND_CAP(
-        WMTPixelFormatRGBA32Sint,
-        FormatCapability::Write | FormatCapability::Color | FormatCapability::Sparse | TEXTURE_BUFFER_ALL_CAP
-    )
+    APPEND_CAP(WMTPixelFormatRGBA32Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
+    APPEND_CAP(WMTPixelFormatRGBA32Sint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
     APPEND_CAP(
         WMTPixelFormatRGBA32Float, FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA |
                                          FormatCapability::Sparse | FormatCapability::Blend | TEXTURE_BUFFER_ALL_CAP
