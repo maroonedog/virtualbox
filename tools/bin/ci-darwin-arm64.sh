@@ -59,6 +59,5 @@ fi
 for file in VirtualBox VBoxManage VBoxDxMt.dylib; do
     lipo "$app/Contents/MacOS/$file" -verify_arch arm64
 done
-mkdir -p build-results
-ditto -c -k --keepParent "$app" build-results/VirtualBox-7.2.22-darwin-arm64.zip
+python3 tools/bin/ci-package-darwin.py "$app" build-results/VirtualBox-7.2.22-darwin-arm64.zip
 shasum -a 256 build-results/*.zip
