@@ -1,5 +1,12 @@
 # Oracle VirtualBox
 
+> [!WARNING]
+> **Use this unofficial, experimental fork at your own risk.**
+> This fork includes work on Apple silicon graphics support. Experimental
+> changes may cause display problems, crashes, or data loss. Back up your
+> virtual machines before testing and use a disposable copy whenever possible.
+> No warranty or guarantee of compatibility is provided.
+
 VirtualBox is a general-purpose full virtualization software for x86_64
 hardware (with version 7.1 additionally for macOS/Arm), targeted at laptop,
 desktop, server and embedded use.
