@@ -637,6 +637,10 @@ static NTSTATUS vboxVidPnSourceModeSetFromArray(D3DKMDT_HVIDPNSOURCEMODESET hVid
         const DXGK_VIDPNSOURCEMODESET_INTERFACE *pVidPnModeSetInterface,
         const CR_SORTARRAY *pArray)
 {
+    /* Empty intersections are valid. For non-empty input preserve the first
+       rejection unless Windows accepted at least one of the candidates. */
+    NTSTATUS FirstFailure = STATUS_SUCCESS;
+    bool fAccepted = false;
     for (uint32_t i = 0; i < CrSaGetSize(pArray); ++i)
     {
         RTRECTSIZE size = CR_U642RSIZE(CrSaGetVal(pArray, i));
@@ -660,13 +664,15 @@ static NTSTATUS vboxVidPnSourceModeSetFromArray(D3DKMDT_HVIDPNSOURCEMODESET hVid
                 VBoxVidPnDumpSourceMode("SourceMode: ", pVidPnModeInfo, "\n");
                 NTSTATUS rcNt2 = pVidPnModeSetInterface->pfnReleaseModeInfo(hVidPnModeSet, pVidPnModeInfo);
                 AssertNtStatusSuccess(rcNt2);
-                // Continue adding modes into modeset even if a mode was rejected
+                if (NT_SUCCESS(FirstFailure))
+                    FirstFailure = Status;
                 continue;
             }
+            fAccepted = true;
         }
     }
 
-    return STATUS_SUCCESS;
+    return fAccepted ? STATUS_SUCCESS : FirstFailure;
 }
 
 static NTSTATUS vboxVidPnTargetModeSetToArray(D3DKMDT_HVIDPNTARGETMODESET hVidPnModeSet,
@@ -701,6 +707,10 @@ static NTSTATUS vboxVidPnTargetModeSetFromArray(D3DKMDT_HVIDPNTARGETMODESET hVid
         const DXGK_VIDPNTARGETMODESET_INTERFACE *pVidPnModeSetInterface,
         const CR_SORTARRAY *pArray)
 {
+    /* Empty intersections are valid. For non-empty input preserve the first
+       rejection unless Windows accepted at least one of the candidates. */
+    NTSTATUS FirstFailure = STATUS_SUCCESS;
+    bool fAccepted = false;
     for (uint32_t i = 0; i < CrSaGetSize(pArray); ++i)
     {
         RTRECTSIZE size = CR_U642RSIZE(CrSaGetVal(pArray, i));
@@ -722,12 +732,14 @@ static NTSTATUS vboxVidPnTargetModeSetFromArray(D3DKMDT_HVIDPNTARGETMODESET hVid
             VBoxVidPnDumpTargetMode("TargetMode: ", pVidPnModeInfo, "\n");
             NTSTATUS rcNt2 = pVidPnModeSetInterface->pfnReleaseModeInfo(hVidPnModeSet, pVidPnModeInfo);
             AssertNtStatusSuccess(rcNt2);
-            // Continue adding modes into modeset even if a mode was rejected
+            if (NT_SUCCESS(FirstFailure))
+                FirstFailure = Status;
             continue;
         }
+        fAccepted = true;
     }
 
-    return STATUS_SUCCESS;
+    return fAccepted ? STATUS_SUCCESS : FirstFailure;
 }
 
 static NTSTATUS vboxVidPnMonitorModeSetToArray(D3DKMDT_HMONITORSOURCEMODESET hVidPnModeSet,
@@ -760,8 +772,11 @@ static NTSTATUS vboxVidPnMonitorModeSetToArray(D3DKMDT_HMONITORSOURCEMODESET hVi
 
 static NTSTATUS vboxVidPnMonitorModeSetFromArray(D3DKMDT_HMONITORSOURCEMODESET hVidPnModeSet,
         const DXGK_MONITORSOURCEMODESET_INTERFACE *pVidPnModeSetInterface,
-        const CR_SORTARRAY *pArray)
+        const CR_SORTARRAY *pArray, bool fAccepted = false)
 {
+    /* Empty intersections are valid. For non-empty input preserve the first
+       rejection unless Windows accepted at least one of the candidates. */
+    NTSTATUS FirstFailure = STATUS_SUCCESS;
     for (uint32_t i = 0; i < CrSaGetSize(pArray); ++i)
     {
         RTRECTSIZE size = CR_U642RSIZE(CrSaGetVal(pArray, i));
@@ -782,14 +797,18 @@ static NTSTATUS vboxVidPnMonitorModeSetFromArray(D3DKMDT_HMONITORSOURCEMODESET h
             WARN(("pfnAddMode (%d x %d) failed, Status 0x%x", size.cx, size.cy, Status));
             NTSTATUS rcNt2 = pVidPnModeSetInterface->pfnReleaseModeInfo(hVidPnModeSet, pVidPnModeInfo);
             AssertNtStatusSuccess(rcNt2);
-            // Continue adding modes into modeset even if a mode was rejected
+            if (Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)
+                fAccepted = true;
+            else if (NT_SUCCESS(FirstFailure))
+                FirstFailure = Status;
             continue;
         }
+        fAccepted = true;
 
         LOGF(("mode (%d x %d) added to monitor modeset", size.cx, size.cy));
     }
 
-    return STATUS_SUCCESS;
+    return fAccepted ? STATUS_SUCCESS : FirstFailure;
 }
 
 
@@ -1355,7 +1374,8 @@ static NTSTATUS vboxVidPnCheckMonitorModes(PVBOXMP_DEVEXT pDevExt, uint32_t u32T
 
     LOGF(("Adding %d additional modes to monitor modeset\n", CrSaGetSize(&DiffModes)));
 
-    Status = vboxVidPnMonitorModeSetFromArray(hVidPnModeSet, pVidPnModeSetInterface, &DiffModes);
+    Status = vboxVidPnMonitorModeSetFromArray(hVidPnModeSet, pVidPnModeSetInterface, &DiffModes,
+                                              CrSaGetSize(&DiffModes) < CrSaGetSize(pSupportedModes));
     if (!NT_SUCCESS(Status))
     {
         WARN(("vboxVidPnMonitorModeSetFromArray failed %#x", Status));
@@ -1443,6 +1463,8 @@ NTSTATUS VBoxVidPnRecommendMonitorModes(PVBOXMP_DEVEXT pDevExt, D3DDDI_VIDEO_PRE
 {
     const CR_SORTARRAY *pSupportedModes = VBoxWddmVModesGet(pDevExt, VideoPresentTargetId);
 
+    if (!pSupportedModes)
+        return STATUS_INVALID_PARAMETER;
     NTSTATUS Status = vboxVidPnMonitorModeSetFromArray(hVidPnModeSet, pVidPnModeSetInterface, pSupportedModes);
     if (!NT_SUCCESS(Status))
     {

@@ -67,6 +67,8 @@ namespace VBoxProbe {
      log.AppendLine("adapter="+i+" GetAdapterIdentifier hr="+Hex(result)+
        (result<0 ? "" : " description=["+id.Description+"] driver=["+id.Driver+
        "] display=["+id.DeviceName+"] PCI="+id.VendorId.ToString("X4")+":"+id.DeviceId.ToString("X4")));
+     if(result<0) log.AppendLine("  D3D9 identifier query failed");
+     else if(String.IsNullOrWhiteSpace(id.Description)) log.AppendLine("  D3D9 returned a blank description");
      Mode m;
      int hr=api.GetAdapterDisplayMode(i,out m);
      log.AppendLine("adapter="+i+" desktop="+Hex(hr)+" "+m.Width+"x"+m.Height+" Hz="+m.Hz+" fmt="+m.Format);
@@ -89,21 +91,144 @@ namespace VBoxProbe {
      if(hr>=0) foreach(uint target in new uint[]{22,21,23})
        log.AppendLine("  CheckDeviceType HAL windowed target="+target+" hr="+Hex(api.CheckDeviceType(i,1,m.Format,target,1)));
     }
+    ReportModules(log);
    } finally {Marshal.ReleaseComObject(api);}
   }
-  static void Probe7(StringBuilder log) {
+  // Keep the OS display name separate from the runtime's D3D9 description.
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  struct Display {
+   public int Size;
+   [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string Name;
+   [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string Description;
+   public uint Flags;
+   [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string Id;
+   [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string Key;
+  }
+  [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+  [DllImport("user32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
+  static extern bool EnumDisplayDevicesW(string device, uint index, ref Display display, uint flags);
+  [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+  [DllImport("kernel32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
+  static extern IntPtr GetModuleHandleW(string module);
+  static void ReportModules(StringBuilder log) {
+   foreach(string name in new string[]{"VBoxDispD3D","VBoxNine","VBoxDX","d3d9on12"}) {
+    string dll=name+(IntPtr.Size==4 && name.StartsWith("VBox") ? "-x86" : "")+".dll";
+    if(GetModuleHandleW(dll)!=IntPtr.Zero) log.AppendLine("  loaded during probe: "+dll);
+   }
+  }
+  static void ProbeDisplays(StringBuilder log) {
+   for(uint i=0;;i++) {
+    Display d=new Display();
+    d.Size=Marshal.SizeOf(typeof(Display));
+    if(!EnumDisplayDevicesW(null,i,ref d,0)) break;
+    if((d.Flags & 1)!=0)
+     log.AppendLine("GDI display=["+d.Name+"] description=["+d.Description+"] primary="+((d.Flags & 4)!=0));
+   }
+  }
+  [ComImport, Guid("F5049E77-4861-11D2-A407-00A0C90629A8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface Direct3D7 {
+   [PreserveSig] int EnumDevices(IntPtr callback, IntPtr context);
+  }
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  delegate int DeviceCallback(IntPtr description, IntPtr name, IntPtr caps, IntPtr context);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  delegate int DisplayCallback(IntPtr guid, IntPtr description, IntPtr name, IntPtr context, IntPtr monitor);
+  [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+  [DllImport("ddraw.dll", ExactSpelling=true)]
+  static extern int DirectDrawEnumerateExA(IntPtr callback, IntPtr context, uint flags);
+
+  static void ProbeDrawAdapter(StringBuilder log, IntPtr guid) {
    Guid iid=typeof(DirectDraw7).GUID;
    DirectDraw7 api;
-   int hr=DirectDrawCreateEx(IntPtr.Zero,out api,ref iid,IntPtr.Zero);
+   int hr=DirectDrawCreateEx(guid,out api,ref iid,IntPtr.Zero);
    log.AppendLine("DirectDrawCreateEx="+Hex(hr));
    if(hr<0 || api==null) return;
    try {
-    int count=0;
-    ModeCallback cb=delegate(IntPtr desc,IntPtr ctx){count++;return 1;};
+    int count=0, modes16=0, modes32=0;
+    ModeCallback cb=delegate(IntPtr desc,IntPtr ctx){
+     // SDK DDSURFACEDESC2: ddpfPixelFormat.dwRGBBitCount follows a pointer.
+     int bppOffset=IntPtr.Size==4 ? 84 : 92;
+     if(desc!=IntPtr.Zero && Marshal.ReadInt32(desc)>=bppOffset+4) {
+      count++;
+      int height=Marshal.ReadInt32(desc,8), width=Marshal.ReadInt32(desc,12);
+      int bpp=Marshal.ReadInt32(desc,bppOffset);
+      if(width>0 && width<=2048 && height>=664 && height<=1440) {
+       if(bpp==16) modes16++;
+       if(bpp==32) modes32++;
+      }
+     }
+     return 1;
+    };
     hr=api.EnumDisplayModes(0,IntPtr.Zero,IntPtr.Zero,Marshal.GetFunctionPointerForDelegate(cb));
     GC.KeepAlive(cb);
-    log.AppendLine("DirectDraw7 EnumDisplayModes="+Hex(hr)+" count="+count);
+    log.AppendLine("DirectDraw7 EnumDisplayModes="+Hex(hr)+" count="+count+
+                   " inRange16="+modes16+" inRange32="+modes32);
+    // Record the native HRESULT rather than the CLR's InvalidCastException.
+    IntPtr unknown=Marshal.GetIUnknownForObject(api), pointer=IntPtr.Zero;
+    Guid iid3d=typeof(Direct3D7).GUID;
+    try {
+     int qi=Marshal.QueryInterface(unknown,ref iid3d,out pointer);
+     log.AppendLine("QueryInterface IDirect3D7="+Hex(qi));
+     if(qi<0 || pointer==IntPtr.Zero) return;
+    } finally {
+     if(pointer!=IntPtr.Zero) Marshal.Release(pointer);
+     Marshal.Release(unknown);
+    }
+    Direct3D7 d3d=(Direct3D7)api;
+    int devices=0, hardware=0, hw16=0, hw32=0;
+    DeviceCallback device=delegate(IntPtr description,IntPtr name,IntPtr caps,IntPtr ctx) {
+     if(caps!=IntPtr.Zero) {
+      // SDK D3DDEVICEDESC7: DWORD followed by two 56-byte D3DPRIMCAPS.
+      int flags=Marshal.ReadInt32(caps,0), depth=Marshal.ReadInt32(caps,116);
+      bool hw=(flags & 0x80000)!=0;
+      devices++;
+      if(hw) {
+       hardware++;
+       if((depth & 0x400)!=0) hw16++;
+       if((depth & 0x100)!=0) hw32++;
+      }
+      log.AppendLine("  D3D7 description=["+Marshal.PtrToStringAnsi(description)+"] name=["+
+                     Marshal.PtrToStringAnsi(name)+"] hardware="+hw+" renderDepth="+Hex(depth));
+     }
+     return 1;
+    };
+    int result=d3d.EnumDevices(Marshal.GetFunctionPointerForDelegate(device),IntPtr.Zero);
+    GC.KeepAlive(device);
+    log.AppendLine("IDirect3D7 EnumDevices="+Hex(result)+" count="+devices+" hardware="+hardware+
+                   " hardware16="+hw16+" hardware32="+hw32);
+    ReportModules(log);
    } finally {Marshal.ReleaseComObject(api);}
+  }
+  static void Probe7(StringBuilder log) {
+   // Copy GUIDs while valid. Open the adapters only after enumeration has returned.
+   List<Guid?> adapters=new List<Guid?>();
+   DisplayCallback cb=delegate(IntPtr guid,IntPtr description,IntPtr name,IntPtr context,IntPtr monitor) {
+    Guid? id=guid==IntPtr.Zero ? (Guid?)null : (Guid)Marshal.PtrToStructure(guid,typeof(Guid));
+    adapters.Add(id);
+    log.AppendLine("DirectDraw adapter="+(adapters.Count-1)+" display=["+Marshal.PtrToStringAnsi(name)+
+                   "] description=["+Marshal.PtrToStringAnsi(description)+"]");
+    return 1;
+   };
+   int hr=DirectDrawEnumerateExA(Marshal.GetFunctionPointerForDelegate(cb),IntPtr.Zero,7);
+   GC.KeepAlive(cb);
+   log.AppendLine("DirectDrawEnumerateExA flags=7 hr="+Hex(hr)+" count="+adapters.Count);
+   if(hr<0 || adapters.Count==0) {
+    log.AppendLine("Independent primary display check");
+    ProbeDrawAdapter(log,IntPtr.Zero);
+    return;
+   }
+   for(int i=0;i<adapters.Count;i++) {
+    log.AppendLine("DirectDraw adapter="+i);
+    IntPtr p=IntPtr.Zero;
+    try {
+     if(adapters[i].HasValue) {
+      p=Marshal.AllocHGlobal(16);
+      Marshal.StructureToPtr(adapters[i].Value,p,false);
+     }
+     ProbeDrawAdapter(log,p);
+    } catch(Exception e) {log.AppendLine("DirectDraw adapter error: "+e.Message);}
+    finally {if(p!=IntPtr.Zero) Marshal.FreeHGlobal(p);}
+   }
   }
   public static string Run(bool directDraw) {
    StringBuilder log=new StringBuilder();
@@ -111,6 +236,7 @@ namespace VBoxProbe {
      try { Probe7(log); } catch(Exception e) { log.AppendLine("DDraw7 "+e.Message); }
    } else {
      log.AppendLine("Process bits="+(IntPtr.Size*8)+" arch="+Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE"));
+     try { ProbeDisplays(log); } catch(Exception e) { log.AppendLine("GDI "+e.Message); }
      try { Probe9(log); } catch(Exception e) { log.AppendLine("D3D9 "+e.Message); }
    }
    return log.ToString();

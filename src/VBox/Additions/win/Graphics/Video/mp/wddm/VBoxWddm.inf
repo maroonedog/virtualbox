@@ -73,6 +73,10 @@ VBoxWddm.sys
 ;wow64 ;mesa3d VBoxGL-x86.dll,,,0x00004000       ; COPYFLG_IN_USE_TRY_RENAME
 
 [VBoxWDDM_SoftwareDeviceSettings]
+; Publish the virtual display identity on the adapter software key (also on ARM64).
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, %VBoxWDDM.SvcDesc%
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "VirtualBox Graphics Adapter"
+HKR,, HardwareInformation.DacType, %REG_SZ%, "Virtual"
 ;native ;d3donly ;dispd3d HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, VBoxDispD3D
 ;wow64 ;d3donly ;dispd3d HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, VBoxDispD3D, VBoxDispD3D-x86
 ;d3donly ;dispd3d HKR,, UserModeDriverName,      %REG_MULTI_SZ%, VBoxDispD3D.dll

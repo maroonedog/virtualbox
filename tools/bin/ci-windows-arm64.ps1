@@ -27,6 +27,10 @@ if (!(Test-Path "$nasm\nasm.exe") -and !(Get-Command nasm.exe -ErrorAction Silen
 $env:Path = "$nasm;$env:Path"
 & nasm.exe -v
 & python.exe --version
+# Run host-side fault injection before the cross-build without changing its environment.
+$vcvars = "$vs\VC\Auxiliary\Build\vcvars64.bat"
+& cmd.exe /d /s /c "call ""$vcvars"" >nul && python.exe src\VBox\Additions\win\Graphics\Video\mp\wddm\testcase\tstModeRejection.py"
+if ($LASTEXITCODE) { throw 'WDDM mode registration tests failed' }
 $llvm = "$vs\VC\Tools\Llvm"
 if (Test-Path "$llvm\x64\bin\clang.exe") {
     $null = New-Item -ItemType Junction -Path "$root\ci-llvm" -Target $llvm
@@ -118,7 +122,10 @@ foreach ($key in 'InstalledDisplayDrivers','UserModeDriverName','UserModeDriverN
         throw "Expected a single INF registration for $key"
     }
 }
-foreach ($entry in 'NTARM64.6.0','VBoxWDDM.Display_wow64  = 10,SysWow64',
+foreach ($entry in 'HardwareInformation.AdapterString, %REG_SZ%, %VBoxWDDM.SvcDesc%',
+                    'HardwareInformation.ChipType, %REG_SZ%, "VirtualBox Graphics Adapter"',
+                    'HardwareInformation.DacType, %REG_SZ%, "Virtual"',
+                    'NTARM64.6.0','VBoxWDDM.Display_wow64  = 10,SysWow64',
                     'InstalledDisplayDrivers, %REG_MULTI_SZ%, VBoxDispD3D, VBoxDX, VBoxDispD3D-x86, VBoxDX-x86',
                     'UserModeDriverNameWow,   %REG_MULTI_SZ%, VBoxDispD3D-x86.dll, VBoxDX-x86.dll, VBoxDX-x86.dll',
                     'OpenGLDriverNameWoW, %REG_MULTI_SZ%, VBoxGL-x86') {
