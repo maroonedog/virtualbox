@@ -167,6 +167,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       so_layouts;
   dxmt::mutex mutex_so_;
 
+  // Cached PSOs retain Com pointers to shader tasks owned by this map.
+  std::unordered_map<Sha1Hash, std::unique_ptr<CachedSM50Shader>> shaders_;
+  std::shared_mutex mutex_shares;
+
   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC,
                      Com<IMTLCompiledGraphicsPipeline>>
       pipelines_;
@@ -181,9 +185,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                      Com<IMTLCompiledGeometryPipeline>>
       pipelines_gs_;
   dxmt::mutex mutex_gs_;
-
-  std::unordered_map<Sha1Hash, std::unique_ptr<CachedSM50Shader>> shaders_;
-  std::shared_mutex mutex_shares;
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
                                            void **ppvObject) final {

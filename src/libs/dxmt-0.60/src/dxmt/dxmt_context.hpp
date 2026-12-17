@@ -12,6 +12,8 @@
 #include "rc/util_rc_ptr.hpp"
 #include "airconv_public.h"
 #include <cassert>
+#include <functional>
+#include <list>
 
 #define DXMT_IMPLEMENT_ME __builtin_unreachable();
 #define DXMT_UNREACHABLE __builtin_unreachable();
@@ -110,6 +112,9 @@ struct GSDispatchArgumentsMarshal {
 struct RenderEncoderData : EncoderData {
   WMTRenderPassInfo info;
   std::vector<GSDispatchArgumentsMarshal> gs_arg_marshal_tasks;
+  // Only uncached PSOs need a fixup. Splice with the pass when its command
+  // chain is merged, without moving individual commands or callbacks.
+  std::list<std::function<void()>> pending_pipelines;
   wmtcmd_render_nop cmd_head;
   wmtcmd_base *cmd_tail;
   wmtcmd_render_nop pretess_cmd_head;

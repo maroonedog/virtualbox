@@ -738,6 +738,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         data->info.visibility_buffer = visibility_readback->visibility_result_heap;
       }
       auto gpu_buffer_ = data->allocated_argbuf;
+      // CPU argument encoding and pass optimization can overlap compilation.
+      // Finish patching the command chain before Metal sees any of this pass.
+      for (auto &resolve : data->pending_pipelines)
+        resolve();
       auto encoder = cmdbuf.renderCommandEncoder(data->info);
       encoder.setVertexBuffer(gpu_buffer_, 0, 16);
       encoder.setVertexBuffer(gpu_buffer_, 0, 29);
@@ -1036,6 +1040,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         r0->pretess_cmd_head.next.set(nullptr);
         r0->pretess_cmd_tail = (wmtcmd_base *)&r0->pretess_cmd_head;
       }
+      r1->pending_pipelines.splice(r1->pending_pipelines.begin(), r0->pending_pipelines);
       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
       r1->use_geometry = r0->use_geometry || r1->use_geometry;
       std::move(

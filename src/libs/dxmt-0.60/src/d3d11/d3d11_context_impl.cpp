@@ -4296,13 +4296,7 @@ public:
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_geometry = 1;
-      MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState)
-        return;
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-      cmd.type = WMTRenderCommandSetPSO;
-      cmd.pso = GraphicsPipeline.PipelineState;
+      EncodeRenderPipeline(enc, pso);
     });
 
     cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
@@ -4325,6 +4319,32 @@ public:
   Assume we have all things needed to build PSO
   If the current encoder is not a render encoder, switch to it.
   */
+  // Ordinary and geometry draws don't need the compiled PSO to encode
+  // arguments. Tessellation still needs its patch metadata immediately.
+  template <typename Pipeline>
+  static void
+  EncodeRenderPipeline(ArgumentEncodingContext &enc, const Com<Pipeline> &pso) {
+    auto resolve = [](Pipeline *pipeline, wmtcmd_render_setpso &cmd) {
+      MTL_COMPILED_GRAPHICS_PIPELINE result{};
+      pipeline->GetPipeline(&result);
+      if (result.PipelineState) {
+        cmd.pso = result.PipelineState;
+        cmd.type = WMTRenderCommandSetPSO;
+      }
+    };
+
+    // Reserve the original position, including on failure (a no-op). Commands
+    // live in the encoding heap until flush, even when passes are merged.
+    auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+    cmd.type = WMTRenderCommandNop;
+    if (pso->IsReady()) {
+      resolve(pso.ptr(), cmd);
+    } else {
+      enc.currentRenderEncoder()->pending_pipelines.emplace_back(
+          [pso, slot = &cmd, resolve] { resolve(pso.ptr(), *slot); });
+    }
+  }
+
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeCurrentRenderPipeline() {
@@ -4357,13 +4377,7 @@ public:
 
     device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
-      MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState)
-        return;
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-      cmd.type = WMTRenderCommandSetPSO;
-      cmd.pso = GraphicsPipeline.PipelineState;
+      EncodeRenderPipeline(enc, pso);
     });
 
     cmdbuf_state = CommandBufferState::RenderPipelineReady;

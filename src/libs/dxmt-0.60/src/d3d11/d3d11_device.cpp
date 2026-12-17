@@ -1132,13 +1132,7 @@ private:
   MTLD3D11Inspection m_features;
   FormatCapabilityInspector format_inspector;
 
-  task_scheduler<IMTLThreadpoolWork*> scheduler_;
-
   bool is_traced_;
-
-  std::unordered_map<ManagedShader, Com<IMTLCompiledComputePipeline>>
-      pipelines_cs_;
-  dxmt::mutex mutex_cs_;
 
   StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState> sampler_states;
   StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>
@@ -1149,6 +1143,12 @@ private:
   std::unique_ptr<MTLD3D11CommandListPoolBase> commandlist_pool_;
   std::unique_ptr<MTLD3D11PipelineCacheBase> pipeline_cache_;
   Device& device_;
+  // Members are destroyed in reverse order. Join compilation workers before
+  // releasing the PSOs and the shader variants their tasks reference.
+  std::unordered_map<ManagedShader, Com<IMTLCompiledComputePipeline>>
+      pipelines_cs_;
+  dxmt::mutex mutex_cs_;
+  task_scheduler<IMTLThreadpoolWork*> scheduler_;
   /** ensure destructor called first */
   std::unique_ptr<MTLD3D11DeviceContextBase> context_;
   std::unique_ptr<MTLD3D10Device> d3d10_;

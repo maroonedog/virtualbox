@@ -59,6 +59,7 @@ public:
     struct {uint64_t Data; uint64_t Size;} bitcode;
     SM50GetCompiledBitcode(compile_result, (MTL_SHADER_BITCODE*)&bitcode);
     auto library = device_->GetMTLDevice().newLibraryFromNativeBuffer(bitcode.Data, bitcode.Size, err);
+    SM50DestroyBitcode(compile_result);
 
     if (err) {
       ERR("Failed to create MTLLibrary: ", err.description().getUTF8String());
@@ -66,7 +67,6 @@ public:
       return this;
     }
 
-    SM50DestroyBitcode(compile_result);
     function_ = library.newFunction(func_name.c_str());
     if (function_ == nullptr) {
       ERR("Failed to create MTLFunction: ", func_name);
