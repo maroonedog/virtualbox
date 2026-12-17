@@ -14,6 +14,7 @@ xcrun --sdk macosx --find metal
 xcrun --sdk macosx --find metallib
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 bin=$(dirname "$(xcrun --find clang)")
+python3 src/VBox/Devices/Graphics/testcase/tstDxReadback.py
 brew install nasm pkgconf llvm@15 zstd qtbase qttools qtsvg qt5compat qtscxml docbook
 export XML_CATALOG_FILES="$(brew --prefix)/etc/xml/catalog"
 llvm=$(brew --prefix llvm@15)

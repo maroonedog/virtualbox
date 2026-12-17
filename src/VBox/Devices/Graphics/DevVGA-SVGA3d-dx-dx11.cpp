@@ -39,6 +39,7 @@
 #include <iprt/assert.h>
 #include <iprt/errcore.h>
 #include <iprt/mem.h>
+#include <iprt/time.h>
 
 #include <VBoxVideo.h> /* required by DevVGA.h */
 #include <VBoxVideo3D.h>
@@ -235,6 +236,9 @@ typedef struct VMSVGAHWSCREEN
 
     ID3D11Query                *pScreenReadbackQuery;
     bool                        fReadingBack;
+#ifdef VBOX_WITH_DXMT
+    uint64_t                    nsReadbackStarted;
+#endif
     uint64_t                    u64ReadbackFence;      /* Incremented on each readback. */
     uint32_t                    idxLastUpdate;         /* Index in aUpdates where last updates start. */
     uint32_t                    cUpdates;              /* Number of pending updates in aUpdates. */
@@ -3972,10 +3976,29 @@ DECLINLINE(int) dxFenceCmp64(uint64_t u64FenceA, uint64_t u64FenceB)
 }
 
 
+/* All queued rectangles belong to the next transfer when it starts. Keep
+ * the original rectangles for CPU copies and screen notifications. */
+static SVGASignedRect dxReadbackBounds(VMSVGAHWSCREEN const *p)
+{
+    Assert(p->cUpdates > 0);
+    SVGASignedRect bounds = p->aUpdates[p->idxLastUpdate].rect;
+    for (uint32_t i = 1; i < p->cUpdates; ++i)
+    {
+        SVGASignedRect const &r = p->aUpdates[(p->idxLastUpdate + i) % RT_ELEMENTS(p->aUpdates)].rect;
+        bounds.left   = RT_MIN(bounds.left,   r.left);
+        bounds.top    = RT_MIN(bounds.top,    r.top);
+        bounds.right  = RT_MAX(bounds.right,  r.right);
+        bounds.bottom = RT_MAX(bounds.bottom, r.bottom);
+    }
+    return bounds;
+}
+
 static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevice)
 {
     /* Get the screen data to the system memory. */
     VMSVGAHWSCREEN *p = pScreen->pHwScreen;
+
+    SVGASignedRect const bounds = dxReadbackBounds(p);
 
     /* Check targets. Targets are created and deleted on FIFO thread so it is ok to access them without a lock. */
     VMSVGAOUTPUTTARGET *pOutputTarget;
@@ -3985,7 +4008,7 @@ static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevi
         AssertContinue(pHwOutputTarget);
 
         dxHwOutputTargetConvert(pOutputTarget, pDXDevice->pImmediateContext,
-                                p->pScreenTextureSRV, p->cHwScreenWidth, p->cHwScreenHeight);
+                                p->pScreenTextureSRV, p->cHwScreenWidth, p->cHwScreenHeight, bounds);
     }
 
     /* Submit all the work: target conversion and readback to staging resources. */
@@ -3993,6 +4016,9 @@ static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevi
 
     /* Issue a query in order to be able to know when the transfer to the system memory will complete. */
     pDXDevice->pImmediateContext->End(p->pScreenReadbackQuery);
+#ifdef VBOX_WITH_DXMT
+    p->nsReadbackStarted = RTTimeNanoTS();
+#endif
 
     ++p->u64ReadbackFence; /* vmsvga3dBackProcessPendingTasks will update rectangles with lower u64ReadbackFences. */
     if (p->u64ReadbackFence == 0) /* 0 is a special "no fence" value. */
@@ -4065,6 +4091,27 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
 static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen, SVGASignedRect const &updateRect)
 {
     VMSVGAHWSCREEN *p = pScreen->pHwScreen;
+
+#ifdef VBOX_WITH_DXMT
+    /* Only collapse notifications in the not-yet-submitted batch. Never
+       change the coverage of an already submitted staging copy. */
+    for (uint32_t i = 0; i < p->cUpdates; ++i)
+    {
+        uint32_t const idx = (p->idxLastUpdate + i) % RT_ELEMENTS(p->aUpdates);
+        if (p->aUpdates[idx].u64ReadbackFence != p->u64ReadbackFence)
+            continue;
+        SVGASignedRect &r = p->aUpdates[idx].rect;
+        if (   r.left <= updateRect.left && r.top <= updateRect.top
+            && r.right >= updateRect.right && r.bottom >= updateRect.bottom)
+            return;
+        if (   updateRect.left <= r.left && updateRect.top <= r.top
+            && updateRect.right >= r.right && updateRect.bottom >= r.bottom)
+        {
+            r = updateRect;
+            return;
+        }
+    }
+#endif
 
     if (p->cUpdates >= RT_ELEMENTS(p->aUpdates))
     {
@@ -4248,14 +4295,15 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VM
 }
 
 
-static DECLCALLBACK(void) vmsvga3dBackProcessPendingTasks(PVGASTATE pThis, PVGASTATECC pThisCC)
+static DECLCALLBACK(bool) vmsvga3dBackProcessPendingTasks(PVGASTATE pThis, PVGASTATECC pThisCC)
 {
     PVMSVGA3DSTATE pState = pThisCC->svga.p3dState;
-    AssertReturnVoid(pState);
+    AssertReturn(pState, false);
 
     DXDEVICE *pDXDevice = dxDeviceGet(pState);
-    AssertReturnVoid(pDXDevice->pDevice);
+    AssertReturn(pDXDevice->pDevice, false);
 
+    bool fPollSoon = false;
     for (unsigned iScreen = 0; iScreen < pThis->cMonitors; ++iScreen)
     {
         VMSVGASCREENOBJECT *pScreen = vmsvgaR3GetScreenObject(pThisCC, iScreen);
@@ -4263,6 +4311,12 @@ static DECLCALLBACK(void) vmsvga3dBackProcessPendingTasks(PVGASTATE pThis, PVGAS
             continue;
 
         dxProcessPendingUpdates(pThisCC, pScreen);
+#ifdef VBOX_WITH_DXMT
+        /* Bound the extra wakeups even if the GPU stops responding. */
+        VMSVGAHWSCREEN const *p = pScreen->pHwScreen;
+        if (p && p->fReadingBack && RTTimeNanoTS() - p->nsReadbackStarted < UINT64_C(5000000))
+            fPollSoon = true;
+#endif
     }
 
     DXQUERY *pDXQuery, *pNext;
@@ -4275,6 +4329,7 @@ static DECLCALLBACK(void) vmsvga3dBackProcessPendingTasks(PVGASTATE pThis, PVGAS
         RTListNodeRemove(&pDXQuery->nodePendingQuery);
         pDXQuery->u32QueryFlags &= ~DX_QUERY_F_PENDING;
     }
+    return fPollSoon;
 }
 
 

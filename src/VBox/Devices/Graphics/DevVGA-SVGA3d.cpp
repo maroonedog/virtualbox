@@ -1450,15 +1450,17 @@ int vmsvga3dScreenUpdateFromSurface(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGA
 }
 
 
-void vmsvga3dProcessPendingTasks(PVGASTATE pThis, PVGASTATECC pThisCC)
+bool vmsvga3dProcessPendingTasks(PVGASTATE pThis, PVGASTATECC pThisCC)
 {
     PVMSVGAR3STATE const pSvgaR3State = pThisCC->svga.pSvgaR3State;
 
+    bool fPollSoon = false;
     if (pSvgaR3State->pFuncs3D && pSvgaR3State->pFuncs3D->pfnProcessPendingTasks)
-        pSvgaR3State->pFuncs3D->pfnProcessPendingTasks(pThis, pThisCC);
+        fPollSoon = pSvgaR3State->pFuncs3D->pfnProcessPendingTasks(pThis, pThisCC);
 
     if (LogRelIs6Enabled())
         vmsvgaSurfaceStats(pThisCC);
+    return fPollSoon;
 }
 
 

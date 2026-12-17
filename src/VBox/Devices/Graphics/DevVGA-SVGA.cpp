@@ -4605,17 +4605,18 @@ static SVGACBStatus vmsvgaR3CmdBufProcessCommands(PPDMDEVINS pDevIns, PVGASTATE 
  * @param pThread     Handle of the FIFO thread.
  * @thread FIFO
  */
-static void vmsvgaR3CmdBufProcessBuffers(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, PPDMTHREAD pThread)
+static bool vmsvgaR3CmdBufProcessBuffers(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, PPDMTHREAD pThread)
 {
     PVMSVGAR3STATE const pSvgaR3State = pThisCC->svga.pSvgaR3State;
 
+    bool fPollSoon = false;
     for (;;)
     {
         if (pThread->enmState != PDMTHREADSTATE_RUNNING)
             break;
 
 #ifdef VBOX_WITH_VMSVGA3D
-        vmsvga3dProcessPendingTasks(pThis, pThisCC);
+        fPollSoon = vmsvga3dProcessPendingTasks(pThis, pThisCC);
 #endif
 
         /* See if there is a submitted buffer. */
@@ -4708,6 +4709,7 @@ static void vmsvgaR3CmdBufProcessBuffers(PPDMDEVINS pDevIns, PVGASTATE pThis, PV
 
         vmsvgaR3CmdBufFree(pCmdBuf);
     }
+    return fPollSoon;
 }
 
 
@@ -6693,7 +6695,10 @@ static DECLCALLBACK(int) vmsvgaR3CmdBufLoop(PPDMDEVINS pDevIns, PPDMTHREAD pThre
         /*
          * Process all submitted command buffers.
          */
-        vmsvgaR3CmdBufProcessBuffers(pDevIns, pThis, pThisCC, pThread);
+        /* Do not wait a full refresh for the last frame of a burst. Keep
+           the normal interruptible semaphore wait when no transfer is due. */
+        if (vmsvgaR3CmdBufProcessBuffers(pDevIns, pThis, pThisCC, pThread))
+            cMsSleep = 1;
     }
 
     return VINF_SUCCESS;

@@ -1272,32 +1272,22 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
     if (m_image.isNull())
         return;
 
-    /* First we take the cached image as the source: */
-    QImage *pSourceImage = &m_image;
+    QSize effectiveSize = scaledSize().isValid() ? scaledSize() : m_image.size();
+    if (!useUnscaledHiDPIOutput() && devicePixelRatio() != 1.0)
+        effectiveSize *= devicePixelRatio();
+    if (effectiveSize.isEmpty())
+        return;
 
-    /* But if we should scale image by some reason: */
-    if (   scaledSize().isValid()
-        || (!useUnscaledHiDPIOutput() && devicePixelRatio() != 1.0))
-    {
-        /* Calculate final scaled size: */
-        QSize effectiveSize = !scaledSize().isValid() ? pSourceImage->size() : scaledSize();
-        /* Take the device-pixel-ratio into account: */
-        if (!useUnscaledHiDPIOutput() && devicePixelRatio() != 1.0)
-            effectiveSize *= devicePixelRatio();
-        /* We scale the image to requested size and retain it
-         * by making heap shallow copy of that temporary object: */
-        switch (m_pMachineView->visualStateType())
-        {
-            case UIVisualStateType_Scale:
-                pSourceImage = new QImage(pSourceImage->scaled(effectiveSize, Qt::IgnoreAspectRatio,
-                                                               transformationMode(scalingOptimizationType())));
-                break;
-            default:
-                pSourceImage = new QImage(pSourceImage->scaled(effectiveSize, Qt::IgnoreAspectRatio,
-                                                               transformationMode(scalingOptimizationType(), scaleFactor())));
-                break;
-        }
-    }
+    const bool fScale = effectiveSize != m_image.size();
+    const Qt::TransformationMode enmMode = fScale
+        ? transformationMode(scalingOptimizationType(), m_pMachineView->visualStateType() == UIVisualStateType_Scale
+                                                       ? 0.0 : scaleFactor())
+        : Qt::FastTransformation;
+#ifndef VBOX_WS_MAC
+    QImage scaled;
+    if (fScale)
+        scaled = m_image.scaled(effectiveSize, Qt::IgnoreAspectRatio, enmMode);
+#endif
 
     /* Prepare the base and hidpi paint rectangles: */
     QRect paintRect = pEvent->rect();
@@ -1316,7 +1306,7 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
     paintRectHiDPI.setSize(paintRectHiDPI.size() * devicePixelRatio());
 
     /* Make sure hidpi paint rectangle is within the image boundary: */
-    paintRectHiDPI &= pSourceImage->rect();
+    paintRectHiDPI &= QRect(QPoint(0, 0), effectiveSize);
     if (paintRectHiDPI.isEmpty())
         return;
 
@@ -1370,19 +1360,29 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
             break;
     }
 
-    /* Draw hidpi image rectangle: */
-    drawImageRect(painter, *pSourceImage, paintRectHiDPI,
-                  m_pMachineView->contentsX(), m_pMachineView->contentsY(),
-                  devicePixelRatio());
-
-    /* If we had to scale image for some reason: */
-    if (   scaledSize().isValid()
-        || (!useUnscaledHiDPIOutput() && devicePixelRatio() != 1.0))
+    /* Keep the mapping anchored to the complete screen. Scaling each dirty
+     * rectangle independently rounds fractional edges and leaves seams. */
+#ifdef VBOX_WS_MAC
+    if (fScale)
     {
-        /* Wipe out copied image: */
-        delete pSourceImage;
-        pSourceImage = 0;
+        /* The guest owns the pixels. Paint synchronously under the existing
+         * frame-buffer lock, without allocating a scaled full-screen image. */
+        const qreal dDpr = devicePixelRatio();
+        const QRectF target(-m_pMachineView->contentsX() / dDpr, -m_pMachineView->contentsY() / dDpr,
+                            effectiveSize.width() / dDpr, effectiveSize.height() / dDpr);
+        painter.save();
+        painter.setClipRegion(pEvent->region(), Qt::IntersectClip);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, enmMode == Qt::SmoothTransformation);
+        painter.drawImage(target, m_image, QRectF(m_image.rect()));
+        painter.restore();
     }
+    else
+        drawImageRect(painter, m_image, paintRectHiDPI,
+                      m_pMachineView->contentsX(), m_pMachineView->contentsY(), devicePixelRatio());
+#else
+    drawImageRect(painter, fScale ? scaled : m_image, paintRectHiDPI,
+                  m_pMachineView->contentsX(), m_pMachineView->contentsY(), devicePixelRatio());
+#endif
 
     /* Paint cursor if it has valid shape and position.
      * Also, please take into account, we are not currently painting

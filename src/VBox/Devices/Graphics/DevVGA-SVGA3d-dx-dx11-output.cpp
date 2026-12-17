@@ -53,7 +53,7 @@ typedef struct DXOUTPUTTARGETMETHODS
     DECLR3CALLBACKMEMBER(int, pfnDXOutputTargetConvert,(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                         ID3D11DeviceContext1 *pDeviceContext,
                                                         ID3D11ShaderResourceView *pSrcSrv,
-                                                        UINT srcW, UINT srcH));
+                                                        UINT srcW, UINT srcH, SVGASignedRect const &bounds));
     DECLR3CALLBACKMEMBER(int, pfnDXOutputTargetReadback,(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                          ID3D11DeviceContext1 *pDeviceContext,
                                                          SVGASignedRect const &updateRect));
@@ -134,15 +134,31 @@ static DECLCALLBACK(void) dxOutputTargetDestroy_B8G8R8X8_I(VMSVGAOUTPUTTARGET *p
 static DECLCALLBACK(int) dxOutputTargetConvert_B8G8R8X8_I(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                           ID3D11DeviceContext1 *pDeviceContext,
                                                           ID3D11ShaderResourceView *pSrcSrv,
-                                                          UINT srcW, UINT srcH)
+                                                          UINT srcW, UINT srcH, SVGASignedRect const &bounds)
 {
-    RT_NOREF(srcW, srcH);
+#ifndef VBOX_WITH_DXMT
+    RT_NOREF(srcW, srcH, bounds);
+#endif
 
     DXOUTPUTTARGET_B8G8R8X8_I *pThis = (DXOUTPUTTARGET_B8G8R8X8_I *)pOutputTarget->pHwOutputTarget;
 
     ID3D11Resource *pSrcResource = NULL;
     pSrcSrv->GetResource(&pSrcResource);
-    pDeviceContext->CopySubresourceRegion(pThis->pStagingTexture, 0, 0, 0, 0, pSrcResource, 0, NULL);
+#ifdef VBOX_WITH_DXMT
+    /* Keep source and destination coordinates identical: the CPU readback
+       maps the whole staging resource, then indexes each dirty rectangle. */
+    if (   srcW == pOutputTarget->desc.cWidth && srcH == pOutputTarget->desc.cHeight
+        && bounds.left >= 0 && bounds.top >= 0
+        && bounds.left < bounds.right && bounds.top < bounds.bottom
+        && (UINT)bounds.right <= srcW && (UINT)bounds.bottom <= srcH
+        && (bounds.left || bounds.top || (UINT)bounds.right != srcW || (UINT)bounds.bottom != srcH))
+    {
+        D3D11_BOX const box = { (UINT)bounds.left, (UINT)bounds.top, 0, (UINT)bounds.right, (UINT)bounds.bottom, 1 };
+        pDeviceContext->CopySubresourceRegion(pThis->pStagingTexture, 0, box.left, box.top, 0, pSrcResource, 0, &box);
+    }
+    else
+#endif
+        pDeviceContext->CopySubresourceRegion(pThis->pStagingTexture, 0, 0, 0, 0, pSrcResource, 0, NULL);
     D3D_RELEASE(pSrcResource);
 
     return VINF_SUCCESS;
@@ -404,8 +420,9 @@ static DECLCALLBACK(void) dxOutputTargetDestroy_I420(VMSVGAOUTPUTTARGET *pOutput
 static DECLCALLBACK(int) dxOutputTargetConvert_I420(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                     ID3D11DeviceContext1 *pDeviceContext,
                                                     ID3D11ShaderResourceView *pSrcSrv,
-                                                    UINT srcW, UINT srcH)
+                                                    UINT srcW, UINT srcH, SVGASignedRect const &bounds)
 {
+    RT_NOREF(bounds);
     DXOUTPUTTARGET_I420 *pHwOutputTarget = (DXOUTPUTTARGET_I420 *)pOutputTarget->pHwOutputTarget;
 
     /* Save/restore pipeline state.
@@ -663,11 +680,11 @@ void dxHwOutputTargetDestroy(VMSVGAOUTPUTTARGET *pOutputTarget)
 int dxHwOutputTargetConvert(VMSVGAOUTPUTTARGET *pOutputTarget,
                             ID3D11DeviceContext1 *pDeviceContext,
                             ID3D11ShaderResourceView *pSrcSrv,
-                            UINT srcW, UINT srcH)
+                            UINT srcW, UINT srcH, SVGASignedRect const &bounds)
 {
     VMSVGAHWOUTPUTTARGET *pHwOutputTarget = pOutputTarget->pHwOutputTarget;
     if (pHwOutputTarget->methods.pfnDXOutputTargetConvert)
-        return pHwOutputTarget->methods.pfnDXOutputTargetConvert(pOutputTarget, pDeviceContext, pSrcSrv, srcW, srcH);
+        return pHwOutputTarget->methods.pfnDXOutputTargetConvert(pOutputTarget, pDeviceContext, pSrcSrv, srcW, srcH, bounds);
     return VINF_SUCCESS;
 }
 
