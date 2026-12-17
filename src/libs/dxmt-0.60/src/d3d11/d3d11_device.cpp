@@ -1049,17 +1049,10 @@ public:
                         IMTLCompiledComputePipeline **ppPipeline) override {
     std::lock_guard<dxmt::mutex> lock(mutex_cs_);
 
-    auto iter = pipelines_cs_.find(pDesc->ComputeShader);
-    if (iter != pipelines_cs_.end()) {
-      *ppPipeline = iter->second.ref();
-      return S_OK;
-    }
-    auto temp = dxmt::CreateComputePipeline(this, pDesc->ComputeShader);
-    if (!pipelines_cs_.insert({pDesc->ComputeShader, temp}).second) // copy
-    {
-      D3D11_ASSERT(0 && "duplicated compute pipeline");
-    }
-    *ppPipeline = std::move(temp); // move
+    auto [it, inserted] = pipelines_cs_.try_emplace(pDesc->ComputeShader);
+    if (inserted)
+      it->second = dxmt::CreateComputePipeline(this, pDesc->ComputeShader);
+    *ppPipeline = it->second.ref();
     return S_OK;
   };
 

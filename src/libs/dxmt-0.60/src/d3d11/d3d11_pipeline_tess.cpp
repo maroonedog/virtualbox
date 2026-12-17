@@ -27,13 +27,13 @@ public:
     }
     VertexShader =
         pDesc->VertexShader->get_shader(ShaderVariantTessellationVertex{
-            (uint64_t)pDesc->InputLayout, (uint64_t)pDesc->HullShader->handle(),
+            (uint64_t)pDesc->InputLayout, pDesc->HullShader,
             pDesc->IndexBufferFormat});
     HullShader = pDesc->HullShader->get_shader(
-        ShaderVariantTessellationHull{(uint64_t)pDesc->VertexShader->handle()});
+        ShaderVariantTessellationHull{pDesc->VertexShader});
     DomainShader =
         pDesc->DomainShader->get_shader(ShaderVariantTessellationDomain{
-            (uint64_t)pDesc->HullShader->handle(), pDesc->GSPassthrough, !pDesc->RasterizationEnabled});
+            pDesc->HullShader, pDesc->GSPassthrough, !pDesc->RasterizationEnabled});
     if (pDesc->PixelShader) {
       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),

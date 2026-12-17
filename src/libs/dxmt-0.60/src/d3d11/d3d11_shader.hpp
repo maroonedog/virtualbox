@@ -8,6 +8,7 @@
 #include "sha1/sha1_util.hpp"
 #include "log/log.hpp"
 #include "util_hash.hpp"
+#include <array>
 #include <variant>
 
 struct MTL_COMPILED_SHADER {
@@ -19,6 +20,7 @@ struct MTL_COMPILED_SHADER {
 
 namespace dxmt {
 class Shader;
+class MetallibCache;
 };
 typedef dxmt::Shader *ManagedShader;
 
@@ -116,7 +118,7 @@ struct ShaderVariantPixel {
 struct ShaderVariantTessellationVertex {
   using this_type = ShaderVariantTessellationVertex;
   uint64_t input_layout_handle;
-  uint64_t hull_shader_handle;
+  ManagedShader hull_shader_handle;
   SM50_INDEX_BUFFER_FORAMT index_buffer_format;
   bool operator==(const this_type &rhs) const {
     return input_layout_handle == rhs.input_layout_handle &&
@@ -127,7 +129,7 @@ struct ShaderVariantTessellationVertex {
 
 struct ShaderVariantTessellationHull {
   using this_type = ShaderVariantTessellationHull;
-  uint64_t vertex_shader_handle;
+  ManagedShader vertex_shader_handle;
   bool operator==(const this_type &rhs) const {
     return vertex_shader_handle == rhs.vertex_shader_handle;
   }
@@ -135,7 +137,7 @@ struct ShaderVariantTessellationHull {
 
 struct ShaderVariantTessellationDomain {
   using this_type = ShaderVariantTessellationDomain;
-  uint64_t hull_shader_handle;
+  ManagedShader hull_shader_handle;
   uint32_t gs_passthrough;
   bool rasterization_disabled;
   bool operator==(const this_type &rhs) const {
@@ -148,7 +150,7 @@ struct ShaderVariantTessellationDomain {
 struct ShaderVariantGeometryVertex {
   using this_type = ShaderVariantGeometryVertex;
   uint64_t input_layout_handle;
-  uint64_t geometry_shader_handle;
+  ManagedShader geometry_shader_handle;
   SM50_INDEX_BUFFER_FORAMT index_buffer_format;
   bool strip_topology;
   bool operator==(const this_type &rhs) const {
@@ -161,7 +163,7 @@ struct ShaderVariantGeometryVertex {
 
 struct ShaderVariantGeometry {
   using this_type = ShaderVariantGeometry;
-  uint64_t vertex_shader_handle;
+  ManagedShader vertex_shader_handle;
   bool strip_topology;
   bool operator==(const this_type &rhs) const {
     return vertex_shader_handle == rhs.vertex_shader_handle &&
@@ -201,6 +203,10 @@ public:
 
 class Shader {
 public:
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  MetallibCache *library_cache = nullptr;
+  std::array<uint8_t, 32> bytecode_digest{};
+#endif
   virtual ~Shader() {};
   /* FIXME: exposed implementation detail */
   virtual sm50_shader_t handle() = 0;
@@ -240,11 +246,11 @@ template <> struct hash<dxmt::ShaderVariant> {
         state.add(key.unorm_output_reg_mask);
       }
       if constexpr (requires { key.hull_shader_handle; })
-        state.add(key.hull_shader_handle);
+        state.add(reinterpret_cast<size_t>(key.hull_shader_handle));
       if constexpr (requires { key.vertex_shader_handle; })
-        state.add(key.vertex_shader_handle);
+        state.add(reinterpret_cast<size_t>(key.vertex_shader_handle));
       if constexpr (requires { key.geometry_shader_handle; })
-        state.add(key.geometry_shader_handle);
+        state.add(reinterpret_cast<size_t>(key.geometry_shader_handle));
       if constexpr (requires { key.index_buffer_format; })
         state.add(static_cast<size_t>(key.index_buffer_format));
       if constexpr (requires { key.strip_topology; })
