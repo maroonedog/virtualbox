@@ -29,6 +29,7 @@
 
 #include <VBox/log.h>
 
+#include <iprt/err.h>
 #include <iprt/mem.h>
 
 #ifdef RT_OS_WINDOWS
@@ -63,6 +64,7 @@ typedef struct DXOUTPUTTARGETMETHODS
 typedef struct VMSVGAHWOUTPUTTARGET
 {
     DXOUTPUTTARGETMETHODS       methods;
+    bool                        fStagingValid;
 } VMSVGAHWOUTPUTTARGET;
 
 typedef struct DXOUTPUTTARGET_B8G8R8X8_I
@@ -683,9 +685,11 @@ int dxHwOutputTargetConvert(VMSVGAOUTPUTTARGET *pOutputTarget,
                             UINT srcW, UINT srcH, SVGASignedRect const &bounds)
 {
     VMSVGAHWOUTPUTTARGET *pHwOutputTarget = pOutputTarget->pHwOutputTarget;
+    int rc = VINF_SUCCESS;
     if (pHwOutputTarget->methods.pfnDXOutputTargetConvert)
-        return pHwOutputTarget->methods.pfnDXOutputTargetConvert(pOutputTarget, pDeviceContext, pSrcSrv, srcW, srcH, bounds);
-    return VINF_SUCCESS;
+        rc = pHwOutputTarget->methods.pfnDXOutputTargetConvert(pOutputTarget, pDeviceContext, pSrcSrv, srcW, srcH, bounds);
+    pHwOutputTarget->fStagingValid = RT_SUCCESS(rc);
+    return rc;
 }
 
 
@@ -693,14 +697,26 @@ int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *pOutputTarget,
                              ID3D11DeviceContext1 *pDeviceContext,
                              SVGASignedRect const &updateRect)
 {
+    VMSVGAHWOUTPUTTARGET *pHwOutputTarget = pOutputTarget->pHwOutputTarget;
+    /* A target may have been attached after this transfer started. */
+    if (!pHwOutputTarget->fStagingValid)
+        return VINF_CALLBACK_RETURN;
+
+    if (pOutputTarget->desc.enmFormat == PDMDISPLAYOUTPUTTARGETFORMAT_YUVI420)
+    {
+        /* The three planes cover the full frame even for a partial update.
+           Copy them only once per successful conversion. */
+        pHwOutputTarget->fStagingValid = false;
+        return pHwOutputTarget->methods.pfnDXOutputTargetReadback(pOutputTarget, pDeviceContext, updateRect);
+    }
+
     SVGASignedRect clipRect = updateRect;
     SVGASignedRect const boundRect = { 0 , 0, (int32_t)pOutputTarget->desc.cWidth, (int32_t)pOutputTarget->desc.cHeight };
     vmsvgaR3ClipRect(&boundRect, &clipRect);
     if (clipRect.left >= clipRect.right || clipRect.top >= clipRect.bottom)
-        return VINF_SUCCESS;
+        return VINF_CALLBACK_RETURN;
 
-    VMSVGAHWOUTPUTTARGET *pHwOutputTarget = pOutputTarget->pHwOutputTarget;
     if (pHwOutputTarget->methods.pfnDXOutputTargetReadback)
         return pHwOutputTarget->methods.pfnDXOutputTargetReadback(pOutputTarget, pDeviceContext, clipRect);
-    return VINF_SUCCESS;
+    return VINF_CALLBACK_RETURN;
 }

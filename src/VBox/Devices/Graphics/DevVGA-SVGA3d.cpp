@@ -31,7 +31,7 @@
 *********************************************************************************************************************************/
 #define LOG_GROUP LOG_GROUP_DEV_VMSVGA
 #include <VBox/vmm/pdmdev.h>
-#include <iprt/errcore.h>
+#include <iprt/err.h>
 #include <VBox/log.h>
 
 #include <iprt/assert.h>
@@ -1405,6 +1405,8 @@ int vmsvga3dScreenUpdateFromScreenTarget(PVGASTATE pThis, PVGASTATECC pThisCC, V
         if (pSvgaR3State->pFuncs3D)
         {
             int rc = pSvgaR3State->pFuncsGBO->pfnScreenTargetUpdate(pThisCC, pScreen, &rect);
+            if (rc == VINF_CALLBACK_RETURN)
+                return VINF_SUCCESS; /* Backend handles notification after readback. */
             if (rc == VINF_SUCCESS)
             {
                 vmsvgaR3UpdateScreen(pThisCC, pScreen,
@@ -1436,6 +1438,8 @@ int vmsvga3dScreenUpdateFromSurface(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGA
         if (pSvgaR3State->pFuncs3D)
         {
             int rc = pSvgaR3State->pFuncs3D->pfnSurfaceBlitToScreen(pThisCC, pScreen, dstRect, srcImage, srcRect, cDstClipRects, paDstClipRect);
+            if (rc == VINF_CALLBACK_RETURN)
+                return VINF_SUCCESS; /* Backend handles notification after readback. */
             if (rc == VINF_SUCCESS)
             {
                 vmsvgaR3UpdateScreen(pThisCC, pScreen,

@@ -393,7 +393,7 @@ GaDrvEnvWddm::gaEnvWddmFenceWait(void *pvEnv,
     GaDrvEnvWddm *pThis = (GaDrvEnvWddm *)pvEnv;
 
     if (!pThis->mWddmCallbacks.hDevice)
-        return 0;
+        return -1;
 
     HRESULT hr = vboxDdiFenceWait(&pThis->mWddmCallbacks, u32FenceHandle, u32TimeoutUS);
     return SUCCEEDED(hr) ? 0 : -1;
@@ -595,10 +595,15 @@ GaDrvEnvWddm::gaEnvWddmRender(void *pvEnv,
                 HRESULT hr2 = vboxDdiFenceQuery(&pThis->mWddmCallbacks, u32FenceHandle, pFenceQuery);
                 if (hr2 != S_OK)
                 {
+                    /* Submission succeeded. Preserve ownership so the caller can
+                       retry the query or wait on the actual handle. */
+                    pFenceQuery->u32FenceHandle = u32FenceHandle;
                     pFenceQuery->u32FenceStatus = GA_FENCE_STATUS_NULL;
                 }
             }
         }
+        else if (u32FenceHandle)
+            vboxDdiFenceUnref(&pThis->mWddmCallbacks, u32FenceHandle);
     }
     return SUCCEEDED(hr)? 0: 1;
 }

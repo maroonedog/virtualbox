@@ -1792,8 +1792,12 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
+      if (state_.InputAssembler.InputLayout.ptr() == expected.ptr())
+        return;
       state_.InputAssembler.InputLayout = std::move(expected);
     } else {
+      if (!state_.InputAssembler.InputLayout)
+        return;
       state_.InputAssembler.InputLayout = nullptr;
     }
     InvalidateRenderPipeline();
@@ -1845,6 +1849,8 @@ public:
       state_.InputAssembler.IndexBuffer = nullptr;
       EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
     }
+    if (state_.InputAssembler.IndexBufferFormat != Format)
+      InvalidateRenderPipeline();
     state_.InputAssembler.IndexBufferFormat = Format;
     state_.InputAssembler.IndexBufferOffset = Offset;
   }
@@ -1870,6 +1876,8 @@ public:
   IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY Topology) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    if (state_.InputAssembler.Topology != Topology)
+      InvalidateRenderPipeline();
     state_.InputAssembler.Topology = Topology;
   }
   void
@@ -2503,6 +2511,8 @@ public:
           BoundRTVs[rtv_index] = nullptr;
         }
       }
+      if (state_.OutputMerger.NumRTVs != NumRTVs)
+        should_invalidate_pass = true;
       state_.OutputMerger.NumRTVs = NumRTVs;
 
       if (auto dsv = static_cast<IMTLD3D11DepthStencilView *>(pDepthStencilView)) {
@@ -2621,11 +2631,11 @@ public:
   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
-      state_.OutputMerger.DepthStencilState = expected.ptr();
-    } else {
-      state_.OutputMerger.DepthStencilState = nullptr;
-    }
+    auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState);
+    // RasterizationEnabled depends on depth/stencil when no PS is bound.
+    if (state_.OutputMerger.DepthStencilState != expected.ptr() && !state_.ShaderStages[PipelineStage::Pixel].Shader)
+      InvalidateRenderPipeline();
+    state_.OutputMerger.DepthStencilState = expected.ptr();
     state_.OutputMerger.StencilRef = StencilRef;
     dirty_state.set(DirtyState::DepthStencilState);
   }
@@ -2987,6 +2997,11 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[stage];
+
+    // SVGA reapplies unused stages on every draw. Keep a ready pipeline
+    // when the stage is already unbound.
+    if (!pShader && !ShaderStage.Shader && !NumClassInstances)
+      return;
 
     if (pShader) {
       if (auto expected = com_cast<IMTLD3D11Shader>(pShader)) {
@@ -4295,6 +4310,11 @@ public:
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeCurrentRenderPipeline() {
+    // Draw and DrawIndexed can alternate without an IASetIndexBuffer call.
+    if (last_draw_indexed != IndexedDraw) {
+      InvalidateRenderPipeline();
+      last_draw_indexed = IndexedDraw;
+    }
     if (state_.ShaderStages[PipelineStage::Hull].Shader) {
       return FinalizeTessellationRenderPipeline<IndexedDraw>();
     }
@@ -4640,6 +4660,7 @@ public:
 protected:
   MTLD3D11Device *device;
   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
+  bool last_draw_indexed = false;
   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;
   ContextInternalState &ctx_state;
   ContextInternalState::device_mutex_t &mutex;

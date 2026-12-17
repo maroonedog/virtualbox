@@ -66,6 +66,8 @@ struct VMSVGAOUTPUTTARGET {
     struct { UINT cWidth, cHeight; } desc;
 };
 '''
+code += function(dx, 'static bool dxClipBlitAxis(')
+code += function(dx, 'static void dxRequeueScreenUpdates(')
 code += function(dx, 'static SVGASignedRect dxReadbackBounds(')
 code += function(dx, 'static void dxStoreScreenUpdate(')
 code += function(output, 'static DECLCALLBACK(int) dxOutputTargetConvert_B8G8R8X8_I(')
@@ -98,6 +100,39 @@ int main() {
 #else
     assert(hw.cUpdates == 4);
 #endif
+    dxRequeueScreenUpdates(&hw);
+    assert(!hw.fReadingBack);
+    for (unsigned i=0; i<hw.cUpdates; ++i)
+        assert(hw.aUpdates[(hw.idxLastUpdate+i)%8].u64ReadbackFence == hw.u64ReadbackFence);
+#ifdef VBOX_WITH_DXMT
+    hw = {};
+    dxStoreScreenUpdate(nullptr, &s, {0,0,5,3});
+    dxStoreScreenUpdate(nullptr, &s, {5,0,8,3});
+    dxStoreScreenUpdate(nullptr, &s, {0,3,8,6});
+    assert(hw.cUpdates == 1 && hw.aUpdates[0].rect.right == 8 && hw.aUpdates[0].rect.bottom == 6);
+    dxStoreScreenUpdate(nullptr, &s, {8,1,9,2}); // Non-rectangular union.
+    assert(hw.cUpdates == 2);
+    ++hw.u64ReadbackFence;
+    hw.fReadingBack = true;
+    dxStoreScreenUpdate(nullptr, &s, {0,6,8,7});
+    assert(hw.cUpdates == 3 && hw.aUpdates[0].rect.bottom == 6);
+#endif
+    // Compare the clipped interval with a pixel-by-pixel reference.
+    for (int a=-6; a<=8; ++a)
+        for (int b=-6; b<=8; ++b)
+            for (int start=-2; start<=8; ++start)
+                for (int end=-2; end<=8; ++end) {
+                    int first=-1, last=-1;
+                    for (int i=0; i<7; ++i)
+                        if (start<=i && i<end && 0<=a+i && a+i<5 && 0<=b+i && b+i<8) {
+                            if (first<0) first=i;
+                            last=i+1;
+                        }
+                    int32_t x0,x1,y0,y1;
+                    bool ok=dxClipBlitAxis(a,b,start,end,7,5,8,x0,x1,y0,y1);
+                    assert(ok == (first>=0));
+                    if (ok) assert(x0==a+first && x1==a+last && y0==b+first && y1==b+last);
+                }
     std::mt19937 rng(38);
     for (int t=0; t<10000; ++t) {
         hw = {};
