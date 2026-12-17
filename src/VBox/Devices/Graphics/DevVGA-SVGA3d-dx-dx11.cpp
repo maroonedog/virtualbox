@@ -103,6 +103,10 @@ typedef struct DXDEVICE
     D3D11BLITTER                Blitter;               /* Blits one texture to another. */
 
     RTLISTANCHOR                listPendingQueries;    /* Pending queries (DXQUERY::nodePendingQuery). */
+#ifdef VBOX_WITH_DXMT
+    bool                        fSubmitQueries;
+    uint64_t                    nsQueryBatch;
+#endif
 } DXDEVICE;
 
 /* Kind of a texture view. */
@@ -1587,6 +1591,10 @@ static int dxDeviceCreate(PVMSVGA3DBACKEND pBackend, DXDEVICE *pDXDevice)
         rc = VERR_NOT_SUPPORTED;
 
     RTListInit(&pDXDevice->listPendingQueries);
+#ifdef VBOX_WITH_DXMT
+    pDXDevice->fSubmitQueries = false;
+    pDXDevice->nsQueryBatch = 0;
+#endif
 
     if (SUCCEEDED(hr))
     {
@@ -4514,6 +4522,19 @@ static DECLCALLBACK(bool) vmsvga3dBackProcessPendingTasks(PVGASTATE pThis, PVGAS
 #endif
     }
 
+#ifdef VBOX_WITH_DXMT
+    /* EndQuery can run many times in one SVGA command buffer. Submit those
+     * results together at the FIFO boundary, then only poll the device. */
+    if (pDXDevice->fSubmitQueries)
+    {
+        pDXDevice->fSubmitQueries = false;
+        if (!RTListIsEmpty(&pDXDevice->listPendingQueries))
+        {
+            pDXDevice->pImmediateContext->Flush();
+            pDXDevice->nsQueryBatch = RTTimeNanoTS();
+        }
+    }
+#endif
     DXQUERY *pDXQuery, *pNext;
     RTListForEachSafe(&pDXDevice->listPendingQueries, pDXQuery, pNext, DXQUERY, nodePendingQuery)
     {
@@ -4524,6 +4545,12 @@ static DECLCALLBACK(bool) vmsvga3dBackProcessPendingTasks(PVGASTATE pThis, PVGAS
         RTListNodeRemove(&pDXQuery->nodePendingQuery);
         pDXQuery->u32QueryFlags &= ~DX_QUERY_F_PENDING;
     }
+#ifdef VBOX_WITH_DXMT
+    /* As with screen readback, bound the extra polling on an idle FIFO. */
+    if (   !RTListIsEmpty(&pDXDevice->listPendingQueries)
+        && RTTimeNanoTS() - pDXDevice->nsQueryBatch < UINT64_C(5000000))
+        fPollSoon = true;
+#endif
     return fPollSoon;
 }
 
@@ -4556,6 +4583,74 @@ static DECLCALLBACK(void) vmsvga3dBackDestroyOutputTarget(PVGASTATECC pThisCC, V
 
     dxHwOutputTargetDestroy(pOutputTarget);
 }
+
+
+#ifdef VBOX_WITH_DXMT
+/* DXMT copies UpdateSubresource data into its command buffer's upload
+ * allocator immediately. Avoid a full-size intermediate texture, Map and
+ * CopySubresourceRegion for each small color update. */
+static bool dxCanUploadColor2D(PVMSVGA3DSURFACE pSurface)
+{
+    PVMSVGA3DBACKENDSURFACE const p = pSurface->pBackendSurface;
+    if (   !p || p->enmResType != VMSVGA3D_RESTYPE_TEXTURE_2D || !p->u.pResource
+        || p->enmD3D11Usage != D3D11_USAGE_DEFAULT || pSurface->multiSampleCount > 1
+        || (pSurface->f.surfaceFlags & SVGA3D_SURFACE_BIND_DEPTH_STENCIL)
+        || pSurface->cxBlock != 1 || pSurface->cyBlock != 1
+        || pSurface->cbBlock != 4 || pSurface->cbPitchBlock != 4)
+        return false;
+    switch (p->enmDxgiFormat)
+    {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static DECLCALLBACK(int) vmsvga3dBackUploadTexture2D(PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage,
+                                                     SVGA3dBox const *pBox, VMSVGA3D_MAPPED_SURFACE const *pBuffer,
+                                                     uint32_t offBuffer, uint32_t cbPitch)
+{
+    PVMSVGA3DSTATE const pState = pThisCC->svga.p3dState;
+    AssertReturn(pState && pState->pBackend, VERR_INVALID_STATE);
+    PVMSVGA3DSURFACE pSurface;
+    int rc = vmsvga3dSurfaceFromSid(pState, pImage->sid, &pSurface);
+    AssertRCReturn(rc, rc);
+    if (!dxCanUploadColor2D(pSurface) || pBox->z != 0 || pBox->d != 1)
+        return VERR_NOT_SUPPORTED;
+
+    PVMSVGA3DMIPMAPLEVEL pMip;
+    rc = vmsvga3dMipmapLevel(pSurface, pImage->face, pImage->mipmap, &pMip);
+    ASSERT_GUEST_RETURN(RT_SUCCESS(rc), rc);
+    SVGA3dBox box = *pBox;
+    vmsvgaR3ClipBox(&pMip->mipmapSize, &box);
+    ASSERT_GUEST_RETURN(box.w && box.h && box.w <= UINT32_MAX / 4, VERR_INVALID_PARAMETER);
+    uint32_t const cbRow = box.w * 4;
+    if (!cbPitch)
+        cbPitch = cbRow;
+    if (cbPitch < cbRow)
+        return VERR_NOT_SUPPORTED; /* Preserve the existing short-row copy path. */
+    uint64_t const cbRead = (uint64_t)(box.h - 1) * cbPitch + cbRow;
+    ASSERT_GUEST_RETURN(offBuffer <= pBuffer->cbRow && cbRead <= pBuffer->cbRow - offBuffer, VERR_INVALID_PARAMETER);
+    RT_UNTRUSTED_VALIDATED_FENCE();
+
+    DXDEVICE *pDevice = dxDeviceGet(pState);
+    AssertReturn(pDevice->pImmediateContext, VERR_INVALID_STATE);
+    D3D11_BOX const dst = { box.x, box.y, 0, box.x + box.w, box.y + box.h, 1 };
+    UINT const iSubresource = D3D11CalcSubresource(pImage->mipmap, pImage->face, pSurface->cLevels);
+    pDevice->pImmediateContext->UpdateSubresource(pSurface->pBackendSurface->u.pResource, iSubresource, &dst,
+                                                 (uint8_t const *)pBuffer->pvData + offBuffer, cbPitch, 0);
+    return VINF_SUCCESS;
+}
+#endif
 
 
 static DECLCALLBACK(int) vmsvga3dBackSurfaceMap(PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage, SVGA3dBox const *pBox,
@@ -4598,6 +4693,17 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceMap(PVGASTATECC pThisCC, SVGA3dSurfa
     }
     ASSERT_GUEST_RETURN(clipBox.w && clipBox.h && clipBox.d, VERR_INVALID_PARAMETER);
 
+#ifdef VBOX_WITH_DXMT
+    /* A partial guest upload overwrites the entire mapped rectangle. DXMT
+     * may otherwise preserve a busy staging texture with a full memcpy.
+     * Discard only the intermediate, never the destination texture. */
+    if (   enmMapType == VMSVGA3D_SURFACE_MAP_WRITE && pBox && fMapFlags == VMSVGA3D_MAP_F_NONE
+        && dxCanUploadColor2D(pSurface))
+    {
+        enmMapType = VMSVGA3D_SURFACE_MAP_WRITE_DISCARD;
+        fMapFlags = VMSVGA3D_MAP_F_DYNAMIC_INTERMEDIATE | VMSVGA3D_MAP_F_EXACT_REGION;
+    }
+#endif
     D3D11_MAP d3d11MapType;
     switch (enmMapType)
     {
@@ -10242,7 +10348,7 @@ static DECLCALLBACK(int) vmsvga3dBackDXBeginQuery(PVGASTATECC pThisCC, PVMSVGA3D
 
 
 static int dxGetQueryResult(PVGASTATECC pThisCC, DXQUERY *pDXQuery,
-                            SVGADXQueryResultUnion *pQueryResult, uint32_t *pcbOut)
+                            SVGADXQueryResultUnion *pQueryResult, uint32_t *pcbOut, UINT fGetData)
 {
     DXDEVICE *pDXDevice = dxDeviceGet(pThisCC->svga.p3dState);
     AssertReturn(pDXDevice->pDevice, VERR_INVALID_STATE);
@@ -10265,7 +10371,7 @@ static int dxGetQueryResult(PVGASTATECC pThisCC, DXQUERY *pDXQuery,
     AssertPtrReturn(pDXQuery->pQuery, VERR_INVALID_STATE);
 
     DXQUERYRESULT dxQueryResult;
-    HRESULT hr = pDXDevice->pImmediateContext->GetData(pDXQuery->pQuery, &dxQueryResult, pQueryInfo->cbDataD3D11, 0);
+    HRESULT hr = pDXDevice->pImmediateContext->GetData(pDXQuery->pQuery, &dxQueryResult, pQueryInfo->cbDataD3D11, fGetData);
     Assert(SUCCEEDED(hr));
     if (hr != S_OK)
         return hr == S_FALSE ? VINF_TRY_AGAIN : VERR_NOT_AVAILABLE;
@@ -10331,7 +10437,12 @@ static int dxCheckQueryCompletion(PVGASTATECC pThisCC, DXQUERY *pDXQuery)
     SVGADXQueryResultUnion queryResult;
     uint32_t cbQuery = 0; /* Actual size of query data returned by backend. */
 
-    int rc = dxGetQueryResult(pThisCC, pDXQuery, &queryResult, &cbQuery);
+#ifdef VBOX_WITH_DXMT
+    UINT const fGetData = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+#else
+    UINT const fGetData = 0;
+#endif
+    int rc = dxGetQueryResult(pThisCC, pDXQuery, &queryResult, &cbQuery, fGetData);
     if (rc == VINF_SUCCESS) /* Can be VINF_TRY_AGAIN if the query is not finished. */
         vmsvga3dDXCbFinishQuery(pThisCC, pDXQuery->pDXContext, pDXQuery->queryId, &queryResult, cbQuery);
     else if (RT_FAILURE(rc))
@@ -10362,6 +10473,9 @@ static DECLCALLBACK(int) vmsvga3dBackDXEndQuery(PVGASTATECC pThisCC, PVMSVGA3DDX
     int rc = dxCheckQueryCompletion(pThisCC, pDXQuery);
     if (rc == VINF_TRY_AGAIN)
     {
+#ifdef VBOX_WITH_DXMT
+        pDXDevice->fSubmitQueries = true;
+#endif
         /* Add the query to the list of pending queries, if it is not in the list yet.
          * ProcessPendingTasks will check these queries and update them.
          */
@@ -10395,7 +10509,7 @@ static DECLCALLBACK(int) vmsvga3dBackDXEndQuerySync(PVGASTATECC pThisCC, PVMSVGA
     int rc;
     for (;;)
     {
-        rc = dxGetQueryResult(pThisCC, pDXQuery, pQueryResult, pcbOut);
+        rc = dxGetQueryResult(pThisCC, pDXQuery, pQueryResult, pcbOut, 0);
         if (rc != VINF_TRY_AGAIN)
             break;
 
@@ -14911,6 +15025,9 @@ static DECLCALLBACK(int) vmsvga3dBackQueryInterface(PVGASTATECC pThisCC, char co
                 p->pfnSurfaceMap   = vmsvga3dBackSurfaceMap;
                 p->pfnSurfaceUnmap = vmsvga3dBackSurfaceUnmap;
                 p->pfnEnsureResource = vmsvga3dBackEnsureResource;
+#ifdef VBOX_WITH_DXMT
+                p->pfnUploadTexture2D = vmsvga3dBackUploadTexture2D;
+#endif
             }
         }
         else

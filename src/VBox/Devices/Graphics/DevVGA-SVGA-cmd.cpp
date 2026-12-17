@@ -2339,29 +2339,50 @@ static int vmsvgaR3TransferSurfaceLevel(PVGASTATECC pThisCC,
         rc = vmsvga3dGetBoxDimensions(pThisCC, pImage, pBox, &dims);
         if (RT_SUCCESS(rc))
         {
-            for (uint32_t z = 0; z < map.box.d; ++z)
+            /* A tight slice can cross many guest pages. GboTransfer already
+             * walks those segments, so avoid looking up every row separately.
+             * Padded maps and narrow rectangles must preserve the gaps. */
+            uint64_t const cbSlice = (uint64_t)dims.cbRow * map.cRows;
+            bool const fTight =    dims.cbPitch > 0 && (uint32_t)dims.cbPitch == dims.cbRow
+                                && map.cbRowPitch == dims.cbRow && cbSlice <= UINT32_MAX;
+            uint32_t const cTransfers = fTight ? 1 : map.cRows;
+            uint32_t const cbTransfer = fTight ? (uint32_t)cbSlice : dims.cbRow;
+            /* Check the last byte before copying any slice. Single-row
+             * buffer mappings do not need a meaningful row pitch. */
+            uint64_t const offBase = (uint64_t)dims.offSubresource + dims.offBox;
+            if (   !cbTransfer || !map.cRows || !map.box.d || dims.cbRow != map.cbRow || dims.cRows != map.cRows
+                || (map.cRows > 1 && (dims.cbPitch <= 0 || dims.cbRow > (uint32_t)dims.cbPitch || dims.cbRow > map.cbRowPitch)))
+                rc = VERR_INVALID_PARAMETER;
+            else
             {
-                uint8_t *pu8Map = (uint8_t *)map.pvData + z * map.cbDepthPitch;
-                uint32_t offMob = dims.offSubresource + dims.offBox + z * dims.cbDepthPitch;
+                uint64_t const offLast = offBase + (uint64_t)(map.box.d - 1) * dims.cbDepthPitch;
+                uint64_t const cbSpan = (uint64_t)(cTransfers - 1) * (uint32_t)dims.cbPitch + cbTransfer;
+                if (offLast > pMob->Gbo.cbTotal || cbSpan > pMob->Gbo.cbTotal - offLast)
+                    rc = VERR_INVALID_PARAMETER;
+            }
+            RT_UNTRUSTED_VALIDATED_FENCE();
 
-                for (uint32_t iRow = 0; iRow < map.cRows; ++iRow)
+            for (uint32_t z = 0; z < map.box.d && RT_SUCCESS(rc); ++z)
+            {
+                uint8_t * const pu8Slice = (uint8_t *)map.pvData + (size_t)z * map.cbDepthPitch;
+                uint64_t const offSlice = offBase + (uint64_t)z * dims.cbDepthPitch;
+                for (uint32_t i = 0; i < cTransfers; ++i)
                 {
+                    uint8_t * const pu8Map = pu8Slice + (size_t)i * map.cbRowPitch;
+                    uint32_t const offMob = (uint32_t)(offSlice + (uint64_t)i * (uint32_t)dims.cbPitch);
                     if (enmTransfer == SVGA3D_READ_HOST_VRAM)
-                        rc = vmsvgaR3GboWrite(pSvgaR3State, &pMob->Gbo, offMob, pu8Map, dims.cbRow);
+                        rc = vmsvgaR3GboWrite(pSvgaR3State, &pMob->Gbo, offMob, pu8Map, cbTransfer);
                     else
-                        rc = vmsvgaR3GboRead(pSvgaR3State, &pMob->Gbo, offMob, pu8Map, dims.cbRow);
+                        rc = vmsvgaR3GboRead(pSvgaR3State, &pMob->Gbo, offMob, pu8Map, cbTransfer);
                     AssertRCBreak(rc);
-
-                    pu8Map += map.cbRowPitch;
-                    offMob += dims.cbPitch;
                 }
             }
         }
 
-        // vmsvga3dMapWriteBmpFile(&map, "Dynamic");
-
-        bool const fWritten = (enmTransfer == SVGA3D_WRITE_HOST_VRAM);
-        vmsvga3dSurfaceUnmap(pThisCC, pImage, &map, fWritten);
+        bool const fWritten = RT_SUCCESS(rc) && enmTransfer == SVGA3D_WRITE_HOST_VRAM;
+        int const rcUnmap = vmsvga3dSurfaceUnmap(pThisCC, pImage, &map, fWritten);
+        if (RT_SUCCESS(rc))
+            rc = rcUnmap;
     }
 
     return rc;
@@ -4079,6 +4100,19 @@ static int vmsvga3dCmdDXTransferFromBuffer(PVGASTATECC pThisCC, SVGA3dCmdDXTrans
         /* Check that the source is a buffer. */
         if (mapBuffer.format == SVGA3D_BUFFER && mapBuffer.box.h == 1 && mapBuffer.box.d == 1)
         {
+#ifdef VBOX_WITH_DXMT
+            VMSVGA3DBACKENDFUNCSMAP const *pFuncs = pThisCC->svga.pSvgaR3State->pFuncsMap;
+            if (pFuncs && pFuncs->pfnUploadTexture2D && imageBuffer.sid != imageSurface.sid)
+            {
+                rc = pFuncs->pfnUploadTexture2D(pThisCC, &imageSurface, &pCmd->destBox, &mapBuffer,
+                                                pCmd->srcOffset, pCmd->srcPitch);
+                if (rc != VERR_NOT_SUPPORTED)
+                {
+                    vmsvga3dSurfaceUnmap(pThisCC, &imageBuffer, &mapBuffer, false);
+                    return rc;
+                }
+            }
+#endif
             /*
              * Map the surface.
              */

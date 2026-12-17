@@ -484,6 +484,11 @@ typedef struct
     DECLCALLBACKMEMBER(int, pfnSurfaceMap,   (PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage, SVGA3dBox const *pBox, VMSVGA3D_SURFACE_MAP enmMapType, uint32_t fMapFlags, VMSVGA3D_MAPPED_SURFACE *pMap));
     DECLCALLBACKMEMBER(int, pfnSurfaceUnmap, (PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage, VMSVGA3D_MAPPED_SURFACE *pMap, bool fWritten));
     DECLCALLBACKMEMBER(int, pfnEnsureResource, (PVGASTATECC pThisCC, uint32_t sid));
+#ifdef VBOX_WITH_DXMT
+    DECLCALLBACKMEMBER(int, pfnUploadTexture2D, (PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage,
+                                                SVGA3dBox const *pBox, VMSVGA3D_MAPPED_SURFACE const *pBuffer,
+                                                uint32_t offBuffer, uint32_t cbPitch));
+#endif
 } VMSVGA3DBACKENDFUNCSMAP;
 
 typedef struct VMSVGA3DSHADER *PVMSVGA3DSHADER;
