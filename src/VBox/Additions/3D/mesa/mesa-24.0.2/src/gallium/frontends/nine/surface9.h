@@ -37,6 +37,8 @@ struct NineSurface9
 
     /* G3D state */
     struct pipe_transfer *transfer;
+    /* Conversion storage: width zero means a read-only lock. */
+    struct pipe_box write_box;
     struct pipe_surface *surface[2]; /* created on-demand (linear, sRGB) */
     int lock_count;
     uint8_t texture; /* rtype of container BaseTex or 0 */

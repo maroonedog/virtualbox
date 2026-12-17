@@ -101,6 +101,10 @@ struct svga_texture
    uint16_t *dirty;
 
    enum svga_surface_state surface_state;
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+   bool exported;
+   struct pipe_fence_handle *readback_fence;
+#endif
 
    /**
     * A cached backing host side surface to be used if this texture is being

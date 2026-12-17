@@ -1,4 +1,4 @@
-"""Build-free source checks and UP upload layout model for Windows VBoxNine."""
+"""Build-free source checks and transfer models for Windows VBoxNine."""
 from pathlib import Path
 import re
 import unittest
@@ -6,6 +6,8 @@ import unittest
 
 GALLIUM = Path(__file__).resolve().parents[3] / "mesa/mesa-24.0.2/src/gallium"
 NINE = GALLIUM / "frontends/nine"
+SVGA = GALLIUM / "drivers/svga"
+WDDM = Path(__file__).resolve().parents[4] / "win/Graphics/Video/disp/wddm"
 
 
 def function(path, name):
@@ -15,6 +17,68 @@ def function(path, name):
 
 
 class NineRendering(unittest.TestCase):
+    def test_conversion_regions(self):
+        for kind, api in (("Surface", "Rect"), ("Volume", "Box")):
+            path = NINE / (kind.lower() + "9.c")
+            lock = function(path, f"Nine{kind}9_Lock{api}")
+            unlock = function(path, f"Nine{kind}9_Unlock{api}")
+            self.assertRegex(lock, r"if \(Flags & D3DLOCK_READONLY\)\s+This->write_box.width = 0;")
+            self.assertIn("This->write_box = box;", lock)
+            self.assertIn("util_format_get_blockwidth", lock)
+            self.assertNotIn("This->desc.Width", unlock)
+            if kind == "Surface":
+                self.assertLess(unlock.index("nine_pointer_weakrelease"), unlock.index("if (!box->width)"))
+                self.assertEqual(unlock.count("box->x, box->y,"), 2)
+                self.assertIn("src_box.z = 0;", unlock)
+            else:
+                self.assertIn("This->data_internal && This->write_box.width", unlock)
+                self.assertEqual(unlock.count("box.x, box.y, box.z,"), 2)
+
+    def test_nested_notifications(self):
+        source = (WDDM / "gallium/GaDdi.cpp").read_text(encoding="utf-8")
+        self.assertEqual(source.count("fNotifyWrite = !pData->Flags.ReadOnly"), 2)
+        self.assertIn("cLocks == 0 && pAlloc->LockInfo.fNotifyWrite", source)
+        # A prior write must not leak into the next read-only lock group.
+        pending = True
+        for writes in ([False], [True, False], [False, True], [False, False]):
+            for depth, write in enumerate(writes):
+                pending = write or (depth > 0 and pending)
+            self.assertEqual(pending, any(writes))
+
+    def test_upload_and_map_failure(self):
+        mapping = function(SVGA / "svga_resource_texture.c", "svga_texture_transfer_map")
+        self.assertIn("!(usage & (PIPE_MAP_READ | PIPE_MAP_DIRECTLY))", mapping)
+        self.assertRegex(mapping, r"if \(!flushed && !\(usage & PIPE_MAP_UNSYNCHRONIZED\)\)"
+                                  r"\s*is_dirty = true;")
+        self.assertLess(mapping.index("if ((was_rendered_to || is_dirty) && can_use_upload)"),
+                        mapping.index("svga_texture_transfer_map_direct("))
+        self.assertIn("if (!map && can_use_upload)", mapping)
+        self.assertRegex(mapping, r"pipe_resource_reference\(&st->base.resource, NULL\);\s*FREE\(st\);")
+
+    def test_readback_poll(self):
+        path = SVGA / "svga_resource_texture.c"
+        ready = function(path, "svga_texture_readback_ready")
+        self.assertIn("(usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE", ready)
+        direct = function(path, "svga_texture_transfer_map_direct")
+        self.assertLess(direct.index("svga_texture_readback_ready("), direct.index("need_tex_readback("))
+        self.assertIn("svga_context_flush(svga, &tex->readback_fence);", direct)
+        self.assertEqual(direct.count("svga_texture_readback_ready("), 2)
+        eligible = function(path, "svga_can_reuse_readback")
+        for guard in ("PIPE_TEXTURE_2D", "last_level == 0", "PIPE_USAGE_DYNAMIC", "nr_samples <= 1",
+                      "bind == PIPE_BIND_SAMPLER_VIEW", "!tex->imported", "!tex->exported"):
+            self.assertIn(guard, eligible)
+        self.assertIn("SVGA_SURFACE_STATE_UPDATED", function(path, "need_tex_readback"))
+        destroy = function(SVGA / "svga_resource_buffer.c", "svga_resource_destroy")
+        self.assertIn("screen->fence_reference(screen, &tex->readback_fence, NULL);", destroy)
+
+    def test_buffer_wait(self):
+        mapping = function(SVGA / "svga_resource_buffer.c", "svga_buffer_transfer_map")
+        windows = re.sub(r"#ifndef VBOX_WITH_MESA3D_NINE_SVGA.*?#endif", "", mapping, flags=re.S)
+        readback = windows.split("if (need_buf_readback")[1].split("sbuf->dirty = false;")[0]
+        self.assertEqual(readback.count("svga_context_finish(svga);"), 1)
+        self.assertLess(readback.index("svga_buffer_upload_flush("), readback.index("SVGA3D_ReadbackGBSurface("))
+        self.assertLess(readback.index("SVGA3D_ReadbackGBSurface("), readback.index("svga_context_finish("))
+
     def test_event_poll(self):
         query = function(GALLIUM / "drivers/svga/svga_pipe_query.c", "svga_get_query_result")
         event = query.split("case PIPE_QUERY_GPU_FINISHED:")[1].split("break;")[0]

@@ -813,7 +813,7 @@ HRESULT APIENTRY GaDdiLock(HANDLE hDevice, D3DDDIARG_LOCK *pData)
                         break;
                 }
 
-                if (FAILED(hr))
+                if (FAILED(hr) && !(pData->Flags.DoNotWait && hr == D3DERR_WASSTILLDRAWING))
                 {
                     WARN(("LockRect failed, hr %x", hr));
                 }
@@ -821,6 +821,9 @@ HRESULT APIENTRY GaDdiLock(HANDLE hDevice, D3DDDIARG_LOCK *pData)
 
             if (SUCCEEDED(hr))
             {
+                if (pData->Flags.NotifyOnly)
+                    pAlloc->LockInfo.fNotifyWrite = !pData->Flags.ReadOnly
+                                                 || (pAlloc->LockInfo.cLocks && pAlloc->LockInfo.fNotifyWrite);
                 ++pAlloc->LockInfo.cLocks;
 
                 if (!pData->Flags.NotifyOnly)
@@ -898,14 +901,17 @@ HRESULT APIENTRY GaDdiLock(HANDLE hDevice, D3DDDIARG_LOCK *pData)
                                 &pAlloc->LockInfo.LockedBox,
                                 (D3DBOX *)pBox,
                                 dwD3DLockFlags);
-                if (FAILED(hr))
+                if (FAILED(hr) && !(pData->Flags.DoNotWait && hr == D3DERR_WASSTILLDRAWING))
                 {
-                    WARN(("LockRect failed, hr", hr));
+                    WARN(("LockBox failed, hr %x", hr));
                 }
             }
 
             if (SUCCEEDED(hr))
             {
+                if (pData->Flags.NotifyOnly)
+                    pAlloc->LockInfo.fNotifyWrite = !pData->Flags.ReadOnly
+                                                 || (pAlloc->LockInfo.cLocks && pAlloc->LockInfo.fNotifyWrite);
                 ++pAlloc->LockInfo.cLocks;
 
                 if (!pData->Flags.NotifyOnly)
@@ -1340,8 +1346,9 @@ HRESULT APIENTRY GaDdiUnlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *pData)
                 if (   enmD3DIfType == VBOXDISP_D3DIFTYPE_SURFACE
                     || enmD3DIfType == VBOXDISP_D3DIFTYPE_VOLUME_TEXTURE)
                 {
-                    /* Brute-force. */
-                    if (pAlloc->LockInfo.cLocks == 0)
+                    /* A read-only notification never changes the caller's
+                     * memory. A nested writer still requires one final sync. */
+                    if (pAlloc->LockInfo.cLocks == 0 && pAlloc->LockInfo.fNotifyWrite)
                     {
                         vboxVDbgPrintF((__FUNCTION__", sync to backend\n"));
                         GaD3DResourceSynchMem(pRc, /* fToBackend */ true);

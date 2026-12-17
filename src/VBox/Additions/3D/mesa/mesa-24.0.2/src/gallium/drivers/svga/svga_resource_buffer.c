@@ -166,7 +166,11 @@ svga_buffer_transfer_map(struct pipe_context *pipe,
 
       if (sbuf->dma.pending) {
          svga_buffer_upload_flush(svga, sbuf);
+#ifndef VBOX_WITH_MESA3D_NINE_SVGA
          svga_context_finish(svga);
+#endif
+         /* On WDDM the update is already in this command stream. The
+          * finish following ReadbackGBSurface covers both commands. */
       }
 
       assert(sbuf->handle);
@@ -452,6 +456,10 @@ svga_resource_destroy(struct pipe_screen *screen,
 
       ss->texture_timestamp++;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+      if (tex->readback_fence)
+         screen->fence_reference(screen, &tex->readback_fence, NULL);
+#endif
       svga_sampler_view_reference(&tex->cached_view, NULL);
 
       /*

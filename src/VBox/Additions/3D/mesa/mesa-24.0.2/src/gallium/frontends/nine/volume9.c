@@ -356,6 +356,21 @@ NineVolume9_LockBox( struct NineVolume9 *This,
         pLockedVolume->SlicePitch = This->transfer->layer_stride;
     }
 
+    /* Keep dirty tracking independent of the actual write. NO_DIRTY_UPDATE
+     * still modifies storage. Preserve full conversion for block formats. */
+    if (This->data_internal) {
+        if (Flags & D3DLOCK_READONLY)
+            This->write_box.width = 0;
+        else if (util_format_get_blockwidth(This->format_internal) != 1 ||
+                 util_format_get_blockheight(This->format_internal) != 1 ||
+                 util_format_get_blockwidth(This->info.format) != 1 ||
+                 util_format_get_blockheight(This->info.format) != 1)
+            u_box_3d(0, 0, 0, This->desc.Width, This->desc.Height, This->desc.Depth,
+                     &This->write_box);
+        else
+            This->write_box = box;
+    }
+
     if (!(Flags & (D3DLOCK_NO_DIRTY_UPDATE | D3DLOCK_READONLY))) {
         NineVolume9_MarkContainerDirty(This);
         NineVolume9_AddDirtyRegion(This, &box);
@@ -380,25 +395,19 @@ NineVolume9_UnlockBox( struct NineVolume9 *This )
     }
     --This->lock_count;
 
-    if (This->data_internal) {
-        struct pipe_box box;
-
-        u_box_3d(0, 0, 0, This->desc.Width, This->desc.Height, This->desc.Depth,
-                 &box);
-
-
+    if (This->data_internal && This->write_box.width) {
+        struct pipe_box box = This->write_box;
         if (This->data) {
             (void) util_format_translate_3d(This->info.format,
                                             This->data, This->stride,
                                             This->layer_stride,
-                                            0, 0, 0,
+                                            box.x, box.y, box.z,
                                             This->format_internal,
                                             This->data_internal,
                                             This->stride_internal,
                                             This->layer_stride_internal,
-                                            0, 0, 0,
-                                            This->desc.Width, This->desc.Height,
-                                            This->desc.Depth);
+                                            box.x, box.y, box.z,
+                                            box.width, box.height, box.depth);
         } else {
             nine_context_box_upload(This->base.device,
                                     &This->pending_uploads_counter,

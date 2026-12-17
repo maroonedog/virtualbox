@@ -214,6 +214,9 @@ svga_resource_get_handle(struct pipe_screen *screen,
             texture, svga_texture(texture)->key.cachable);
 
    svga_texture(texture)->key.cachable = 0;
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+   svga_texture(texture)->exported = true;
+#endif
 
    stride = util_format_get_nblocksx(texture->format, texture->width0) *
             util_format_get_blocksize(texture->format);
@@ -223,14 +226,47 @@ svga_resource_get_handle(struct pipe_screen *screen,
 }
 
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+/* Limit reuse to private, single-image dynamic textures. Render targets,
+ * shared surfaces and mip chains can change outside this CPU write path. */
+static inline bool
+svga_can_reuse_readback(const struct svga_texture *tex)
+{
+   return tex->b.target == PIPE_TEXTURE_2D && tex->b.last_level == 0 &&
+          tex->b.usage == PIPE_USAGE_DYNAMIC && tex->b.nr_samples <= 1 &&
+          tex->b.bind == PIPE_BIND_SAMPLER_VIEW && !tex->imported && !tex->exported;
+}
+
+static bool
+svga_texture_readback_ready(struct svga_texture *tex, unsigned usage)
+{
+   struct pipe_screen *screen = tex->b.screen;
+   if (!tex->readback_fence)
+      return true;
+   if (!screen->fence_finish(screen, NULL, tex->readback_fence,
+                             (usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE))
+      return false;
+   screen->fence_reference(screen, &tex->readback_fence, NULL);
+   return true;
+}
+#endif
+
 /**
  * Determine if we need to read back a texture image before mapping it.
  */
 static inline bool
 need_tex_readback(struct svga_transfer *st)
 {
-   if (st->base.usage & PIPE_MAP_READ)
+   if (st->base.usage & PIPE_MAP_READ) {
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+      struct svga_texture *tex = svga_texture(st->base.resource);
+      /* Direct writes leave a valid guest copy. TransferFromBuffer and
+       * GPU copies set RENDERED, requiring a new readback. */
+      if (svga_can_reuse_readback(tex) && tex->surface_state == SVGA_SURFACE_STATE_UPDATED)
+         return false;
+#endif
       return true;
+   }
 
    if ((st->base.usage & PIPE_MAP_WRITE) &&
        ((st->base.usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) == 0)) {
@@ -340,14 +376,27 @@ svga_texture_transfer_map_direct(struct svga_context *svga,
    unsigned w, h, nblocksx, nblocksy;
    unsigned usage = st->base.usage;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+   /* A prior DONOTWAIT lock may already have submitted this readback.
+    * Do not reissue it or access guest storage while it is pending. */
+   if (!svga_texture_readback_ready(tex, usage))
+      return NULL;
+#endif
    if (need_tex_readback(st)) {
       svga_surfaces_flush(svga);
 
       if (!svga->swc->force_coherent || tex->imported) {
          /* Readback the whole surface */
          readback_texture_surface(svga, tex, surf);
-
-         svga_context_finish(svga);
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+         if (svga_can_reuse_readback(tex)) {
+            svga_context_flush(svga, &tex->readback_fence);
+            if (!svga_texture_readback_ready(tex, usage))
+               return NULL;
+         }
+         else
+#endif
+            svga_context_finish(svga);
       }
       /*
        * Note: if PIPE_MAP_DISCARD_WHOLE_RESOURCE were specified
@@ -355,8 +404,7 @@ svga_texture_transfer_map_direct(struct svga_context *svga,
        */
       svga_clear_texture_rendered_to(tex);
    }
-   else {
-      assert(usage & PIPE_MAP_WRITE);
+   else if (usage & PIPE_MAP_WRITE) {
       if ((usage & PIPE_MAP_UNSYNCHRONIZED) == 0) {
          if (svga_is_texture_level_dirty(tex, st->slice, level)) {
             /*
@@ -553,7 +601,8 @@ svga_texture_transfer_map(struct pipe_context *pipe,
     * command buffer and there is no pending primitives, clear
     * the dirty masks of this surface.
     */
-   if (sws->surface_is_flushed(sws, surf) &&
+   const bool flushed = sws->surface_is_flushed(sws, surf);
+   if (flushed &&
        (svga_have_vgpu10(svga) ||
         !svga_hwtnl_has_pending_prim(svga->hwtnl))) {
       svga_clear_texture_dirty(tex);
@@ -565,7 +614,7 @@ svga_texture_transfer_map(struct pipe_context *pipe,
    }
    else {
       bool can_use_upload = tex->can_use_upload &&
-                            !(st->base.usage & PIPE_MAP_READ);
+                            !(usage & (PIPE_MAP_READ | PIPE_MAP_DIRECTLY));
       bool was_rendered_to =
          svga_was_texture_rendered_to(svga_texture(texture));
       bool is_dirty = svga_is_texture_dirty(svga_texture(texture));
@@ -576,6 +625,13 @@ svga_texture_transfer_map(struct pipe_context *pipe,
        * we'll first try to map directly to the GB surface, if it is blocked,
        * then we'll try the upload buffer.
        */
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+      /* Even a clean texture can still be referenced by queued draws.
+       * Mapping it directly forces a flush in vmw_svga_winsys_surface_map.
+       * TransferFromBuffer keeps the update ordered after those draws. */
+      if (!flushed && !(usage & PIPE_MAP_UNSYNCHRONIZED))
+         is_dirty = true;
+#endif
       if ((was_rendered_to || is_dirty) && can_use_upload) {
          map = svga_texture_transfer_map_upload(svga, st);
       }
@@ -599,12 +655,15 @@ svga_texture_transfer_map(struct pipe_context *pipe,
       /* If upload fails, then try direct map again without forcing it
        * to DONTBLOCK.
        */
-      if (!map) {
+      if (!map && can_use_upload) {
          map = svga_texture_transfer_map_direct(svga, st);
       }
    }
 
    if (!map) {
+      /* Failed nonblocking maps are retried by the caller. Release the
+       * reference acquired above on every attempt, not just on unmap. */
+      pipe_resource_reference(&st->base.resource, NULL);
       FREE(st);
    }
    else {
