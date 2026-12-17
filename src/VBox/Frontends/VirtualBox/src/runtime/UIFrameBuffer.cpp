@@ -1266,6 +1266,46 @@ void UIFrameBufferPrivate::updateCoordinateSystem()
         m_transform = m_transform.scale(1.0 / devicePixelRatio(), 1.0 / devicePixelRatio());
 }
 
+#ifdef VBOX_WS_MAC
+/* Keep the sample origin stable across paint events. With fractional scaling,
+ * Qt's rasterizer can round to a different source pixel when a span starts
+ * at a different clip edge. Render only the touched, screen-aligned tiles.
+ * The scratch image is reused across the entire paint, not per tile. */
+static void drawScaledGuestImage(QPainter &painter, const QImage &image, const QSize &size,
+                                 const QRect &dirty, const QPoint &scroll, bool fSmooth)
+{
+    const QRect visible = dirty.translated(scroll).intersected(QRect(QPoint(), size));
+    if (visible.isEmpty())
+        return;
+
+    const int side = 256;
+    const bool fExact =    (size.width() == image.width() || size.width() == image.width() * 2)
+                        && (size.height() == image.height() || size.height() == image.height() * 2);
+    QImage tile;
+    if (!fExact)
+        tile = QImage(side, side, QImage::Format_RGB32);
+    if (tile.isNull())
+    {
+        /* Exact 1:1 or 2:1 sampling, or allocation failure. */
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, fSmooth);
+        painter.drawImage(QRectF(-scroll.x(), -scroll.y(), size.width(), size.height()), image, QRectF(image.rect()));
+        return;
+    }
+
+    QPainter raster(&tile);
+    raster.setRenderHint(QPainter::SmoothPixmapTransform, fSmooth);
+    raster.setCompositionMode(QPainter::CompositionMode_Source);
+    for (int y = visible.top() / side * side; y <= visible.bottom(); y += side)
+        for (int x = visible.left() / side * side; x <= visible.right(); x += side)
+        {
+            raster.drawImage(QRectF(-x, -y, size.width(), size.height()), image, QRectF(image.rect()));
+            /* Never copy the unused portion of an edge tile. */
+            const QRect part = visible.intersected(QRect(x, y, side, side));
+            painter.drawImage(part.topLeft() - scroll, tile, part.translated(-x, -y));
+        }
+}
+#endif /* VBOX_WS_MAC */
+
 void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
 {
     /* Make sure cached image is valid: */
@@ -1321,10 +1361,13 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
         case UIVisualStateType_Scale:
         {
 #ifdef VBOX_WS_MAC
-            /* On OSX for Qt5 we need to fill the backing store first: */
-            painter.setCompositionMode(QPainter::CompositionMode_Source);
-            painter.fillRect(paintRect, QColor(Qt::black));
-            painter.setCompositionMode(QPainter::CompositionMode_SourceAtop);
+            /* The scaled path replaces every dirty pixel with opaque RGB. */
+            if (!fScale)
+            {
+                painter.setCompositionMode(QPainter::CompositionMode_Source);
+                painter.fillRect(paintRect, QColor(Qt::black));
+                painter.setCompositionMode(QPainter::CompositionMode_SourceAtop);
+            }
 #endif /* VBOX_WS_MAC */
 
             break;
@@ -1368,12 +1411,14 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
         /* The guest owns the pixels. Paint synchronously under the existing
          * frame-buffer lock, without allocating a scaled full-screen image. */
         const qreal dDpr = devicePixelRatio();
-        const QRectF target(-m_pMachineView->contentsX() / dDpr, -m_pMachineView->contentsY() / dDpr,
-                            effectiveSize.width() / dDpr, effectiveSize.height() / dDpr);
         painter.save();
         painter.setClipRegion(pEvent->region(), Qt::IntersectClip);
-        painter.setRenderHint(QPainter::SmoothPixmapTransform, enmMode == Qt::SmoothTransformation);
-        painter.drawImage(target, m_image, QRectF(m_image.rect()));
+        painter.scale(1.0 / dDpr, 1.0 / dDpr);
+        if (m_pMachineView->visualStateType() != UIVisualStateType_Seamless)
+            painter.setCompositionMode(QPainter::CompositionMode_Source); /* The framebuffer is opaque RGB32. */
+        drawScaledGuestImage(painter, m_image, effectiveSize, paintRectHiDPI,
+                             QPoint(m_pMachineView->contentsX(), m_pMachineView->contentsY()),
+                             enmMode == Qt::SmoothTransformation);
         painter.restore();
     }
     else

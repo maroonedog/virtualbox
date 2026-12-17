@@ -23,6 +23,7 @@ zstd=$(brew --prefix zstd)/lib/libzstd.a
 [[ $("$llvm/bin/llvm-config" --version) == 15.* ]]
 qt=$(brew --prefix)
 if [[ ! -e "$qt/lib/QtCore.framework/QtCore" ]]; then qt=$(brew --prefix qtbase); fi
+python3 tools/bin/tst-darwin-paint.py "$qt"
 tools=$(dirname "$(find -L "$(brew --prefix qtbase)" -type f -name moc -print -quit)")
 lrelease=$(find -L "$(brew --prefix qttools)" -type f -name lrelease -print -quit)
 [[ -x $tools/moc && -x $tools/rcc && -x $tools/uic && -x $lrelease ]]
