@@ -100,8 +100,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.InputLayout);
     state.add((size_t)v.SOLayout);
     state.add((size_t)v.RasterizationEnabled);
-    /* don't add blend */
-    // state.add((size_t)v.BlendState);
+    state.add(v.BlendState->PipelineHash(v.NumColorAttachments));
     state.add((size_t)v.DepthStencilFormat);
     state.add((size_t)v.TopologyClass);
     state.add((size_t)v.IndexBufferFormat);

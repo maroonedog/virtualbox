@@ -3,6 +3,7 @@
 #if defined(__APPLE__) && defined(DXMT_NATIVE)
 #include "Metal.hpp"
 #include "d3d11_shader.hpp"
+#include "../winemetal/unix/vbox_pipeline_archive.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <condition_variable>
 #include <cstdio>
@@ -21,8 +22,8 @@
 
 namespace dxmt {
 
-// Stores AIR metallibs, never Metal objects, PSOs or guest-provided paths.
-// One instance belongs to the device's pipeline cache, outliving compile jobs.
+// Per-device AIR files and native pipeline archives share a private directory.
+// The device joins its compilation workers before closing either writer.
 class MetallibCache {
 public:
   using Digest = std::array<uint8_t, CC_SHA256_DIGEST_LENGTH>;
@@ -42,8 +43,18 @@ public:
       available_.notify_one();
       pthread_join(writer_, nullptr);
     }
+    VBoxDxmtCloseArchive(archive_);
     if (directory_ >= 0)
       close(directory_);
+  }
+
+  void *pipelineArchive(WMT::Device device) {
+    std::call_once(archive_init_, [&] {
+      std::call_once(init_, [&] { initialize(device); });
+      if (directory_ >= 0)
+        archive_ = VBoxDxmtOpenArchive(device.handle, directory_);
+    });
+    return archive_;
   }
 
   bool makeKey(WMT::Device device, ManagedShader shader, const ShaderVariant &variant, Digest &key) {
@@ -259,6 +270,8 @@ private:
     }
   }
 
+  std::once_flag archive_init_;
+  void *archive_ = nullptr;
   std::once_flag init_;
   Digest environment_{};
   int directory_ = -1;

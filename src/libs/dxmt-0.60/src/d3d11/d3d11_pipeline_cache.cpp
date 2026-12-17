@@ -168,10 +168,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       so_layouts;
   dxmt::mutex mutex_so_;
 
-#if defined(__APPLE__) && defined(DXMT_NATIVE)
-  MetallibCache library_cache_;
-#endif
-
   // Cached PSOs retain Com pointers to shader tasks owned by this map.
   std::unordered_map<Sha1Hash, std::unique_ptr<CachedSM50Shader>> shaders_;
   std::shared_mutex mutex_shares;
@@ -227,7 +223,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
     auto shader = std::make_unique<CachedSM50Shader>(device, sm50, sha1, reflection);
 #if defined(__APPLE__) && defined(DXMT_NATIVE)
-    shader->library_cache = &library_cache_;
+    shader->library_cache = &device->GetMetallibCache();
     shader->bytecode_digest = MetallibCache::digest(pBytecode, BytecodeLength);
 #endif
     {

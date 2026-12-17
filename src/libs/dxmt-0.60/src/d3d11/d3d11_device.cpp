@@ -13,6 +13,8 @@
 #include "d3d11_private.h"
 #include "d3d11_query.hpp"
 #include "d3d11_shader.hpp"
+#include "d3d11_metallib_cache.hpp"
+#include "log/log.hpp"
 #include "d3d11_swapchain.hpp"
 #include "d3d11_state_object.hpp"
 #include "dxgi_interfaces.h"
@@ -33,6 +35,42 @@
 #include "util_win32_compat.h"
 
 namespace dxmt {
+
+WMT::Reference<WMT::RenderPipelineState>
+MTLD3D11Device::NewRenderState(const WMTRenderPipelineInfo &info, WMT::Error &error) {
+  auto device = GetMTLDevice();
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  if (auto archive = GetMetallibCache().pipelineArchive(device)) {
+    int hit = 0;
+    auto state = VBoxDxmtNewRenderState(archive, device.handle, &info, &error.handle, &hit);
+    if (hit) {
+      TRACE("DXMT render pipeline archive hit");
+    } else {
+      TRACE("DXMT render pipeline archive miss");
+    }
+    return WMT::Reference<WMT::RenderPipelineState>(state);
+  }
+#endif
+  return device.newRenderPipelineState(info, error);
+}
+
+WMT::Reference<WMT::ComputePipelineState>
+MTLD3D11Device::NewComputeState(const WMT::Function &function, WMT::Error &error) {
+  auto device = GetMTLDevice();
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  if (auto archive = GetMetallibCache().pipelineArchive(device)) {
+    int hit = 0;
+    auto state = VBoxDxmtNewComputeState(archive, device.handle, function.handle, &error.handle, &hit);
+    if (hit) {
+      TRACE("DXMT compute pipeline archive hit");
+    } else {
+      TRACE("DXMT compute pipeline archive miss");
+    }
+    return WMT::Reference<WMT::ComputePipelineState>(state);
+  }
+#endif
+  return device.newComputePipelineState(function, error);
+}
 
 template<>
 struct task_trait<IMTLThreadpoolWork*> {
@@ -1033,6 +1071,10 @@ public:
     return m_container->GetMTLDevice();
   }
 
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  MetallibCache &GetMetallibCache() override { return library_cache_; }
+#endif
+
   void SubmitThreadgroupWork(IMTLThreadpoolWork *pWork) override {
     scheduler_.submit(pWork);
   }
@@ -1134,6 +1176,9 @@ private:
       depthstencil_states;
 
   std::unique_ptr<MTLD3D11CommandListPoolBase> commandlist_pool_;
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  MetallibCache library_cache_;
+#endif
   std::unique_ptr<MTLD3D11PipelineCacheBase> pipeline_cache_;
   Device& device_;
   // Members are destroyed in reverse order. Join compilation workers before

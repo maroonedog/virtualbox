@@ -10,6 +10,9 @@
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../unix_thunks.h"
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+# include "vbox_pipeline_archive.h"
+#endif
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -310,7 +313,13 @@ _MTLDevice_newLibrary(void *obj) {
   dispatch_data_t data = dispatch_data_create(params->bytecode.ptr, params->bytecode_length, NULL, NULL);
   NSError *err = NULL;
   params->ret_library = (obj_handle_t)[device newLibraryWithData:data error:&err];
+#ifdef DXMT_NATIVE
+  /* Native shader tasks own the error via WMT::Reference. NSError out
+   * parameters are autoreleased, including on a rejected disk cache hit. */
+  params->ret_error = (obj_handle_t)[err retain];
+#else
   params->ret_error = (obj_handle_t)err;
+#endif
   dispatch_release(data);
   return STATUS_SUCCESS;
 }
@@ -465,24 +474,27 @@ MTLMeshRenderPipelineDescriptor ()
 
 #endif
 
-static NTSTATUS
-_MTLDevice_newRenderPipelineState(void *obj) {
-  struct unixcall_mtldevice_newrenderpso *params = obj;
-  const struct WMTRenderPipelineInfo *info = params->info.ptr;
+static MTLRenderPipelineDescriptor *
+newRenderDescriptor(const struct WMTRenderPipelineInfo *info) {
   MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
 
   for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = (MTLPixelFormat)info->colors[i].pixel_format;
-    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
+    if (info->colors[i].pixel_format == WMTPixelFormatInvalid)
+      continue;
+    MTLRenderPipelineColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
+    color.pixelFormat = (MTLPixelFormat)info->colors[i].pixel_format;
+    color.blendingEnabled = info->colors[i].blending_enabled;
+    color.writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
 
-    descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
-    descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
+    if (!info->colors[i].blending_enabled)
+      continue;
+    color.alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
+    color.rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
 
-    descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
-    descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
-    descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
-    descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
+    color.sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
+    color.sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
+    color.destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
+    color.destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
   }
 
   for (unsigned i = 0; i < 31; i++) {
@@ -510,6 +522,28 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
 
+  return descriptor;
+}
+
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+obj_handle_t
+VBoxDxmtNewRenderState(void *archive, obj_handle_t device, const struct WMTRenderPipelineInfo *info,
+                       obj_handle_t *error, int *archive_hit) {
+  @autoreleasepool {
+    MTLRenderPipelineDescriptor *descriptor = newRenderDescriptor(info);
+    NSError *err = nil;
+    id<MTLRenderPipelineState> state = vboxNewRenderState(archive, (id<MTLDevice>)device, descriptor, &err, archive_hit);
+    [descriptor release];
+    *error = (obj_handle_t)[err retain];
+    return (obj_handle_t)state;
+  }
+}
+#endif
+
+static NTSTATUS
+_MTLDevice_newRenderPipelineState(void *obj) {
+  struct unixcall_mtldevice_newrenderpso *params = obj;
+  MTLRenderPipelineDescriptor *descriptor = newRenderDescriptor(params->info.ptr);
   NSError *err = NULL;
   params->ret_pso =
       (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor error:&err];
@@ -525,17 +559,22 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
   MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
 
   for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = (MTLPixelFormat)info->colors[i].pixel_format;
-    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
+    if (info->colors[i].pixel_format == WMTPixelFormatInvalid)
+      continue;
+    MTLRenderPipelineColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
+    color.pixelFormat = (MTLPixelFormat)info->colors[i].pixel_format;
+    color.blendingEnabled = info->colors[i].blending_enabled;
+    color.writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
 
-    descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
-    descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
+    if (!info->colors[i].blending_enabled)
+      continue;
+    color.alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
+    color.rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
 
-    descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
-    descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
-    descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
-    descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
+    color.sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
+    color.sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
+    color.destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
+    color.destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
   }
 
   for (unsigned i = 0; i < 31; i++) {

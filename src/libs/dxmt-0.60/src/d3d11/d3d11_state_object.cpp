@@ -246,7 +246,8 @@ public:
   friend class MTLD3D11DeviceContext;
   MTLD3D11BlendState(MTLD3D11Device *device, const D3D11_BLEND_DESC1 &desc)
       : ManagedDeviceChild<IMTLD3D11BlendState>(device), desc_(desc), d3d10_(this) {
-    dual_source_blending_ =
+    std::hash<D3D11_BLEND_DESC1>::hashTargets(desc_, pipeline_hashes_);
+    dual_source_blending_ = desc_.RenderTarget[0].BlendEnable &&
         (desc_.RenderTarget[0].SrcBlend >= D3D11_BLEND_SRC1_COLOR ||
          desc_.RenderTarget[0].SrcBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
          desc_.RenderTarget[0].DestBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
@@ -306,6 +307,10 @@ public:
 
   bool IsDualSourceBlending() { return dual_source_blending_; }
 
+  size_t PipelineHash(uint32_t num_rt) const override {
+    return pipeline_hashes_[desc_.IndependentBlendEnable ? num_rt : 1];
+  }
+
   void SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo *info, uint32_t num_rt) {
     for (unsigned rt = 0; rt < num_rt; rt++) {
       auto i = desc_.IndependentBlendEnable ? rt : 0;
@@ -347,6 +352,7 @@ public:
 
 private:
   const D3D11_BLEND_DESC1 desc_;
+  size_t pipeline_hashes_[9]{};
   bool dual_source_blending_;
   MTLD3D10BlendState d3d10_;
 };
@@ -559,8 +565,9 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   if (!ppDepthStencilState)
     return S_FALSE;
 
-  if (cache.contains(*pDesc)) {
-    cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
+  auto [it, inserted] = cache.try_emplace(*pDesc);
+  if (!inserted) {
+    it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
     return S_OK;
   }
 
@@ -613,32 +620,26 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
       info.depth_compare_function = WMTCompareFunctionAlways;
       info.depth_write_enabled = false;
       auto depthstencil_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
-      cache.emplace(*pDesc,
-                    std::make_unique<MTLD3D11DepthStencilState>(
-                        device, state_default, stencil_effective_disabled,
-                        depthstencil_effective_disabled, *pDesc));
+      it->second = std::make_unique<MTLD3D11DepthStencilState>(
+          device, state_default, stencil_effective_disabled, depthstencil_effective_disabled, *pDesc);
     } else {
       // stencil_effective_disabled has no depth either...
-      cache.emplace(*pDesc,
-                    std::make_unique<MTLD3D11DepthStencilState>(
-                        device, state_default, stencil_effective_disabled,
-                        stencil_effective_disabled, *pDesc));
+      it->second = std::make_unique<MTLD3D11DepthStencilState>(
+          device, state_default, stencil_effective_disabled, stencil_effective_disabled, *pDesc);
     }
   } else {
     if (pDesc->DepthEnable) {
       info.depth_compare_function = WMTCompareFunctionAlways;
       info.depth_write_enabled = false;
       auto depth_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
-      cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
-                                device, state_default, state_default,
-                                depth_effective_disabled, *pDesc));
+      it->second = std::make_unique<MTLD3D11DepthStencilState>(
+          device, state_default, state_default, depth_effective_disabled, *pDesc);
     } else {
-      cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
-                                device, state_default, state_default,
-                                state_default, *pDesc));
+      it->second = std::make_unique<MTLD3D11DepthStencilState>(
+          device, state_default, state_default, state_default, *pDesc);
     }
   }
-  cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
+  it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
   return S_OK;
 }
 
@@ -656,14 +657,10 @@ HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
   if (!ppRasterizerState)
     return S_FALSE;
 
-  if (cache.contains(*pRasterizerDesc)) {
-    cache.at(*pRasterizerDesc)->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
-    return S_OK;
-  }
-
-  cache.emplace(*pRasterizerDesc, std::make_unique<MTLD3D11RasterizerState>(
-                                      device, pRasterizerDesc));
-  cache.at(*pRasterizerDesc)->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
+  auto [it, inserted] = cache.try_emplace(*pRasterizerDesc);
+  if (inserted)
+    it->second = std::make_unique<MTLD3D11RasterizerState>(device, pRasterizerDesc);
+  it->second->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
 
   return S_OK;
 }
@@ -687,8 +684,9 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
   if (!ppSamplerState)
     return S_FALSE;
 
-  if (cache.contains(*pSamplerDesc)) {
-    cache.at(*pSamplerDesc)->QueryInterface(IID_PPV_ARGS(ppSamplerState));
+  auto [it, inserted] = cache.try_emplace(*pSamplerDesc);
+  if (!inserted) {
+    it->second->QueryInterface(IID_PPV_ARGS(ppSamplerState));
     return S_OK;
   }
 
@@ -771,10 +769,8 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
 
   auto mtl_sampler = device->GetMTLDevice().newSamplerState(info);
 
-  cache.emplace(*pSamplerDesc, std::make_unique<MTLD3D11SamplerState>(
-                                   device, info, std::move(mtl_sampler), desc,
-                                   desc.MipLODBias));
-  cache.at(*pSamplerDesc)->QueryInterface(IID_PPV_ARGS(ppSamplerState));
+  it->second = std::make_unique<MTLD3D11SamplerState>(device, info, std::move(mtl_sampler), desc, desc.MipLODBias);
+  it->second->QueryInterface(IID_PPV_ARGS(ppSamplerState));
 
   return S_OK;
 };
@@ -807,14 +803,10 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
   desc_normalized.IndependentBlendEnable =
       bool(desc_normalized.IndependentBlendEnable);
 
-  if (cache.contains(desc_normalized)) {
-    cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
-    return S_OK;
-  }
-
-  cache.emplace(desc_normalized,
-                std::make_unique<MTLD3D11BlendState>(device, desc_normalized));
-  cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
+  auto [it, inserted] = cache.try_emplace(desc_normalized);
+  if (inserted)
+    it->second = std::make_unique<MTLD3D11BlendState>(device, desc_normalized);
+  it->second->QueryInterface(IID_PPV_ARGS(ppBlendState));
 
   return S_OK;
 }

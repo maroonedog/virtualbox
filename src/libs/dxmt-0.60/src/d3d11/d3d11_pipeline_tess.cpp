@@ -88,6 +88,10 @@ public:
     if (PixelShader && !PixelShader->GetShader(&ps)) {
       return PixelShader.ptr();
     }
+    if (!vs.Function || !hs.Function || !ds.Function || (PixelShader && !ps.Function)) {
+      ERR("Cannot create a render pipeline with a failed shader");
+      return this;
+    }
 
     WMTMeshRenderPipelineInfo info_mesh;
     WMT::InitializeMeshRenderPipelineInfo(info_mesh);
@@ -178,7 +182,7 @@ public:
     info.immutable_vertex_buffers = (1 << 20) |  (1 << 21) |  (1 << 22) | (1 << 23) |  (1 << 29) |  (1 << 30);
     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
 
-    state_rasterization_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    state_rasterization_ = device_->NewRenderState(info, err);
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ", err.description().getUTF8String());
     }
