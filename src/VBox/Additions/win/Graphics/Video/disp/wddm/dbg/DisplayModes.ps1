@@ -46,9 +46,11 @@ namespace VBoxProbe {
   [PreserveSig] int EnumDisplayModes(uint flags, IntPtr filter, IntPtr ctx, IntPtr callback);
  }
  public static class Modes {
+  [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
   [DllImport("d3d9.dll", ExactSpelling=true)]
   [return: MarshalAs(UnmanagedType.Interface)]
   static extern D3D9 Direct3DCreate9(uint sdk);
+  [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
   [DllImport("ddraw.dll", ExactSpelling=true)]
   static extern int DirectDrawCreateEx(IntPtr guid, [MarshalAs(UnmanagedType.Interface)] out DirectDraw7 dd,
                                       ref Guid iid, IntPtr outer);
@@ -105,9 +107,12 @@ namespace VBoxProbe {
   }
   public static string Run(bool directDraw) {
    StringBuilder log=new StringBuilder();
-   if(!directDraw) log.AppendLine("Process bits="+(IntPtr.Size*8)+" arch="+Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE"));
-   if(!directDraw) try { Probe9(log); } catch(Exception e) { log.AppendLine("D3D9 "+e.Message); }
-   else try { Probe7(log); } catch(Exception e) { log.AppendLine("DDraw7 "+e.Message); }
+   if (directDraw) {
+     try { Probe7(log); } catch(Exception e) { log.AppendLine("DDraw7 "+e.Message); }
+   } else {
+     log.AppendLine("Process bits="+(IntPtr.Size*8)+" arch="+Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE"));
+     try { Probe9(log); } catch(Exception e) { log.AppendLine("D3D9 "+e.Message); }
+   }
    return log.ToString();
   }
  }
