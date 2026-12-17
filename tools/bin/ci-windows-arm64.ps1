@@ -112,7 +112,14 @@ $inf = Get-ChildItem 'out\win.arm64\release' -Recurse -Filter VBoxWddm.inf -File
 if (!$inf) { throw 'Missing generated VBoxWddm.inf' }
 Copy-Item $inf.FullName build-results
 $driverInf = Get-Content build-results\VBoxWddm.inf -Raw
+# D3D version slots share VBoxDX, but the installed driver inventory lists each DLL once.
+foreach ($key in 'InstalledDisplayDrivers','UserModeDriverName','UserModeDriverNameWow') {
+    if ([regex]::Matches($driverInf, "(?im)^HKR,,\s*$key,").Count -ne 1) {
+        throw "Expected a single INF registration for $key"
+    }
+}
 foreach ($entry in 'NTARM64.6.0','VBoxWDDM.Display_wow64  = 10,SysWow64',
+                    'InstalledDisplayDrivers, %REG_MULTI_SZ%, VBoxDispD3D, VBoxDX, VBoxDispD3D-x86, VBoxDX-x86',
                     'UserModeDriverNameWow,   %REG_MULTI_SZ%, VBoxDispD3D-x86.dll, VBoxDX-x86.dll, VBoxDX-x86.dll',
                     'OpenGLDriverNameWoW, %REG_MULTI_SZ%, VBoxGL-x86') {
     if (!$driverInf.Contains($entry)) { throw "Missing ARM64/WOW64 INF setting: $entry" }

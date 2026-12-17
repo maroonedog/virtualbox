@@ -751,12 +751,103 @@ STDMETHODIMP GaDirect3D9Ex::GetAdapterIdentifier(UINT Adapter,
     return hr;
 }
 
+/* Nine has no monitor enumeration API. Query the display attached to the
+ * VBoxWddm.inf PCI adapter, not a possibly unrelated host/remote desktop.
+ * This single-adapter wrapper prefers the primary VirtualBox output. */
+static bool gaFindDisplay(DISPLAY_DEVICEA *pDisplay)
+{
+    static const char s_szPciId[] = "PCI\\VEN_80EE&DEV_BEEF";
+    bool fFound = false;
+    for (DWORD i = 0; ; ++i)
+    {
+        DISPLAY_DEVICEA dev = {};
+        dev.cb = sizeof(dev);
+        if (!EnumDisplayDevicesA(NULL, i, &dev, 0))
+            return fFound;
+        if (   !(dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)
+            || (dev.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER)
+            || RTStrNICmp(dev.DeviceID, s_szPciId, sizeof(s_szPciId) - 1) != 0)
+            continue;
+        char const ch = dev.DeviceID[sizeof(s_szPciId) - 1];
+        if (ch && ch != '&' && ch != '\\')
+            continue;
+        if (!fFound || (dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE))
+        {
+            *pDisplay = dev;
+            fFound = true;
+            if (dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)
+                return true;
+        }
+    }
+}
+
+static bool gaReadMode(const char *pszDevice, DWORD iMode, D3DDISPLAYMODEEX *pMode,
+                       D3DDISPLAYROTATION *pRotation = NULL, POINT *pPosition = NULL)
+{
+    DEVMODEA dm = {};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsExA(pszDevice, iMode, &dm, 0))
+        return false;
+
+    pMode->Size = sizeof(*pMode);
+    pMode->Width = dm.dmPelsWidth;
+    pMode->Height = dm.dmPelsHeight;
+    pMode->RefreshRate = dm.dmDisplayFrequency > 1 ? dm.dmDisplayFrequency : D3DPRESENT_RATE_DEFAULT;
+    pMode->Format = dm.dmBitsPerPel == 32 ? D3DFMT_X8R8G8B8
+                  : dm.dmBitsPerPel == 16 ? D3DFMT_R5G6B5 : D3DFMT_UNKNOWN;
+    pMode->ScanLineOrdering = (dm.dmDisplayFlags & DM_INTERLACED)
+                            ? D3DSCANLINEORDERING_INTERLACED : D3DSCANLINEORDERING_PROGRESSIVE;
+    if (pRotation)
+        *pRotation = (D3DDISPLAYROTATION)(D3DDISPLAYROTATION_IDENTITY + dm.dmDisplayOrientation);
+    if (pPosition)
+    {
+        pPosition->x = dm.dmPosition.x;
+        pPosition->y = dm.dmPosition.y;
+    }
+    return true;
+}
+
+/* Use exactly the same filtering for count and lookup. Start at zero each
+ * time to refresh the OS mode list after guest resizing or hot-plug. */
+static UINT gaEnumerateModes(const D3DDISPLAYMODEFILTER *pFilter, UINT iWanted, D3DDISPLAYMODEEX *pOut)
+{
+    if (   !pFilter || pFilter->Size != sizeof(*pFilter)
+        || (pFilter->Format != D3DFMT_X8R8G8B8 && pFilter->Format != D3DFMT_R5G6B5))
+        return 0;
+    DISPLAY_DEVICEA dev;
+    if (!gaFindDisplay(&dev))
+        return 0;
+    UINT cModes = 0;
+    D3DDISPLAYMODEEX mode;
+    for (DWORD i = 0; gaReadMode(dev.DeviceName, i, &mode); ++i)
+    {
+        if (   !mode.Width || !mode.Height || pFilter->Format != mode.Format
+            || (   pFilter->ScanLineOrdering != D3DSCANLINEORDERING_UNKNOWN
+                && pFilter->ScanLineOrdering != mode.ScanLineOrdering))
+            continue;
+        if (pOut && cModes == iWanted)
+        {
+            *pOut = mode;
+            return cModes + 1;
+        }
+        ++cModes;
+    }
+    return cModes;
+}
+
+static void gaCopyMode(D3DDISPLAYMODE *pDst, const D3DDISPLAYMODEEX *pSrc)
+{
+    pDst->Width       = pSrc->Width;
+    pDst->Height      = pSrc->Height;
+    pDst->RefreshRate = pSrc->RefreshRate;
+    pDst->Format      = pSrc->Format;
+}
+
 STDMETHODIMP_(UINT) GaDirect3D9Ex::GetAdapterModeCount(UINT Adapter,
                                                        D3DFORMAT Format)
 {
-    RT_NOREF2(Adapter, Format);
-    TRAPNOTIMPL;
-    return 1;
+    D3DDISPLAYMODEFILTER filter = { sizeof(filter), Format, D3DSCANLINEORDERING_UNKNOWN };
+    return GetAdapterModeCountEx(Adapter, &filter);
 }
 
 STDMETHODIMP GaDirect3D9Ex::EnumAdapterModes(UINT Adapter,
@@ -764,17 +855,28 @@ STDMETHODIMP GaDirect3D9Ex::EnumAdapterModes(UINT Adapter,
                                              UINT Mode,
                                              D3DDISPLAYMODE *pMode)
 {
-    RT_NOREF4(Adapter, Format, Mode, pMode);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (!pMode)
+        return D3DERR_INVALIDCALL;
+    D3DDISPLAYMODEFILTER filter = { sizeof(filter), Format, D3DSCANLINEORDERING_UNKNOWN };
+    D3DDISPLAYMODEEX mode = {};
+    mode.Size = sizeof(mode);
+    HRESULT hr = EnumAdapterModesEx(Adapter, &filter, Mode, &mode);
+    if (SUCCEEDED(hr))
+        gaCopyMode(pMode, &mode);
+    return hr;
 }
 
 STDMETHODIMP GaDirect3D9Ex::GetAdapterDisplayMode(UINT Adapter,
                                                   D3DDISPLAYMODE *pMode)
 {
-    RT_NOREF2(Adapter, pMode);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (!pMode)
+        return D3DERR_INVALIDCALL;
+    D3DDISPLAYMODEEX mode = {};
+    mode.Size = sizeof(mode);
+    HRESULT hr = GetAdapterDisplayModeEx(Adapter, &mode, NULL);
+    if (SUCCEEDED(hr))
+        gaCopyMode(pMode, &mode);
+    return hr;
 }
 
 STDMETHODIMP GaDirect3D9Ex::CheckDeviceType(UINT iAdapter,
@@ -783,9 +885,11 @@ STDMETHODIMP GaDirect3D9Ex::CheckDeviceType(UINT iAdapter,
                                             D3DFORMAT BackBufferFormat,
                                             BOOL bWindowed)
 {
-    RT_NOREF5(iAdapter, DevType, DisplayFormat, BackBufferFormat, bWindowed);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (iAdapter >= GetAdapterCount())
+        return D3DERR_INVALIDCALL;
+    if (bWindowed && BackBufferFormat == D3DFMT_UNKNOWN)
+        BackBufferFormat = DisplayFormat;
+    return D3DAdapter9_CheckDeviceType(mpD3DAdapter9, DevType, DisplayFormat, BackBufferFormat, bWindowed);
 }
 
 STDMETHODIMP GaDirect3D9Ex::CheckDeviceFormat(UINT Adapter,
@@ -795,9 +899,9 @@ STDMETHODIMP GaDirect3D9Ex::CheckDeviceFormat(UINT Adapter,
                                               D3DRESOURCETYPE RType,
                                               D3DFORMAT CheckFormat)
 {
-    RT_NOREF6(Adapter, DeviceType, AdapterFormat, Usage, RType, CheckFormat);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (Adapter >= GetAdapterCount())
+        return D3DERR_INVALIDCALL;
+    return D3DAdapter9_CheckDeviceFormat(mpD3DAdapter9, DeviceType, AdapterFormat, Usage, RType, CheckFormat);
 }
 
 STDMETHODIMP GaDirect3D9Ex::CheckDeviceMultiSampleType(UINT Adapter,
@@ -807,9 +911,9 @@ STDMETHODIMP GaDirect3D9Ex::CheckDeviceMultiSampleType(UINT Adapter,
                                                        D3DMULTISAMPLE_TYPE MultiSampleType,
                                                        DWORD *pQualityLevels)
 {
-    RT_NOREF6(Adapter, DeviceType, SurfaceFormat, Windowed, MultiSampleType, pQualityLevels);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (Adapter >= GetAdapterCount())
+        return D3DERR_INVALIDCALL;
+    return D3DAdapter9_CheckDeviceMultiSampleType(mpD3DAdapter9, DeviceType, SurfaceFormat, Windowed, MultiSampleType, pQualityLevels);
 }
 
 STDMETHODIMP GaDirect3D9Ex::CheckDepthStencilMatch(UINT Adapter,
@@ -818,9 +922,9 @@ STDMETHODIMP GaDirect3D9Ex::CheckDepthStencilMatch(UINT Adapter,
                                                    D3DFORMAT RenderTargetFormat,
                                                    D3DFORMAT DepthStencilFormat)
 {
-    RT_NOREF5(Adapter, DeviceType, AdapterFormat, RenderTargetFormat, DepthStencilFormat);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (Adapter >= GetAdapterCount())
+        return D3DERR_INVALIDCALL;
+    return D3DAdapter9_CheckDepthStencilMatch(mpD3DAdapter9, DeviceType, AdapterFormat, RenderTargetFormat, DepthStencilFormat);
 }
 
 STDMETHODIMP GaDirect3D9Ex::CheckDeviceFormatConversion(UINT Adapter,
@@ -828,25 +932,29 @@ STDMETHODIMP GaDirect3D9Ex::CheckDeviceFormatConversion(UINT Adapter,
                                                         D3DFORMAT SourceFormat,
                                                         D3DFORMAT TargetFormat)
 {
-    RT_NOREF4(Adapter, DeviceType, SourceFormat, TargetFormat);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (Adapter >= GetAdapterCount())
+        return D3DERR_INVALIDCALL;
+    return D3DAdapter9_CheckDeviceFormatConversion(mpD3DAdapter9, DeviceType, SourceFormat, TargetFormat);
 }
 
 STDMETHODIMP GaDirect3D9Ex::GetDeviceCaps(UINT Adapter,
                                           D3DDEVTYPE DeviceType,
                                           D3DCAPS9 *pCaps)
 {
-    RT_NOREF(Adapter);
-    HRESULT hr = D3DAdapter9_GetDeviceCaps(mpD3DAdapter9, DeviceType, pCaps);
-    return hr;
+    if (Adapter >= GetAdapterCount() || !pCaps)
+        return D3DERR_INVALIDCALL;
+    return D3DAdapter9_GetDeviceCaps(mpD3DAdapter9, DeviceType, pCaps);
 }
 
 STDMETHODIMP_(HMONITOR) GaDirect3D9Ex::GetAdapterMonitor(UINT Adapter)
 {
-    RT_NOREF(Adapter);
-    TRAPNOTIMPL;
-    return NULL;
+    DISPLAY_DEVICEA dev;
+    D3DDISPLAYMODEEX mode;
+    POINT pt;
+    if (   Adapter >= GetAdapterCount() || !gaFindDisplay(&dev)
+        || !gaReadMode(dev.DeviceName, ENUM_CURRENT_SETTINGS, &mode, NULL, &pt))
+        return NULL;
+    return MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
 }
 
 STDMETHODIMP GaDirect3D9Ex::CreateDevice(UINT Adapter,
@@ -863,9 +971,9 @@ STDMETHODIMP GaDirect3D9Ex::CreateDevice(UINT Adapter,
 STDMETHODIMP_(UINT) GaDirect3D9Ex::GetAdapterModeCountEx(UINT Adapter,
                                                          CONST D3DDISPLAYMODEFILTER *pFilter)
 {
-    RT_NOREF2(Adapter, pFilter);
-    TRAPNOTIMPL;
-    return 1;
+    if (Adapter >= GetAdapterCount())
+        return 0;
+    return gaEnumerateModes(pFilter, 0, NULL);
 }
 
 STDMETHODIMP GaDirect3D9Ex::EnumAdapterModesEx(UINT Adapter,
@@ -873,18 +981,28 @@ STDMETHODIMP GaDirect3D9Ex::EnumAdapterModesEx(UINT Adapter,
                                                UINT Mode,
                                                D3DDISPLAYMODEEX *pMode)
 {
-    RT_NOREF4(Adapter, pFilter, Mode, pMode);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (Adapter >= GetAdapterCount() || !pMode || pMode->Size != sizeof(*pMode))
+        return D3DERR_INVALIDCALL;
+    return gaEnumerateModes(pFilter, Mode, pMode) > Mode ? D3D_OK : D3DERR_INVALIDCALL;
 }
 
 STDMETHODIMP GaDirect3D9Ex::GetAdapterDisplayModeEx(UINT Adapter,
                                                     D3DDISPLAYMODEEX *pMode,
                                                     D3DDISPLAYROTATION *pRotation)
 {
-    RT_NOREF3(Adapter, pMode, pRotation);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (Adapter >= GetAdapterCount() || !pMode || pMode->Size != sizeof(*pMode))
+        return D3DERR_INVALIDCALL;
+    DISPLAY_DEVICEA dev;
+    D3DDISPLAYMODEEX mode;
+    D3DDISPLAYROTATION rotation;
+    if (   !gaFindDisplay(&dev)
+        || !gaReadMode(dev.DeviceName, ENUM_CURRENT_SETTINGS, &mode, &rotation)
+        || mode.Format == D3DFMT_UNKNOWN || !mode.Width || !mode.Height)
+        return D3DERR_NOTAVAILABLE;
+    *pMode = mode;
+    if (pRotation)
+        *pRotation = rotation;
+    return D3D_OK;
 }
 
 STDMETHODIMP GaDirect3D9Ex::CreateDeviceEx(UINT Adapter,

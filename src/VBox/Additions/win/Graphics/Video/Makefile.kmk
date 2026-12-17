@@ -116,13 +116,15 @@ ifdef VBOX_WITH_WDDM
   VBOXWDDM_EDIT_INF_ARCH_FN_ARG = -e '/^;wow64 /d' -e 's/^;native  *//'
  endif
  VBOXWDDM_EDIT_INF_DISPD3D_FN_ARG = $(if $(VBOXWDDM_WITH_DISPD3D),-e 's/^;dispd3d  *//', -e '/^;dispd3d /d')
+ # Register the D3D9-only entries only when the combined D3D9/DX list is absent.
+ VBOXWDDM_EDIT_INF_D3DONLY_FN_ARG = $(if $(VBOX_WITH_WDDM_DX),-e '/^;d3donly /d',-e 's/^;d3donly  *//')
  VBOXWDDM_EDIT_INF_DISPDX_FN_ARG = $(if $(VBOX_WITH_WDDM_DX),-e 's/^;dispdx  *//', -e '/^;dispdx /d')
  VBOXWDDM_EDIT_INF_MESA3D_FN_ARG = $(if $(VBOX_WITH_MESA3D),-e 's/^;mesa3d  *//', -e '/^;mesa3d /d')
 
  $(PATH_TARGET)/VBoxWddmCat.dir/VBoxWddm.inf: \
  		$(PATH_SUB_CURRENT)/mp/wddm/VBoxWddm.inf $(MAKEFILE_CURRENT) | $$(dir $$@)
 	$(call MSG_GENERATE,VBoxWddm-inf,$@,$<)
-	$(call VBOX_EDIT_INF_FN,$<,$@ $(VBOXWDDM_EDIT_INF_ARCH_FN_ARG) $(VBOXWDDM_EDIT_INF_DISPD3D_FN_ARG) $(VBOXWDDM_EDIT_INF_DISPDX_FN_ARG) $(VBOXWDDM_EDIT_INF_MESA3D_FN_ARG))
+	$(call VBOX_EDIT_INF_FN,$<,$@ $(VBOXWDDM_EDIT_INF_ARCH_FN_ARG) $(VBOXWDDM_EDIT_INF_D3DONLY_FN_ARG) $(VBOXWDDM_EDIT_INF_DISPD3D_FN_ARG) $(VBOXWDDM_EDIT_INF_DISPDX_FN_ARG) $(VBOXWDDM_EDIT_INF_MESA3D_FN_ARG))
 
  if defined(VBOX_SIGNING_MODE) && defined(VBOX_SIGN_ADDITIONS)
   VBoxWddm-inf_SOURCES += \

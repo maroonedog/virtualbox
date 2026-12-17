@@ -4960,6 +4960,9 @@ static D3DDDIQUERYTYPE const gVBoxQueryTypes[] = {
 
 HRESULT APIENTRY GaDdiAdapterGetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *pData)
 {
+    if (!hAdapter || !pData || (!pData->pData && pData->DataSize))
+        return E_INVALIDARG;
+
     VBOXVDBG_BREAK_DDI();
 
     vboxVDbgPrint(("==> " __FUNCTION__ ", hAdapter(0x%p), caps type(%d)\n", hAdapter, pData->Type));
@@ -4996,21 +4999,32 @@ HRESULT APIENTRY GaDdiAdapterGetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *p
         }
 
         case D3DDDICAPS_GETFORMATCOUNT:
+            if (pData->DataSize < sizeof(uint32_t))
+                return E_INVALIDARG;
             *((uint32_t*)pData->pData) = pAdapter->Formats.cFormatOps;
             break;
 
         case D3DDDICAPS_GETFORMATDATA:
-            Assert(pData->DataSize == pAdapter->Formats.cFormatOps * sizeof(FORMATOP));
-            memcpy(pData->pData, pAdapter->Formats.paFormatOps, pAdapter->Formats.cFormatOps * sizeof(FORMATOP));
+            if (pAdapter->Formats.cFormatOps > pData->DataSize / sizeof(FORMATOP))
+                return E_INVALIDARG;
+            if (pAdapter->Formats.cFormatOps)
+            {
+                if (!pAdapter->Formats.paFormatOps)
+                    return E_FAIL;
+                memcpy(pData->pData, pAdapter->Formats.paFormatOps, pAdapter->Formats.cFormatOps * sizeof(FORMATOP));
+            }
             break;
 
         case D3DDDICAPS_GETD3DQUERYCOUNT:
+            if (pData->DataSize < sizeof(uint32_t))
+                return E_INVALIDARG;
             *((uint32_t*)pData->pData) = RT_ELEMENTS(gVBoxQueryTypes);
             break;
 
         case D3DDDICAPS_GETD3DQUERYDATA:
-            Assert(pData->DataSize == RT_ELEMENTS(gVBoxQueryTypes) * sizeof(D3DDDIQUERYTYPE));
-            memcpy(pData->pData, gVBoxQueryTypes, RT_ELEMENTS(gVBoxQueryTypes) * sizeof(D3DDDIQUERYTYPE));
+            if (pData->DataSize < sizeof(gVBoxQueryTypes))
+                return E_INVALIDARG;
+            memcpy(pData->pData, gVBoxQueryTypes, sizeof(gVBoxQueryTypes));
             break;
 
         case D3DDDICAPS_GETD3D3CAPS:
@@ -5141,6 +5155,8 @@ HRESULT APIENTRY GaDdiAdapterGetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *p
         }
 
         case D3DDDICAPS_GETGAMMARAMPCAPS:
+            if (pData->DataSize < sizeof(uint32_t))
+                return E_INVALIDARG;
             *((uint32_t*)pData->pData) = 0;
             break;
 
@@ -5230,5 +5246,5 @@ HRESULT APIENTRY GaDdiAdapterGetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *p
     }
 
     vboxVDbgPrint(("<== " __FUNCTION__ ", hAdapter(0x%p), caps type(%d)\n", hAdapter, pData->Type));
-    return S_OK;
+    return hr;
 }
