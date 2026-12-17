@@ -504,7 +504,7 @@ vboxDdiRender(GaWddmCallbacks *pWddmCallbacks,
     uint32_t cbLeft;
     const uint8_t *pu8Src;
 
-    LogRel(("vboxDdiRender: cbCommands = %d, u32FenceHandle = %d\n", cbCommands, u32FenceHandle));
+    LogFlow(("vboxDdiRender: cbCommands = %u, u32FenceHandle = %u\n", cbCommands, u32FenceHandle));
 
     cbLeft = cbCommands;
     pu8Src = (uint8_t *)pvCommands;

@@ -883,6 +883,8 @@ update_vertex_elements(struct NineDevice9 *device)
 
             for (i = 0; i < vdecl->nelems; i++) {
                 if (vdecl->usage_map[i] == vs->input_map[n].ndecl) {
+                    if (!(context->vtxbuf_mask & BITFIELD_BIT(vdecl->elems[i].vertex_buffer_index)))
+                        break; /* Missing stream: use the dummy input below. */
                     vdecl_index_map[n] = i;
                     used_streams |= BITFIELD_BIT(vdecl->elems[i].vertex_buffer_index);
                     break;
@@ -918,9 +920,10 @@ update_vertex_elements(struct NineDevice9 *device)
         index = vdecl_index_map[n];
         if (index >= 0) {
             ve.velems[n] = vdecl->elems[index];
-            ve.velems[n].vertex_buffer_index =
-                vtxbuf_holes_map[ve.velems[n].vertex_buffer_index];
+            /* Only Gallium's slot is packed. Stride and frequency are
+             * indexed by the original D3D stream number. */
             b = ve.velems[n].vertex_buffer_index;
+            ve.velems[n].vertex_buffer_index = vtxbuf_holes_map[b];
             ve.velems[n].src_stride = context->vtxstride[b];
             context->stream_usage_mask |= 1 << b;
             /* XXX wine just uses 1 here: */
@@ -1603,13 +1606,11 @@ CSMT_ITEM_NO_WAIT(nine_context_set_sampler_state,
     context->changed.sampler[Sampler] |= 1 << Type;
 }
 
-CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_apply,
-                  ARG_VAL(UINT, StreamNumber),
-                  ARG_BIND_RES(struct pipe_resource, res),
-                  ARG_VAL(UINT, OffsetInBytes),
-                  ARG_VAL(UINT, Stride))
+/* Called inside the current command, including indexed UP draws. */
+static inline void
+nine_bind_stream_source(struct nine_context *context, UINT StreamNumber,
+                        struct pipe_resource *res, UINT OffsetInBytes, UINT Stride)
 {
-    struct nine_context *context = &device->context;
     const unsigned i = StreamNumber;
 
     /* For normal draws, these tests are useless,
@@ -1619,7 +1620,10 @@ CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_apply,
         context->vtxstride[i] == Stride)
         return;
 
-    if (context->vtxstride[i] != Stride) {
+    /* A slot appearing or disappearing also changes the packed indices
+     * used by update_vertex_elements, even if its stride stays the same. */
+    if (context->vtxstride[i] != Stride ||
+        !!context->vtxbuf[i].buffer.resource != !!res) {
         context->vtxstride[i] = Stride;
         context->changed.group |= NINE_STATE_VDECL;
     }
@@ -1631,6 +1635,16 @@ CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_apply,
         context->vtxbuf_mask |= 1 << StreamNumber;
     else
         context->vtxbuf_mask &= ~(1 << StreamNumber);
+}
+
+CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_apply,
+                  ARG_VAL(UINT, StreamNumber),
+                  ARG_BIND_RES(struct pipe_resource, res),
+                  ARG_VAL(UINT, OffsetInBytes),
+                  ARG_VAL(UINT, Stride))
+{
+    struct nine_context *context = &device->context;
+    nine_bind_stream_source(context, StreamNumber, res, OffsetInBytes, Stride);
 }
 
 void
@@ -2036,6 +2050,12 @@ CSMT_ITEM_NO_WAIT(nine_context_set_texture_stage_state,
     struct nine_context *context = &device->context;
     int bumpmap_index = -1;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* State blocks are recorded at the device layer. At playback only
+     * an actual change needs to invalidate the fixed-function constants. */
+    if (context->ff.tex_stage[Stage][Type] == Value)
+        return;
+#endif
     context->ff.tex_stage[Stage][Type] = Value;
     switch (Type) {
     case D3DTSS_BUMPENVMAT00:
@@ -2523,6 +2543,13 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf,
     if (context->vs && context->vs->swvp_only && !context->swvp)
         return;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* Install stream zero before building the vertex element map. Rebinding
+     * the previous streams first and overriding slot zero afterwards also
+     * loses the dummy input when slot zero was previously unbound. */
+    nine_bind_stream_source(context, 0, vbuf->buffer.resource,
+                            vbuf->buffer_offset, vbuf_stride);
+#else
     if (context->vtxstride[0] != vbuf_stride) {
         context->vtxstride[0] = vbuf_stride;
         /* force elements update for stride.
@@ -2530,6 +2557,7 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf,
          * as the caller set its to 0 after the call */
         context->changed.group |= NINE_STATE_VDECL;
     }
+#endif
 
     nine_update_state(device);
 
@@ -2546,8 +2574,10 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf,
     else
         info.index.user = user_ibuf;
 
+#ifndef VBOX_WITH_MESA3D_NINE_SVGA
     context->pipe->set_vertex_buffers(context->pipe, 1, 0, false, vbuf);
     context->changed.vtxbuf |= 1;
+#endif
 
     context->pipe->draw_vbo(context->pipe, &info, 0, NULL, &draw, 1);
 }

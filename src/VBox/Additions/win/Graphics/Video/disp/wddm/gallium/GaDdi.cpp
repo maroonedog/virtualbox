@@ -3833,6 +3833,9 @@ HRESULT APIENTRY GaDdiGetQueryData(HANDLE hDevice, const D3DDDIARG_GETQUERYDATA 
     Assert(hr == S_OK || hr == S_FALSE);
 
 #ifdef DEBUG
+    /* GetData leaves the result untouched when a nonblocking poll is pending. */
+    if (hr != S_OK)
+        return hr;
     switch (pQuery->enmType)
     {
         case D3DDDIQUERYTYPE_EVENT:

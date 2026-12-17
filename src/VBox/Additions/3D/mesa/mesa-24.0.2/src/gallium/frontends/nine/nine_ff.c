@@ -2079,17 +2079,32 @@ nine_ff_update(struct NineDevice9 *device)
 
     DBG("vs=%p ps=%p\n", context->vs, context->ps);
 
-    /* NOTE: the only reference belongs to the hash table */
+    /* Keep evaluating shader keys: some fixed-function render states
+     * have NINE_STATE_FF_SHADER == 0. SVGA only needs a new binding when
+     * the selected shader changed or the caller explicitly dirtied it. */
     if (!context->programmable_vs) {
         device->ff.vs = nine_ff_get_vs(device);
-        context->changed.group |= NINE_STATE_VS;
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+        if (context->cso_shader.vs != device->ff.vs->ff_cso)
+#endif
+            context->changed.group |= NINE_STATE_VS;
     }
     if (!context->ps) {
         device->ff.ps = nine_ff_get_ps(device);
-        context->changed.group |= NINE_STATE_PS;
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+        if (context->cso_shader.ps != device->ff.ps->ff_cso)
+#endif
+            context->changed.group |= NINE_STATE_PS;
     }
 
-    if (!context->programmable_vs) {
+    /* Avoid wrapping an unchanged user buffer and uploading it again.
+     * A reset or a switch back from programmable shaders forces a commit. */
+    if (!context->programmable_vs
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+        && (context->changed.group & (NINE_STATE_FF_VS | NINE_STATE_VIEWPORT |
+                                      NINE_STATE_VS | NINE_STATE_SWVP))
+#endif
+       ) {
         nine_ff_load_vs_transforms(device);
         nine_ff_load_tex_matrices(device);
         nine_ff_load_lights(device);
@@ -2109,7 +2124,11 @@ nine_ff_update(struct NineDevice9 *device)
         context->changed.group &= ~NINE_STATE_FF_VS;
     }
 
-    if (!context->ps) {
+    if (!context->ps
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+        && (context->changed.group & (NINE_STATE_FF_PS | NINE_STATE_PS))
+#endif
+       ) {
         nine_ff_load_ps_params(device);
 
         cb.buffer_offset = 0;

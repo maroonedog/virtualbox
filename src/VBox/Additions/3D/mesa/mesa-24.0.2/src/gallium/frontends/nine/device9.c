@@ -3142,14 +3142,23 @@ NineDevice9_DrawPrimitiveUP( struct NineDevice9 *This,
                 D3DERR_INVALIDCALL);
     user_assert(PrimitiveCount, D3D_OK);
 
+    if (PrimitiveCount > This->caps.MaxPrimitiveCount)
+        return D3DERR_INVALIDCALL;
+    const unsigned count = prim_count_to_vertex_count(PrimitiveType, PrimitiveCount);
+    const uint64_t bytes = (uint64_t)count * VertexStreamZeroStride;
+    if (!bytes || bytes > INT32_MAX)
+        return D3DERR_INVALIDCALL;
+
     u_upload_data(This->vertex_uploader,
                   0,
-                  (prim_count_to_vertex_count(PrimitiveType, PrimitiveCount)) * VertexStreamZeroStride,
+                  (unsigned)bytes,
                   1,
                   pVertexStreamZeroData,
                   &buffer_offset,
                   &resource);
     u_upload_unmap(This->vertex_uploader);
+    if (!resource)
+        return D3DERR_OUTOFVIDEOMEMORY;
 
     /* Optimization to skip changing the bound vertex buffer data
      * for consecutive DrawPrimitiveUp with identical VertexStreamZeroStride */
@@ -3202,29 +3211,59 @@ NineDevice9_DrawIndexedPrimitiveUP( struct NineDevice9 *This,
                 IndexDataFormat == D3DFMT_INDEX32, D3DERR_INVALIDCALL);
     user_assert(PrimitiveCount, D3D_OK);
 
-    base = MinVertexIndex * VertexStreamZeroStride;
-    vbuf.is_user_buffer = false;
-    vbuf.buffer.resource = NULL;
-    u_upload_data(This->vertex_uploader,
-                  base,
-                  NumVertices * VertexStreamZeroStride, /* XXX */
-                  64,
-                  (const uint8_t *)pVertexStreamZeroData + base,
-                  &vbuf.buffer_offset,
-                  &vbuf.buffer.resource);
-    u_upload_unmap(This->vertex_uploader);
-    /* Won't be used: */
-    vbuf.buffer_offset -= base;
+    if (PrimitiveCount > This->caps.MaxPrimitiveCount)
+        return D3DERR_INVALIDCALL;
+    const unsigned index_count = prim_count_to_vertex_count(PrimitiveType, PrimitiveCount);
+    const uint64_t vertex_bytes = (uint64_t)NumVertices * VertexStreamZeroStride;
+    const uint64_t index_bytes = (uint64_t)index_count * index_size;
+    const uint64_t first_byte = (uint64_t)MinVertexIndex * VertexStreamZeroStride;
+    /* pipe_box uses signed coordinates. Check before narrowing or aligning. */
+    if (!vertex_bytes || !index_bytes || first_byte > INT32_MAX ||
+        vertex_bytes > INT32_MAX - first_byte || index_bytes > INT32_MAX)
+        return D3DERR_INVALIDCALL;
 
     unsigned index_offset = 0;
-    u_upload_data(This->pipe_secondary->stream_uploader,
-                  0,
-                  (prim_count_to_vertex_count(PrimitiveType, PrimitiveCount)) * index_size,
-                  64,
-                  pIndexData,
-                  &index_offset,
-                  &ibuf);
-    u_upload_unmap(This->pipe_secondary->stream_uploader);
+    base = (unsigned)first_byte;
+    vbuf.is_user_buffer = false;
+    vbuf.buffer.resource = NULL;
+
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* SVGA creates a 1 MiB stream uploader with both VERTEX and INDEX
+     * bindings. Pack small UP draws into one mapped range. Keep the
+     * index start aligned and the vertex offset relative to vertex zero. */
+    const unsigned index_start = align((unsigned)vertex_bytes, 64);
+    if ((uint64_t)align(base, 64) + index_start + index_bytes <= 1024 * 1024) {
+        void *map = NULL;
+        u_upload_alloc(This->vertex_uploader, base, index_start + (unsigned)index_bytes,
+                       64, &vbuf.buffer_offset, &vbuf.buffer.resource, &map);
+        if (!map)
+            return D3DERR_OUTOFVIDEOMEMORY;
+
+        memcpy(map, (const uint8_t *)pVertexStreamZeroData + base, (size_t)vertex_bytes);
+        memset((uint8_t *)map + (size_t)vertex_bytes, 0, index_start - (size_t)vertex_bytes);
+        memcpy((uint8_t *)map + index_start, pIndexData, (size_t)index_bytes);
+        u_upload_unmap(This->vertex_uploader);
+        index_offset = vbuf.buffer_offset + index_start;
+        pipe_resource_reference(&ibuf, vbuf.buffer.resource);
+    } else
+#endif
+    {
+        u_upload_data(This->vertex_uploader, base, (unsigned)vertex_bytes,
+                      64, (const uint8_t *)pVertexStreamZeroData + base,
+                      &vbuf.buffer_offset, &vbuf.buffer.resource);
+        u_upload_unmap(This->vertex_uploader);
+        if (!vbuf.buffer.resource)
+            return D3DERR_OUTOFVIDEOMEMORY;
+
+        u_upload_data(This->pipe_secondary->stream_uploader, 0, (unsigned)index_bytes,
+                      64, pIndexData, &index_offset, &ibuf);
+        u_upload_unmap(This->pipe_secondary->stream_uploader);
+        if (!ibuf) {
+            pipe_vertex_buffer_unreference(&vbuf);
+            return D3DERR_OUTOFVIDEOMEMORY;
+        }
+    }
+    vbuf.buffer_offset -= base;
 
     NineBeforeDraw(This);
     nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf(This, PrimitiveType,
