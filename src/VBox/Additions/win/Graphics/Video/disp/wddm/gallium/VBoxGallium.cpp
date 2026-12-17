@@ -731,17 +731,24 @@ STDMETHODIMP GaDirect3D9Ex::RegisterSoftwareDevice(void *pInitializeFunction)
 
 STDMETHODIMP_(UINT) GaDirect3D9Ex::GetAdapterCount()
 {
-    TRAPNOTIMPL;
-    return 1;
+    /* This object wraps a single Nine adapter, not the system-wide list. */
+    return mpD3DAdapter9 ? 1 : 0;
 }
 
 STDMETHODIMP GaDirect3D9Ex::GetAdapterIdentifier(UINT Adapter,
                                                  DWORD Flags,
                                                  D3DADAPTER_IDENTIFIER9 *pIdentifier)
 {
-    RT_NOREF3(Adapter, Flags, pIdentifier);
-    TRAPNOTIMPL;
-    return D3DERR_INVALIDCALL;
+    if (   Adapter != D3DADAPTER_DEFAULT
+        || !mpD3DAdapter9
+        || !pIdentifier
+        || (Flags & ~(D3DENUM_WHQL_LEVEL | D3DENUM_NO_DRIVERVERSION)))
+        return D3DERR_INVALIDCALL;
+
+    HRESULT hr = D3DAdapter9_GetAdapterIdentifier(mpD3DAdapter9, Flags, pIdentifier);
+    if (SUCCEEDED(hr) && (Flags & D3DENUM_NO_DRIVERVERSION))
+        pIdentifier->DriverVersion.QuadPart = 0;
+    return hr;
 }
 
 STDMETHODIMP_(UINT) GaDirect3D9Ex::GetAdapterModeCount(UINT Adapter,
