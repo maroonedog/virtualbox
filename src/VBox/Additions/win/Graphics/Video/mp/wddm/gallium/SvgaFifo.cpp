@@ -118,7 +118,9 @@ void *SvgaFifoReserve(PVBOXWDDM_EXT_VMSVGA pSvga, uint32_t cbReserve)
 
         pFifo->cbReserved = cbReserve;
 
-        for (;;)
+        /* Stop after roughly one second of backpressure. A wedged host must
+           not leave every FIFO producer blocked behind FifoMutex forever. */
+        for (unsigned iWait = 0; ; ++iWait)
         {
             bool fNeedBuffer = false;
 
@@ -135,7 +137,8 @@ void *SvgaFifoReserve(PVBOXWDDM_EXT_VMSVGA pSvga, uint32_t cbReserve)
                 else if ((offMax - offNextCmd) + (offStop - offMin) <= cbReserve)
                 {
                     /* FIFO full. */
-                    /** @todo Implement waiting for FIFO space. */
+                    if (iWait >= 100)
+                        break;
                     RTThreadSleep(10);
                     continue;
                 }
@@ -153,7 +156,8 @@ void *SvgaFifoReserve(PVBOXWDDM_EXT_VMSVGA pSvga, uint32_t cbReserve)
                 else
                 {
                     /* FIFO full. */
-                    /** @todo Implement waiting for FIFO space. */
+                    if (iWait >= 100)
+                        break;
                     RTThreadSleep(10);
                     continue;
                 }
