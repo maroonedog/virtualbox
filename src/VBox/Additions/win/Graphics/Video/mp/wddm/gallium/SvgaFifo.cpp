@@ -593,29 +593,25 @@ static NTSTATUS svgaCBSubmitLocked(PVBOXWDDM_EXT_VMSVGA pSvga, PVMSVGACB pCB, PV
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS svgaCBSubmit(PVBOXWDDM_EXT_VMSVGA pSvga, PVMSVGACB pCB)
+/* Preparation owns every fallible allocation. The queue takes ownership even
+ * when all hardware headers are in use: the DPC drains QueuePending in order. */
+void SvgaCmdBufSubmit(PVBOXWDDM_EXT_VMSVGA pSvga, PVMSVGACB pCB)
 {
     PVMSVGACBSTATE pCBState = pSvga->pCBState;
     PVMSVGACBCONTEXT pCBCtx = &pCBState->aCBContexts[SVGA_CB_CONTEXT_0];
-    GALOG(("CB: %p\n", pCB));
-
     KIRQL OldIrql;
     KeAcquireSpinLock(&pCBState->SpinLock, &OldIrql);
-
-    NTSTATUS SubmitStatus = svgaCBSubmitLocked(pSvga, pCB, pCBCtx);
-    if (SubmitStatus != STATUS_SUCCESS)
-    {
-        /* Can't submit the buffer. Put it into pending queue. */
+    if (svgaCBSubmitLocked(pSvga, pCB, pCBCtx) == STATUS_SUCCESS)
+        RTListAppend(&pCBCtx->QueueSubmitted, &pCB->nodeQueue);
+    else
         RTListAppend(&pCBCtx->QueuePending, &pCB->nodeQueue);
-
-        KeReleaseSpinLock(&pCBState->SpinLock, OldIrql);
-        return STATUS_SUCCESS;
-    }
-
-    RTListAppend(&pCBCtx->QueueSubmitted, &pCB->nodeQueue);
-
     KeReleaseSpinLock(&pCBState->SpinLock, OldIrql);
-    return STATUS_SUCCESS;
+}
+
+void SvgaCmdBufDiscard(PVBOXWDDM_EXT_VMSVGA pSvga, PVMSVGACB pCB)
+{
+    Assert(!pCB->pCBHeader && RTListIsEmpty(&pCB->listCompletion));
+    svgaCBRetire(pSvga->pCBState, pCB);
 }
 
 NTSTATUS SvgaCmdBufDeviceCommand(PVBOXWDDM_EXT_VMSVGA pSvga, void const *pvCmd, uint32_t cbCmd)
@@ -666,7 +662,8 @@ NTSTATUS SvgaCmdBufSubmitMiniportCommand(PVBOXWDDM_EXT_VMSVGA pSvga, void const 
     memcpy(pCB->commands.page.pvR0, pvCmd, cbCmd);
     pCB->cbCommand = cbCmd;
 
-    return svgaCBSubmit(pSvga, pCB);
+    SvgaCmdBufSubmit(pSvga, pCB);
+    return STATUS_SUCCESS;
 }
 
 
@@ -698,8 +695,9 @@ static void *svgaCBReserve(PVBOXWDDM_EXT_VMSVGA pSvga, uint32_t u32CmdId, uint32
             || idDXContext != pCB->idDXContext))
     {
         /* If the command does not fit or is for a different context, then submit the current buffer. */
-        Status = svgaCBSubmit(pSvga, pCB);
-        Assert(NT_SUCCESS(Status));
+        /* Detach first: a failed replacement must not leave a queued CB current. */
+        pCBState->pCBCurrent = NULL;
+        SvgaCmdBufSubmit(pSvga, pCB);
 
         /* A new current buffer must be allocated. */
         pCB = NULL;
@@ -848,19 +846,11 @@ void SvgaCmdBufFlush(PVBOXWDDM_EXT_VMSVGA pSvga)
     GALOG(("CB: %p\n", pCB));
     if (pCB && pCB->cbCommand)
     {
-        NTSTATUS Status = svgaCBSubmit(pSvga, pCB);
-        Assert(NT_SUCCESS(Status)); RT_NOREF(Status);
-
         pCBState->pCBCurrent = NULL;
+        SvgaCmdBufSubmit(pSvga, pCB);
     }
 
     ExReleaseFastMutex(&pCBState->CBCurrentMutex);
-}
-
-
-NTSTATUS SvgaCmdBufSubmit(PVBOXWDDM_EXT_VMSVGA pSvga, PVMSVGACB pCB)
-{
-    return svgaCBSubmit(pSvga, pCB);
 }
 
 
@@ -1062,7 +1052,6 @@ NTSTATUS SvgaCmdBufInit(PVBOXWDDM_EXT_VMSVGA pSvga)
 
     PVMSVGACBSTATE pCBState = (PVMSVGACBSTATE)GaMemAllocZero(sizeof(VMSVGACBSTATE));
     AssertReturn(pCBState, STATUS_INSUFFICIENT_RESOURCES);
-    pSvga->pCBState = pCBState;
 
     for (unsigned i = 0; i < RT_ELEMENTS(pCBState->aCBContexts); ++i)
     {
@@ -1074,11 +1063,26 @@ NTSTATUS SvgaCmdBufInit(PVBOXWDDM_EXT_VMSVGA pSvga)
     }
 
     Status = svgaCBAllocPage(&pCBState->CBHeadersPage, sizeof(VMSVGACBHEADERS));
-    AssertReturn(NT_SUCCESS(Status), Status);
+    if (!NT_SUCCESS(Status))
+    {
+        GaMemFree(pCBState);
+        return Status;
+    }
 
     ExInitializeFastMutex(&pCBState->CBCurrentMutex);
     KeInitializeSpinLock(&pCBState->SpinLock);
     svgaCBLookasideListInit(&pCBState->ListCB, 3);
-    svgaCBLookasideListInit(&pCBState->ListCBUMD, 5);
+    /* Warm one ring of descriptors at startup. Ordinary DMA submissions can
+       then progress under memory pressure without allocating at DISPATCH_LEVEL. */
+    svgaCBLookasideListInit(&pCBState->ListCBUMD, SVGA_CB_MAX_QUEUED_PER_CONTEXT);
+    for (unsigned i = 0; i < SVGA_CB_MAX_QUEUED_PER_CONTEXT; ++i)
+    {
+        PVMSVGACB pCB = (PVMSVGACB)GaMemAllocZero(sizeof(VMSVGACB));
+        if (!pCB)
+            break; /* The cache is optional, not a limit on queued submissions. */
+        pCB->enmType = VMSVGACB_UMD;
+        svgaCBRetire(pCBState, pCB);
+    }
+    pSvga->pCBState = pCBState;
     return STATUS_SUCCESS;
 }

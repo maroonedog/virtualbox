@@ -29,8 +29,8 @@ $env:Path = "$nasm;$env:Path"
 & python.exe --version
 # Run host-side fault injection before the cross-build without changing its environment.
 $vcvars = "$vs\VC\Auxiliary\Build\vcvars64.bat"
-& cmd.exe /d /s /c "call ""$vcvars"" >nul && python.exe src\VBox\Additions\win\Graphics\Video\mp\wddm\testcase\tstModeRejection.py"
-if ($LASTEXITCODE) { throw 'WDDM mode registration tests failed' }
+& cmd.exe /d /s /c "call ""$vcvars"" >nul && python.exe src\VBox\Additions\win\Graphics\Video\mp\wddm\testcase\tstModeRejection.py && python.exe src\VBox\Additions\win\Graphics\Video\mp\wddm\testcase\tstDmaSubmission.py"
+if ($LASTEXITCODE) { throw 'WDDM mode registration or DMA submission tests failed' }
 $llvm = "$vs\VC\Tools\Llvm"
 if (Test-Path "$llvm\x64\bin\clang.exe") {
     $null = New-Item -ItemType Junction -Path "$root\ci-llvm" -Target $llvm

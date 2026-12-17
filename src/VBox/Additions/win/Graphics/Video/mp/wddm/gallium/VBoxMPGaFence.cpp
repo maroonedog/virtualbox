@@ -205,6 +205,7 @@ NTSTATUS GaFenceQuery(PVBOXWDDM_EXT_GA pGaDevExt,
                 RT_FALL_THRU();
             case GAFENCE_STATE_IDLE:      *pu32FenceStatus = GA_FENCE_STATUS_IDLE;      break;
             case GAFENCE_STATE_SUBMITTED: *pu32FenceStatus = GA_FENCE_STATUS_SUBMITTED; break;
+            case GAFENCE_STATE_FAILED:   *pu32FenceStatus = GA_FENCE_STATUS_NULL;      break;
             case GAFENCE_STATE_SIGNALED:  *pu32FenceStatus = GA_FENCE_STATUS_SIGNALED;  break;
         }
 
@@ -229,12 +230,12 @@ NTSTATUS GaFenceWait(PVBOXWDDM_EXT_GA pGaDevExt,
     GAFENCEOBJECT *pFO = GaFenceLookup(pGaDevExt, u32FenceHandle);
     AssertReturnStmt(pFO, gaFenceObjectsUnlock(pGaDevExt), STATUS_INVALID_PARAMETER);
 
-    if (pFO->u32FenceState == GAFENCE_STATE_SIGNALED)
+    if (pFO->u32FenceState == GAFENCE_STATE_SIGNALED || pFO->u32FenceState == GAFENCE_STATE_FAILED)
     {
-        /* Already signaled. */
+        NTSTATUS const Status = pFO->u32FenceState == GAFENCE_STATE_SIGNALED ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
         gaFenceObjectsUnlock(pGaDevExt);
         gaFenceUnref(pGaDevExt, pFO);
-        return STATUS_SUCCESS;
+        return Status;
     }
 
     /* Wait */
@@ -252,6 +253,17 @@ NTSTATUS GaFenceWait(PVBOXWDDM_EXT_GA pGaDevExt,
     Timeout.QuadPart = u32TimeoutUS;
     Timeout.QuadPart *= -10LL; /* Microseconds to relative 100-nanoseconds units. */
     NTSTATUS Status = KeWaitForSingleObject(&pFO->event, UserRequest, KernelMode, TRUE, &Timeout);
+    /* STATUS_TIMEOUT and STATUS_ALERTED are nonnegative, but neither means
+       that the fence completed. The escape callback tests SUCCEEDED(hr). */
+    if (Status == STATUS_SUCCESS)
+    {
+        gaFenceObjectsLock(pGaDevExt);
+        if (pFO->u32FenceState != GAFENCE_STATE_SIGNALED)
+            Status = STATUS_UNSUCCESSFUL;
+        gaFenceObjectsUnlock(pGaDevExt);
+    }
+    else if (NT_SUCCESS(Status))
+        Status = Status == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
 
     gaFenceUnref(pGaDevExt, pFO);
 

@@ -386,41 +386,13 @@ static NTSTATUS gaPresent(PVBOXWDDM_EXT_GA pGaDevExt,
     return SvgaPresentVRAM(pGaDevExt->hw.pSvga, u32Sid, u32Width, u32Height, u32VRAMOffset);
 }
 
+/* WDDM fence IDs wrap. Compare the distance, not the raw IDs: a small
+ * post-wrap ID must not also compare as older than a large pre-wrap ID. */
 static int gaFenceCmp(uint32_t u32FenceA, uint32_t u32FenceB)
 {
-     if (   u32FenceA < u32FenceB
-         || u32FenceA - u32FenceB > UINT32_MAX / 2)
-     {
-         return -1; /* FenceA is newer than FenceB. */
-     }
-     else if (u32FenceA == u32FenceB)
-     {
-         /* FenceA is equal to FenceB. */
-         return 0;
-     }
-
-     /* FenceA is older than FenceB. */
-     return 1;
+    uint32_t const uDistance = u32FenceA - u32FenceB;
+    return uDistance == 0 ? 0 : uDistance > UINT32_MAX / 2 ? -1 : 1;
 }
-
-
-static int gaFenceCmp64(uint64_t u64FenceA, uint64_t u64FenceB)
-{
-     if (   u64FenceA < u64FenceB
-         || u64FenceA - u64FenceB > UINT64_MAX / 2)
-     {
-         return -1; /* FenceA is newer than FenceB. */
-     }
-     else if (u64FenceA == u64FenceB)
-     {
-         /* FenceA is equal to FenceB. */
-         return 0;
-     }
-
-     /* FenceA is older than FenceB. */
-     return 1;
-}
-
 
 static void dxgkNotifyDma(DXGKRNL_INTERFACE *pDxgkInterface,
                           DXGK_INTERRUPT_TYPE enmType,
@@ -449,7 +421,7 @@ static void dxgkNotifyDma(DXGKRNL_INTERFACE *pDxgkInterface,
             break;
 
         case DXGK_INTERRUPT_DMA_FAULTED:
-            GALOG(("COMPLETED fence %d\n", uFenceId));
+            GALOG(("FAULTED fence %d\n", uFenceId));
             notify.InterruptType = DXGK_INTERRUPT_DMA_FAULTED;
             notify.DmaFaulted.FaultedFenceId = uFenceId;
             notify.DmaFaulted.Status = STATUS_UNSUCCESSFUL;
@@ -490,7 +462,7 @@ static void gaReportFence(PVBOXMP_DEVEXT pDevExt)
 #endif
     GALOG(("Fence %u\n", u32Fence));
 
-    if (u32Fence == ASMAtomicReadU32(&pGaDevExt->u32PreemptionFenceId))
+    if (u32Fence && u32Fence == ASMAtomicReadU32(&pGaDevExt->u32PreemptionFenceId))
     {
         ASMAtomicWriteU32(&pGaDevExt->u32PreemptionFenceId, 0);
 
@@ -1474,47 +1446,141 @@ static NTSTATUS gaPatchGA3D(PVBOXMP_DEVEXT pDevExt, const DXGKARG_PATCH *pPatch)
     return STATUS_SUCCESS;
 }
 
+typedef struct GADMAFAULTCTX
+{
+    DXGKRNL_INTERFACE *pInterface;
+    uint32_t           idFence;
+} GADMAFAULTCTX;
+
+static BOOLEAN gaDmaFaultCb(PVOID pv)
+{
+    GADMAFAULTCTX *pCtx = (GADMAFAULTCTX *)pv;
+    dxgkNotifyDma(pCtx->pInterface, DXGK_INTERRUPT_DMA_FAULTED, 0, pCtx->idFence, 0);
+    pCtx->pInterface->DxgkCbQueueDpc(pCtx->pInterface->DeviceHandle);
+    return TRUE;
+}
+
+/* No work has been handed to the host. Undo the references acquired by
+ * Render, including an outstanding user wait. Never signal a successful fence
+ * for a dropped DMA buffer. Returning an error from SubmitCommand itself
+ * would cause VIDEO_SCHEDULER_INTERNAL_ERROR (0x119). */
+static NTSTATUS gaDmaFault(PVBOXMP_DEVEXT pDevExt, uint32_t idFence,
+                           GARENDERDATA const *paData, uint32_t cData, NTSTATUS rc)
+{
+    VBOXWDDM_EXT_GA *pGa = pDevExt->pGa;
+    for (uint32_t i = 0; i < cData; ++i)
+    {
+        GAFENCEOBJECT *pFO = paData[i].pFenceObject;
+        if (pFO)
+        {
+            gaFenceObjectsLock(pGa);
+            pFO->u32FenceState = GAFENCE_STATE_FAILED;
+            if (pFO->fu32FenceFlags & GAFENCE_F_WAITED)
+                KeSetEvent(&pFO->event, 0, FALSE);
+            GaFenceUnrefLocked(pGa, pFO);
+            gaFenceObjectsUnlock(pGa);
+        }
+        if (paData[i].pHwRenderData)
+            SvgaRenderComplete(pGa->hw.pSvga, paData[i].pHwRenderData);
+    }
+
+    WARN(("DMA submission failed, fence %u, status %#x", idFence, rc));
+    RT_NOREF(rc);
+    DXGKRNL_INTERFACE *pInterface = &pDevExt->u.primary.DxgkInterface;
+    GADMAFAULTCTX Ctx = { pInterface, idFence };
+    BOOLEAN fNotified = FALSE;
+    NTSTATUS const Status = pInterface->DxgkCbSynchronizeExecution(pInterface->DeviceHandle, gaDmaFaultCb,
+                                                                   &Ctx, 0, &fNotified);
+    if (!NT_SUCCESS(Status) || !fNotified)
+        WARN(("Cannot synchronize DMA fault, fence %u, status %#x", idFence, Status));
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS APIENTRY GaDxgkDdiSubmitCommand(const HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *pSubmitCommand)
 {
     PVBOXMP_DEVEXT pDevExt = (PVBOXMP_DEVEXT)hAdapter;
     PVBOXWDDM_CONTEXT pContext = (PVBOXWDDM_CONTEXT)pSubmitCommand->hContext;
     VBOXWDDM_EXT_GA *pGaDevExt = pDevExt->pGa;
+    PVBOXWDDM_EXT_VMSVGA pSvga = pGaDevExt->hw.pSvga;
+    uint32_t const idFence = pSubmitCommand->SubmissionFenceId;
+    uint32_t const offPrivate = pSubmitCommand->DmaBufferPrivateDataSubmissionStartOffset;
+    uint32_t const endPrivate = pSubmitCommand->DmaBufferPrivateDataSubmissionEndOffset;
+    if (endPrivate < offPrivate || (endPrivate != offPrivate && !pSubmitCommand->pDmaBufferPrivateData))
+        return gaDmaFault(pDevExt, idFence, NULL, 0, STATUS_INVALID_PARAMETER);
+    if ((endPrivate - offPrivate) % sizeof(GARENDERDATA) != 0)
+        return gaDmaFault(pDevExt, idFence, NULL, 0, STATUS_INVALID_PARAMETER);
+    uint32_t cDataBlocks = (endPrivate - offPrivate) / sizeof(GARENDERDATA);
+    GARENDERDATA const *paData = cDataBlocks
+                               ? (GARENDERDATA const *)((uint8_t *)pSubmitCommand->pDmaBufferPrivateData + offPrivate)
+                               : NULL;
+    uint32_t const offDma = pSubmitCommand->DmaBufferSubmissionStartOffset;
+    uint32_t const endDma = pSubmitCommand->DmaBufferSubmissionEndOffset;
+    if (endDma < offDma)
+        return gaDmaFault(pDevExt, idFence, paData, cDataBlocks, STATUS_INVALID_PARAMETER);
+    uint32_t const cbDmaBufferSubmission = endDma - offDma;
+    for (uint32_t i = 0; i < cDataBlocks; ++i)
+        if (paData[i].cbData > cbDmaBufferSubmission)
+            return gaDmaFault(pDevExt, idFence, paData, cDataBlocks, STATUS_INVALID_PARAMETER);
 
-    GALOG(("pContext %p, fence %d\n", pContext, pSubmitCommand->SubmissionFenceId));
-
-    const uint32_t cbPrivateData = pSubmitCommand->DmaBufferPrivateDataSubmissionEndOffset - pSubmitCommand->DmaBufferPrivateDataSubmissionStartOffset;
-    void *pvPrivateData = (uint8_t *)pSubmitCommand->pDmaBufferPrivateData + pSubmitCommand->DmaBufferPrivateDataSubmissionStartOffset;
-
-    GALOG(("DmaBuffer (fence %d): End %d, Start %d\n",
-           pSubmitCommand->SubmissionFenceId, pSubmitCommand->DmaBufferSubmissionEndOffset,
-           pSubmitCommand->DmaBufferSubmissionStartOffset));
-    GALOG(("PrivateData (fence %d): End %d, Start %d, cb %d\n",
-           pSubmitCommand->SubmissionFenceId, pSubmitCommand->DmaBufferPrivateDataSubmissionEndOffset,
-           pSubmitCommand->DmaBufferPrivateDataSubmissionStartOffset, cbPrivateData));
-
-    uint32_t const cbDmaBufferSubmission = pSubmitCommand->DmaBufferSubmissionEndOffset - pSubmitCommand->DmaBufferSubmissionStartOffset;
-    uint32_t cDataBlocks = cbPrivateData / sizeof(GARENDERDATA);
-
-    if (cDataBlocks == 0)
+    /* Reserve both parts before publishing any references to the DPC. A
+       zero-length paging submission is valid and must still advance the fence. */
+    PVMSVGACB pDma = NULL;
+    PVMSVGACB pFence = NULL;
+    uint32_t const cbFence = sizeof(uint32_t) + sizeof(SVGAFifoCmdFence);
+#if defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86)
+    void *pvFifo = NULL;
+#endif
+    if (pSvga->pCBState)
     {
-        /* Sometimes a zero sized paging buffer is submitted.
-         * Seen this on W10.17763 right after DXGK_OPERATION_DISCARD_CONTENT.
-         * Can not ignore such block, since a new SubmissionFenceId is passed.
-         * Try to handle it by emitting the fence command only.
-         */
-        Assert(cbPrivateData == 0);
-        Assert(pSubmitCommand->Flags.Paging);
+        bool const fHeaderFence = idFence && RT_BOOL(pSvga->u32Caps & SVGA_CAP_CMD_BUFFERS_2);
+        if (cbDmaBufferSubmission || fHeaderFence)
+        {
+            PVMSVGACONTEXT pSvgaContext = pContext ? pContext->pSvgaContext : NULL;
+            uint32_t const cid = pSvgaContext && pSvgaContext->fDXContext ? pSvgaContext->u32Cid : SVGA3D_INVALID_ID;
+            PHYSICAL_ADDRESS phys = pSubmitCommand->DmaBufferPhysicalAddress;
+            phys.QuadPart += offDma;
+            NTSTATUS const Status = SvgaCmdBufAllocUMD(pSvga, phys, cbDmaBufferSubmission, cid,
+                                                       fHeaderFence ? idFence : 0, &pDma);
+            if (!NT_SUCCESS(Status))
+                return gaDmaFault(pDevExt, idFence, paData, cDataBlocks, Status);
+        }
+        if (!fHeaderFence)
+        {
+            NTSTATUS const Status = SvgaCmdBufAllocMiniport(pSvga, cbFence, 0, &pFence);
+            if (!NT_SUCCESS(Status))
+            {
+                if (pDma)
+                    SvgaCmdBufDiscard(pSvga, pDma);
+                return gaDmaFault(pDevExt, idFence, paData, cDataBlocks, Status);
+            }
+            SvgaCmdFence(pFence->commands.page.pvR0, idFence);
+            pFence->cbCommand = cbFence;
+        }
     }
+#if defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86)
+    else
+    {
+        /* The legacy FIFO must also have room for the fence before committing. */
+        if (   cbDmaBufferSubmission > UINT32_MAX - cbFence
+            || (cbDmaBufferSubmission && (!paData || !paData->pvDmaBuffer)))
+            return gaDmaFault(pDevExt, idFence, paData, cDataBlocks, STATUS_INVALID_PARAMETER);
+        pvFifo = SvgaFifoReserve(pSvga, cbDmaBufferSubmission + cbFence);
+        if (!pvFifo)
+            return gaDmaFault(pDevExt, idFence, paData, cDataBlocks, STATUS_INSUFFICIENT_RESOURCES);
+        if (cbDmaBufferSubmission)
+            memcpy(pvFifo, (uint8_t *)paData->pvDmaBuffer + offDma, cbDmaBufferSubmission);
+        SvgaCmdFence((uint8_t *)pvFifo + cbDmaBufferSubmission, idFence);
+    }
+#else
+    else
+        return gaDmaFault(pDevExt, idFence, paData, cDataBlocks, STATUS_NOT_SUPPORTED);
+#endif
 
-    GARENDERDATA const *pRenderData = (GARENDERDATA *)pvPrivateData;
-    uint32_t cbData = 0;
+    GARENDERDATA const *pRenderData = paData;
     while (cDataBlocks--)
     {
         GALOG(("pRenderData %p: u32DataType %u, pvDmaBuffer %p, cbData %u\n",
                 pRenderData, pRenderData->u32DataType, pRenderData->pvDmaBuffer, pRenderData->cbData));
-
-        cbData += pRenderData->cbData;
-        AssertReturn(cbDmaBufferSubmission >= pRenderData->cbData, STATUS_INVALID_PARAMETER);
 
         if (pRenderData->pFenceObject)
         {
@@ -1547,85 +1613,17 @@ NTSTATUS APIENTRY GaDxgkDdiSubmitCommand(const HANDLE hAdapter, const DXGKARG_SU
         ++pRenderData;
     }
 
-    bool fFenceSubmitted = false;
-    /* Allow to send empty "fence only" buffers if the host supports fence id in a buffer header. */
-    if (cbDmaBufferSubmission || RT_BOOL(pGaDevExt->hw.pSvga->u32Caps & SVGA_CAP_CMD_BUFFERS_2))
-    {
-        if (pGaDevExt->hw.pSvga->pCBState)
-        {
-            PVMSVGACONTEXT pSvgaContext = pContext->pSvgaContext;
-            uint32_t const cid = (pSvgaContext && pSvgaContext->fDXContext) ? pSvgaContext->u32Cid : SVGA3D_INVALID_ID;
-
-            PHYSICAL_ADDRESS phys = pSubmitCommand->DmaBufferPhysicalAddress;
-            phys.QuadPart += pSubmitCommand->DmaBufferSubmissionStartOffset;
-
-            uint32_t const SubmissionFenceId = RT_BOOL(pGaDevExt->hw.pSvga->u32Caps & SVGA_CAP_CMD_BUFFERS_2)
-                                             ? pSubmitCommand->SubmissionFenceId
-                                             : 0;
-            PVMSVGACB pCB;
-            NTSTATUS Status = SvgaCmdBufAllocUMD(pGaDevExt->hw.pSvga, phys,
-                                                 cbDmaBufferSubmission, cid, SubmissionFenceId, &pCB);
-            GALOG(("Allocated UMD buffer %p\n", pCB));
-            if (NT_SUCCESS(Status))
-            {
-                Status = SvgaCmdBufSubmit(pGaDevExt->hw.pSvga, pCB);
-                if (NT_SUCCESS(Status))
-                    fFenceSubmitted = SubmissionFenceId != 0;
-            }
-        }
+    /* Queue insertion cannot fail, even with a full hardware ring. Make the
+       fence visible before ringing the doorbell, which can interrupt immediately. */
+    ASMAtomicWriteU32(&pGaDevExt->u32LastSubmittedFenceId, idFence);
+    if (pDma)
+        SvgaCmdBufSubmit(pSvga, pDma);
+    if (pFence)
+        SvgaCmdBufSubmit(pSvga, pFence);
 #if defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86)
-        else
-        {
-            Assert(pSubmitCommand->DmaBufferSegmentId == 0);
-
-            /* This requires the virtual address of the buffer, which is stored in RenderData. */
-            if (cbPrivateData >= sizeof(GARENDERDATA))
-            {
-                pRenderData = (GARENDERDATA *)pvPrivateData;
-                if (pRenderData->pvDmaBuffer)
-                {
-                    void *pvDmaBuffer = (uint8_t *)pRenderData->pvDmaBuffer + pSubmitCommand->DmaBufferSubmissionStartOffset;
-                    uint32_t const cbSubmit = cbDmaBufferSubmission;
-
-                    /* Copy DmaBuffer to Fifo. */
-                    void *pvCmd = SvgaFifoReserve(pGaDevExt->hw.pSvga, cbSubmit);
-                    AssertPtrReturn(pvCmd, STATUS_INSUFFICIENT_RESOURCES);
-
-                    /* pvDmaBuffer is the actual address of the current data block.
-                     * Therefore do not use pSubmitCommand->DmaBufferSubmissionStartOffset here.
-                     */
-                    memcpy(pvCmd, pvDmaBuffer, cbSubmit);
-                    SvgaFifoCommit(pGaDevExt->hw.pSvga, cbSubmit);
-                }
-            }
-        }
+    if (pvFifo)
+        SvgaFifoCommit(pSvga, cbDmaBufferSubmission + cbFence);
 #endif
-    }
-
-    ASMAtomicWriteU32(&pGaDevExt->u32LastSubmittedFenceId, pSubmitCommand->SubmissionFenceId);
-
-    if (fFenceSubmitted)
-    {
-        GALOG(("done %d\n", pSubmitCommand->SubmissionFenceId));
-        return STATUS_SUCCESS;
-    }
-
-    /* Submit the fence. */
-    if (pGaDevExt->hw.pSvga->pCBState)
-    {
-        struct
-        {
-            uint32_t id;
-            uint32_t fence;
-        } fence;
-        fence.id = SVGA_CMD_FENCE;
-        fence.fence = pSubmitCommand->SubmissionFenceId;
-        SvgaCmdBufSubmitMiniportCommand(pGaDevExt->hw.pSvga, &fence, sizeof(fence));
-    }
-    else
-        SvgaFence(pGaDevExt->hw.pSvga, pSubmitCommand->SubmissionFenceId);
-
-    GALOG(("done %d\n", pSubmitCommand->SubmissionFenceId));
     return STATUS_SUCCESS;
 }
 
@@ -1808,6 +1806,8 @@ static BOOLEAN gaPreemptCommandCb(PVOID Context)
     GAPREEMPTCOMMANDCBCTX *pCtx = (GAPREEMPTCOMMANDCBCTX *)Context;
     dxgkNotifyDma(&pCtx->pDevExt->u.primary.DxgkInterface, DXGK_INTERRUPT_DMA_PREEMPTED,
                   0, pCtx->uPreemptionFenceId, pCtx->uLastCompletedFenceId);
+    DXGKRNL_INTERFACE *pInterface = &pCtx->pDevExt->u.primary.DxgkInterface;
+    pInterface->DxgkCbQueueDpc(pInterface->DeviceHandle);
     return TRUE;
 }
 
@@ -1867,7 +1867,7 @@ NTSTATUS APIENTRY GaDxgkDdiPreemptCommand(const HANDLE hAdapter,
                 PVMSVGACB pCB;
                 Status = SvgaCmdBufAllocMiniport(pGaDevExt->hw.pSvga, 0, pPreemptCommand->PreemptionFenceId, &pCB);
                 if (NT_SUCCESS(Status))
-                    Status = SvgaCmdBufSubmit(pGaDevExt->hw.pSvga, pCB);
+                    SvgaCmdBufSubmit(pGaDevExt->hw.pSvga, pCB);
             }
             else
             {
@@ -1890,6 +1890,8 @@ NTSTATUS APIENTRY GaDxgkDdiPreemptCommand(const HANDLE hAdapter,
             ASMAtomicWriteU32(&pGaDevExt->u32PreemptionFenceId, pPreemptCommand->PreemptionFenceId);
             Status = SvgaFence(pGaDevExt->hw.pSvga, pPreemptCommand->PreemptionFenceId);
         }
+        if (!NT_SUCCESS(Status))
+            ASMAtomicWriteU32(&pGaDevExt->u32PreemptionFenceId, 0);
     }
 
     return Status;
