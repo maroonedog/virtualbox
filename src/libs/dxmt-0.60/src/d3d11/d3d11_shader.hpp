@@ -7,6 +7,7 @@
 #include "d3d11_input_layout.hpp"
 #include "sha1/sha1_util.hpp"
 #include "log/log.hpp"
+#include "util_hash.hpp"
 #include <variant>
 
 struct MTL_COMPILED_SHADER {
@@ -221,7 +222,37 @@ CreateVariantShader(MTLD3D11Device *, ManagedShader, Variant);
 namespace std {
 template <> struct hash<dxmt::ShaderVariant> {
   size_t operator()(const dxmt::ShaderVariant &v) const noexcept {
-    return v.index(); // FIXME:
+    // Hash the same fields as the variant equality operators. In particular,
+    // layouts, sample masks and output formats vary within a single stage.
+    dxmt::HashState state;
+    state.add(v.index());
+    std::visit([&state](const auto &key) {
+      if constexpr (requires { key.input_layout_handle; })
+        state.add(key.input_layout_handle);
+      if constexpr (requires { key.gs_passthrough; }) {
+        state.add(key.gs_passthrough);
+        state.add(key.rasterization_disabled);
+      }
+      if constexpr (requires { key.sample_mask; }) {
+        state.add(key.sample_mask);
+        state.add(key.dual_source_blending);
+        state.add(key.disable_depth_output);
+        state.add(key.unorm_output_reg_mask);
+      }
+      if constexpr (requires { key.hull_shader_handle; })
+        state.add(key.hull_shader_handle);
+      if constexpr (requires { key.vertex_shader_handle; })
+        state.add(key.vertex_shader_handle);
+      if constexpr (requires { key.geometry_shader_handle; })
+        state.add(key.geometry_shader_handle);
+      if constexpr (requires { key.index_buffer_format; })
+        state.add(static_cast<size_t>(key.index_buffer_format));
+      if constexpr (requires { key.strip_topology; })
+        state.add(key.strip_topology);
+      if constexpr (requires { key.stream_output_layout_handle; })
+        state.add(key.stream_output_layout_handle);
+    }, v);
+    return state;
   };
 };
 } // namespace std

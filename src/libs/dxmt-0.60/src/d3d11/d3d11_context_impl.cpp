@@ -1791,14 +1791,18 @@ public:
   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
-      if (state_.InputAssembler.InputLayout.ptr() == expected.ptr())
-        return;
-      state_.InputAssembler.InputLayout = std::move(expected);
-    } else {
-      if (!state_.InputAssembler.InputLayout)
-        return;
-      state_.InputAssembler.InputLayout = nullptr;
+    auto &ia = state_.InputAssembler;
+    if (ia.InputLayout.ptr() == pInputLayout)
+      return;
+    auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout);
+    if (ia.InputLayout.ptr() == expected.ptr())
+      return;
+    ia.InputLayout = std::move(expected);
+    // The vertex argument table is packed according to the layout's slot mask.
+    const uint32_t mask = ia.InputLayout ? ia.InputLayout->GetManagedInputLayout()->input_slot_mask() : 0;
+    if (ia.InputSlotMask != mask) {
+      ia.InputSlotMask = mask;
+      ia.VertexBuffers.set_dirty();
     }
     InvalidateRenderPipeline();
   }
@@ -1840,16 +1844,20 @@ public:
   IASetIndexBuffer(ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (auto expected = reinterpret_cast<D3D11ResourceCommon *>(pIndexBuffer)) {
+    auto *expected = reinterpret_cast<D3D11ResourceCommon *>(pIndexBuffer);
+    if (state_.InputAssembler.IndexBuffer.ptr() != expected) {
       state_.InputAssembler.IndexBuffer = expected;
-      EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
-        enc.bindIndexBuffer(forward_rc(buffer));
-      });
-    } else {
-      state_.InputAssembler.IndexBuffer = nullptr;
-      EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+      if (expected) {
+        EmitST([buffer = expected->buffer()](ArgumentEncodingContext &enc) mutable {
+          enc.bindIndexBuffer(forward_rc(buffer));
+        });
+      } else {
+        EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+      }
     }
-    if (state_.InputAssembler.IndexBufferFormat != Format)
+    // Ordinary draws carry the index type and byte offset in the draw command.
+    if (cmdbuf_state != CommandBufferState::RenderPipelineReady &&
+        state_.InputAssembler.IndexBufferFormat != Format)
       InvalidateRenderPipeline();
     state_.InputAssembler.IndexBufferFormat = Format;
     state_.InputAssembler.IndexBufferOffset = Offset;
@@ -1876,9 +1884,21 @@ public:
   IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY Topology) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (state_.InputAssembler.Topology != Topology)
-      InvalidateRenderPipeline();
+    const auto old = state_.InputAssembler.Topology;
+    if (old == Topology)
+      return;
     state_.InputAssembler.Topology = Topology;
+    // Metal's ordinary PSO only depends on the topology class. The draw
+    // command still carries the precise primitive type. Keep patch and
+    // adjacency transitions, and shader-emulated strips, on the full path.
+    if (cmdbuf_state == CommandBufferState::RenderPipelineReady) {
+      if ((old == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST && Topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) ||
+          (old == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && Topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) ||
+          (old == D3D_PRIMITIVE_TOPOLOGY_LINELIST && Topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP) ||
+          (old == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP && Topology == D3D_PRIMITIVE_TOPOLOGY_LINELIST))
+        return;
+    }
+    InvalidateRenderPipeline();
   }
   void
   STDMETHODCALLTYPE
@@ -2900,12 +2920,12 @@ public:
   void
   UploadShaderStageResourceBinding() {
     auto &ShaderStage = state_.ShaderStages[stage];
-    if (!ShaderStage.Shader) {
+    auto managed_shader = ShaderStage.Managed;
+    if (!managed_shader) {
       return;
     }
     auto &UAVBindingSet = stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
 
-    auto managed_shader = ShaderStage.Shader->GetManagedShader();
     const MTL_SHADER_REFLECTION *reflection = &managed_shader->reflection();
 
     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
@@ -2940,10 +2960,7 @@ public:
 
   void
   UpdateVertexBuffer() {
-    if (!state_.InputAssembler.InputLayout)
-      return;
-
-    uint32_t slot_mask = state_.InputAssembler.InputLayout->GetManagedInputLayout()->input_slot_mask();
+    const uint32_t slot_mask = state_.InputAssembler.InputSlotMask;
     if (slot_mask == 0) // effectively empty input layout
       return;
 
@@ -2998,9 +3015,9 @@ public:
 
     auto &ShaderStage = state_.ShaderStages[stage];
 
-    // SVGA reapplies unused stages on every draw. Keep a ready pipeline
-    // when the stage is already unbound.
-    if (!pShader && !ShaderStage.Shader && !NumClassInstances)
+    // SVGA reapplies active and inactive stages on every draw. Avoid
+    // QueryInterface and reference counting for the same public interface.
+    if (!NumClassInstances && ShaderStage.RawShader == pShader)
       return;
 
     if (pShader) {
@@ -3009,6 +3026,8 @@ public:
           return;
         }
         ShaderStage.Shader = std::move(expected);
+        ShaderStage.RawShader = pShader;
+        ShaderStage.Managed = ShaderStage.Shader->GetManagedShader();
         ShaderStage.ConstantBuffers.set_dirty();
         ShaderStage.SRVs.set_dirty();
         ShaderStage.Samplers.set_dirty();
@@ -3024,6 +3043,8 @@ public:
         D3D11_ASSERT(0 && "unexpected shader object");
       }
     } else {
+      ShaderStage.RawShader = nullptr;
+      ShaderStage.Managed = nullptr;
       ShaderStage.Shader = nullptr;
     }
 
@@ -3334,16 +3355,14 @@ public:
         bool replaced = false;
         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced);
         if (!replaced) {
-          if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
-            VertexBuffers.set_dirty(slot);
-            entry.Stride = pStrides[slot - StartSlot];
-          }
-          if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
-            VertexBuffers.set_dirty(slot);
-            entry.Offset = pOffsets[slot - StartSlot];
-          }
-          EmitST([=, offset = entry.Offset,
-                stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
+          const UINT stride = pStrides ? pStrides[slot - StartSlot] : entry.Stride;
+          const UINT offset = pOffsets ? pOffsets[slot - StartSlot] : entry.Offset;
+          if (stride == entry.Stride && offset == entry.Offset)
+            continue;
+          VertexBuffers.set_dirty(slot);
+          entry.Stride = stride;
+          entry.Offset = offset;
+          EmitST([slot, offset, stride](ArgumentEncodingContext &enc) {
             enc.bindVertexBufferOffset(slot, offset, stride);
           });
           continue;
@@ -3358,7 +3377,7 @@ public:
           entry.Offset = pOffsets[slot - StartSlot];
         } else {
           ERR("SetVertexBuffers: offset is null");
-          entry.Stride = 0;
+          entry.Offset = 0;
         }
         entry.Buffer = reinterpret_cast<D3D11ResourceCommon *>(pVertexBuffer);
           EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.Offset,
@@ -4120,8 +4139,7 @@ public:
   template <PipelineStage Type>
   ManagedShader
   GetManagedShader() {
-    auto ptr = state_.ShaderStages[Type].Shader.ptr();
-    return ptr ? ptr->GetManagedShader() : nullptr;
+    return state_.ShaderStages[Type].Managed;
   };
 
   template <bool IndexedDraw>
@@ -4135,7 +4153,7 @@ public:
     // FIXME: ensure valid state: hull and domain shader none or both are bound
     Desc.HullShader = GetManagedShader<PipelineStage::Hull>();
     Desc.DomainShader = GetManagedShader<PipelineStage::Domain>();
-    Desc.GeometryShader = GetManagedShader<PipelineStage::Geometry>();
+    Desc.GeometryShader = GS;
     if (state_.InputAssembler.InputLayout) {
       Desc.InputLayout = state_.InputAssembler.InputLayout->GetManagedInputLayout();
     } else {
@@ -4310,6 +4328,9 @@ public:
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeCurrentRenderPipeline() {
+    if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
+      return DrawCallStatus::Ordinary;
+    // Only geometry and tessellation shaders specialize on the index type.
     // Draw and DrawIndexed can alternate without an IASetIndexBuffer call.
     if (last_draw_indexed != IndexedDraw) {
       InvalidateRenderPipeline();
@@ -4318,8 +4339,6 @@ public:
     if (state_.ShaderStages[PipelineStage::Hull].Shader) {
       return FinalizeTessellationRenderPipeline<IndexedDraw>();
     }
-    if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
-      return DrawCallStatus::Ordinary;
     auto GS = GetManagedShader<PipelineStage::Geometry>();
     if (GS) {
       if (GS->reflection().GeometryShader.GSPassThrough == ~0u) {
@@ -4334,7 +4353,7 @@ public:
     Com<IMTLCompiledGraphicsPipeline> pipeline;
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
-    InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+    InitializeGraphicsPipelineDesc<false>(pipelineDesc);
 
     device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {

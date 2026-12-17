@@ -77,6 +77,9 @@ struct D3D11ShaderStageState {
   SamplerBindingSet Samplers;
   ConstantBufferBindingSet ConstantBuffers;
   Com<IMTLD3D11Shader> Shader;
+  // Non-owning aliases for the lifetime of the bound Shader.
+  IUnknown *RawShader = nullptr;
+  ManagedShader Managed = nullptr;
 };
 
 struct VERTEX_BUFFER_B {
@@ -95,6 +98,7 @@ template <> struct redunant_binding_trait<VERTEX_BUFFER_B> {
 
 struct D3D11InputAssemblerStageState {
   Com<IMTLD3D11InputLayout> InputLayout;
+  uint32_t InputSlotMask = 0;
   BindingSet<VERTEX_BUFFER_B, 16> VertexBuffers;
   Com<D3D11ResourceCommon> IndexBuffer;
   /**

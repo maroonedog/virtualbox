@@ -18,6 +18,9 @@ class CachedSM50Shader final : public Shader {
   Sha1Hash hash_;
   MTL_SHADER_REFLECTION reflection_;
   MTL_SM50_SHADER_ARGUMENT* arguments_info_buffer;
+  // Graphics, geometry and tessellation have separate PSO locks but can
+  // all request variants of the same vertex or pixel shader.
+  dxmt::mutex variants_mutex;
   std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
 
 public:
@@ -56,7 +59,8 @@ public:
     return arguments_info_buffer + reflection_.NumConstantBuffers;
   };
   virtual Com<CompiledShader> get_shader(ShaderVariant variant) {
-    auto c = variants.insert({variant, nullptr});
+    std::lock_guard<dxmt::mutex> lock(variants_mutex);
+    auto c = variants.try_emplace(variant);
     if (c.second) {
       c.first->second = std::visit(
           [=, this](auto var) {
@@ -94,7 +98,7 @@ public:
   CachedInputLayout(
       std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> &&attributes,
       uint32_t input_slot_mask)
-      : attributes_(attributes), input_slot_mask_(input_slot_mask) {}
+      : attributes_(std::move(attributes)), input_slot_mask_(input_slot_mask) {}
 
   virtual uint32_t input_slot_mask() final { return input_slot_mask_; }
 
@@ -204,7 +208,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       std::shared_lock<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
     }
     sm50_error_t err;
@@ -220,7 +224,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       std::unique_lock<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
 #ifdef DXMT_DEBUG
       shader->bytecode = malloc(BytecodeLength);
@@ -313,16 +317,14 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return hr;
     }
     buffer.resize(num_metal_ia_elements);
-    if (!input_layouts.contains(buffer)) {
+    auto [it, inserted] = input_layouts.try_emplace(buffer);
+    if (inserted) {
       uint32_t input_slot_mask = 0;
-      for (auto &element : buffer) {
-        input_slot_mask |= (1 << element.Slot);
-      }
-      input_layouts.emplace(buffer, std::make_unique<CachedInputLayout>(
-                                        std::move(buffer), input_slot_mask));
+      for (const auto &element : buffer)
+        input_slot_mask |= (1u << element.Slot);
+      it->second = std::make_unique<CachedInputLayout>(std::move(buffer), input_slot_mask);
     }
-    *ppInputLayout =
-        ref(new MTLD3D11InputLayout(device, input_layouts.at(buffer).get()));
+    *ppInputLayout = ref(new MTLD3D11InputLayout(device, it->second.get()));
     return hr;
   }
 
@@ -393,7 +395,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   void GetGeometryPipeline(
       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
       IMTLCompiledGeometryPipeline **ppPipeline) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_ts_);
+    std::lock_guard<dxmt::mutex> lock(mutex_gs_);
 
     auto iter = pipelines_gs_.find(*pDesc);
     if (iter != pipelines_gs_.end()) {
