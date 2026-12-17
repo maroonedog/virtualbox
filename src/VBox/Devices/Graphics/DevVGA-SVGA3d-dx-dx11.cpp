@@ -208,6 +208,32 @@ typedef struct VMSVGA3DBACKENDSURFACE
 } VMSVGA3DBACKENDSURFACE;
 
 
+struct HwScreenUpdateVSConstants
+{
+    /* Normalized texture coordinates of the source rectangle are computed
+     * from auto-generated (0,0)-(1,1) rectangle:
+     *   u = x * srcTexcoordScaleX + srcTexcoordOffsetX
+     *   v = y * srcTexcoordScaleY + srcTexcoordOffsetY
+     * where x and y are from the generated (0,0), (1,0), (0,1), (1,1) points.
+     */
+    float srcTexcoordScaleX;
+    float srcTexcoordScaleY;
+    float srcTexcoordOffsetX;
+    float srcTexcoordOffsetY;
+
+    /* Normalized target coordinates of the destination rectangle are computed
+     * from auto-generated (-1,-1)-(1,1) rectangle:
+     *   u = x * dstCoordScaleX + dstCoordOffsetX
+     *   v = y * dstCoordScaleY + dstCoordOffsetY
+     * where x and y are from the generated (-1,1), (1,1), (-1,-1), (1,-1) points.
+     */
+    float dstCoordScaleX;
+    float dstCoordScaleY;
+    float dstCoordOffsetX;
+    float dstCoordOffsetY;
+};
+
+
 typedef struct VMSVGAHWSCREEN
 {
     uint32_t                    cHwScreenWidth;        /* Width of pScreenTexture. */
@@ -227,6 +253,8 @@ typedef struct VMSVGAHWSCREEN
     uint32_t                    sidScreenTarget;       /* The bound screen target surface for this screen or SVGA3D_INVALID_ID. */
 
     ID3D11Buffer               *pVSConstantBuffer;
+    HwScreenUpdateVSConstants   lastVSConstants;
+    bool                        fVSConstantsValid;
     ID3D11VertexShader         *pVertexShader;
     ID3D11PixelShader          *pPixelShaderPassthrough;
     ID3D11PixelShader          *pPixelShaderSRGB;
@@ -238,6 +266,7 @@ typedef struct VMSVGAHWSCREEN
     bool                        fReadingBack;
 #ifdef VBOX_WITH_DXMT
     uint64_t                    nsReadbackStarted;
+    bool                        fScreenInitialized;    /* A full-screen draw has initialized every texel. */
 #endif
     uint64_t                    u64ReadbackFence;      /* Incremented on each readback. */
     uint32_t                    idxLastUpdate;         /* Index in aUpdates where last updates start. */
@@ -246,7 +275,12 @@ typedef struct VMSVGAHWSCREEN
     {
         SVGASignedRect          rect;                  /* Rectangle to be updated. */
         uint64_t                u64ReadbackFence;      /* Rectangle must be updated if a readback with a greater fence has been completed. */
-    } aUpdates[8];                                     /* Usually there is a small number (up to 4) of pending updates. */
+    }
+#ifdef VBOX_WITH_DXMT
+    aUpdates[32]; /* Reserve space for both submitted and pending rectangles. */
+#else
+    aUpdates[8];
+#endif
 } VMSVGAHWSCREEN;
 
 
@@ -3499,31 +3533,6 @@ static DECLCALLBACK(int) vmsvga3dBackTerminate(PVGASTATECC pThisCC)
 #include "shaders/d3d11screen.hlsl.ps.h"
 #include "shaders/d3d11screen.hlsl.ps_SRGB.h"
 
-struct HwScreenUpdateVSConstants
-{
-    /* Normalized texture coordinates of the source rectangle are computed
-     * from auto-generated (0,0)-(1,1) rectangle:
-     *   u = x * srcTexcoordScaleX + srcTexcoordOffsetX
-     *   v = y * srcTexcoordScaleY + srcTexcoordOffsetY
-     * where x and y are from the generated (0,0), (1,0), (0,1), (1,1) points.
-     */
-    float srcTexcoordScaleX;
-    float srcTexcoordScaleY;
-    float srcTexcoordOffsetX;
-    float srcTexcoordOffsetY;
-
-    /* Normalized target coordinates of the destination rectangle are computed
-     * from auto-generated (-1,-1)-(1,1) rectangle:
-     *   u = x * dstCoordScaleX + dstCoordOffsetX
-     *   v = y * dstCoordScaleY + dstCoordOffsetY
-     * where x and y are from the generated (-1,1), (1,1), (-1,-1), (1,-1) points.
-     */
-    float dstCoordScaleX;
-    float dstCoordScaleY;
-    float dstCoordOffsetX;
-    float dstCoordOffsetY;
-};
-
 static int vmsvga3dHwScreenCreate(PVMSVGA3DSTATE pState, uint32_t cWidth, uint32_t cHeight, bool fScreenTarget, VMSVGAHWSCREEN *p)
 {
     PVMSVGA3DBACKEND pBackend = pState->pBackend;
@@ -3646,6 +3655,7 @@ static int vmsvga3dHwScreenCreate(PVMSVGA3DSTATE pState, uint32_t cWidth, uint32
     //bd.MiscFlags           = 0;
     //bd.StructureByteStride = 0;
 
+    p->fVSConstantsValid = false;
     hr = pDXDevice->pDevice->CreateBuffer(&bd, NULL, &p->pVSConstantBuffer);
     AssertReturn(SUCCEEDED(hr), VERR_NO_MEMORY);
 
@@ -3715,6 +3725,9 @@ static int vmsvga3dHwScreenCreate(PVMSVGA3DSTATE pState, uint32_t cWidth, uint32
     AssertReturn(SUCCEEDED(hr), VERR_NO_MEMORY);
 
     p->fReadingBack = false;
+#ifdef VBOX_WITH_DXMT
+    p->fScreenInitialized = false;
+#endif
     p->u64ReadbackFence = 1;
     p->idxLastUpdate = 0;
     p->cUpdates = 0;
@@ -3868,7 +3881,12 @@ static void dxRestorePipelineState(ID3D11DeviceContext1 *pImmediateContext, DXPI
     D3D_RELEASE(SavedState.pRasterizerState);
     pImmediateContext->OMSetBlendState(SavedState.pBlendState, SavedState.BlendFactor, SavedState.SampleMask);
     D3D_RELEASE(SavedState.pBlendState);
-    pImmediateContext->OMSetRenderTargets(RT_ELEMENTS(SavedState.apRenderTargetView), SavedState.apRenderTargetView, SavedState.pDepthStencilView);
+    /* OMGetRenderTargets pads the saved array with NULL. Passing all eight
+       slots back makes DXMT select a different pipeline after each blit. */
+    UINT cViews = RT_ELEMENTS(SavedState.apRenderTargetView);
+    while (cViews && !SavedState.apRenderTargetView[cViews - 1])
+        --cViews;
+    pImmediateContext->OMSetRenderTargets(cViews, SavedState.apRenderTargetView, SavedState.pDepthStencilView);
     D3D_RELEASE_ARRAY(RT_ELEMENTS(SavedState.apRenderTargetView), SavedState.apRenderTargetView);
     D3D_RELEASE(SavedState.pDepthStencilView);
     pImmediateContext->RSSetViewports(SavedState.NumViewports, &SavedState.aViewport[0]);
@@ -3940,28 +3958,31 @@ static HRESULT dxUpdateScreenRect(DXDEVICE *pDXDevice, VMSVGAHWSCREEN *pHwScreen
                                   SVGASignedRect const &dstRect, uint32_t cDstSurfaceWidth, uint32_t cDstSurfaceHeight,
                                   SVGASignedRect const &srcRect, uint32_t cSrcSurfaceWidth, uint32_t cSrcSurfaceHeight)
 {
-    HRESULT hr;
+    /* Only this function writes the per-screen buffer. A discard forces
+       DXMT to rename its allocation and dirty all shader-stage bindings. */
+    HwScreenUpdateVSConstants constants = {};
+    constants.srcTexcoordScaleX  = (float)(srcRect.right - srcRect.left) / (float)cSrcSurfaceWidth;
+    constants.srcTexcoordScaleY  = (float)(srcRect.bottom - srcRect.top) / (float)cSrcSurfaceHeight;
+    constants.srcTexcoordOffsetX = (float)srcRect.left / (float)cSrcSurfaceWidth;
+    constants.srcTexcoordOffsetY = (float)srcRect.top / (float)cSrcSurfaceHeight;
 
-    /* Update vertex shader constants. */
-    D3D11_MAPPED_SUBRESOURCE map;
-    RT_ZERO(map);
+    constants.dstCoordScaleX  = (float)(dstRect.right - dstRect.left) / (float)cDstSurfaceWidth;
+    constants.dstCoordScaleY  = (float)(dstRect.bottom - dstRect.top) / (float)cDstSurfaceHeight;
+    constants.dstCoordOffsetX = (float)(dstRect.right + dstRect.left) / (float)cDstSurfaceWidth - 1.0f;
+    constants.dstCoordOffsetY = -((float)(dstRect.bottom + dstRect.top) / (float)cDstSurfaceHeight - 1.0f);
 
-    hr = pDXDevice->pImmediateContext->Map(pHwScreen->pVSConstantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
-    AssertReturn(SUCCEEDED(hr), hr);
-
-    HwScreenUpdateVSConstants *pVSConstants = (HwScreenUpdateVSConstants *)map.pData;
-
-    pVSConstants->srcTexcoordScaleX  = (float)(srcRect.right - srcRect.left) / (float)cSrcSurfaceWidth;
-    pVSConstants->srcTexcoordScaleY  = (float)(srcRect.bottom - srcRect.top) / (float)cSrcSurfaceHeight;
-    pVSConstants->srcTexcoordOffsetX = (float)srcRect.left / (float)cSrcSurfaceWidth;
-    pVSConstants->srcTexcoordOffsetY = (float)srcRect.top / (float)cSrcSurfaceHeight;
-
-    pVSConstants->dstCoordScaleX  = (float)(dstRect.right - dstRect.left) / (float)cDstSurfaceWidth;
-    pVSConstants->dstCoordScaleY  = (float)(dstRect.bottom - dstRect.top) / (float)cDstSurfaceHeight;
-    pVSConstants->dstCoordOffsetX = (float)(dstRect.right + dstRect.left) / (float)cDstSurfaceWidth - 1.0f;
-    pVSConstants->dstCoordOffsetY = -((float)(dstRect.bottom + dstRect.top) / (float)cDstSurfaceHeight - 1.0f);
-
-    pDXDevice->pImmediateContext->Unmap(pHwScreen->pVSConstantBuffer, 0);
+    if (!pHwScreen->fVSConstantsValid || memcmp(&pHwScreen->lastVSConstants, &constants, sizeof(constants)) != 0)
+    {
+        pHwScreen->fVSConstantsValid = false;
+        D3D11_MAPPED_SUBRESOURCE map;
+        RT_ZERO(map);
+        HRESULT const hr = pDXDevice->pImmediateContext->Map(pHwScreen->pVSConstantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
+        AssertReturn(SUCCEEDED(hr), hr);
+        memcpy(map.pData, &constants, sizeof(constants));
+        pDXDevice->pImmediateContext->Unmap(pHwScreen->pVSConstantBuffer, 0);
+        pHwScreen->lastVSConstants = constants;
+        pHwScreen->fVSConstantsValid = true;
+    }
 
     /* Draw. */
     pDXDevice->pImmediateContext->Draw(4, 0);
@@ -4008,6 +4029,27 @@ static SVGASignedRect dxReadbackBounds(VMSVGAHWSCREEN const *p)
     return bounds;
 }
 
+#ifdef VBOX_WITH_DXMT
+static uint64_t dxRectArea(SVGASignedRect const &r)
+{
+    return (uint64_t)(r.right - r.left) * (r.bottom - r.top);
+}
+
+
+/* Trade an additional blit for at least 64 KiB of avoided BGRA copy.
+   Dense batches still use one blit, even with many overlapping rectangles. */
+static bool dxUseSparseReadback(VMSVGAHWSCREEN const *p, SVGASignedRect const &bounds)
+{
+    if (p->cUpdates < 2)
+        return false;
+    uint64_t pixels = (p->cUpdates - 1) * 16384U;
+    for (uint32_t i = 0; i < p->cUpdates; ++i)
+        pixels += dxRectArea(p->aUpdates[(p->idxLastUpdate + i) % RT_ELEMENTS(p->aUpdates)].rect);
+    return pixels < dxRectArea(bounds);
+}
+#endif
+
+
 static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevice)
 {
     /* Get the screen data to the system memory. */
@@ -4022,8 +4064,23 @@ static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevi
         VMSVGAHWOUTPUTTARGET *pHwOutputTarget = pOutputTarget->pHwOutputTarget;
         AssertContinue(pHwOutputTarget);
 
-        int const rc = dxHwOutputTargetConvert(pOutputTarget, pDXDevice->pImmediateContext,
-                                               p->pScreenTextureSRV, p->cHwScreenWidth, p->cHwScreenHeight, bounds);
+        int rc = VINF_SUCCESS;
+#ifdef VBOX_WITH_DXMT
+        if (   pOutputTarget->desc.enmFormat == PDMDISPLAYOUTPUTTARGETFORMAT_B8G8R8X8_I
+            && pOutputTarget->desc.cWidth == p->cHwScreenWidth && pOutputTarget->desc.cHeight == p->cHwScreenHeight
+            && dxUseSparseReadback(p, bounds))
+        {
+            for (uint32_t i = 0; i < p->cUpdates && RT_SUCCESS(rc); ++i)
+            {
+                SVGASignedRect const &r = p->aUpdates[(p->idxLastUpdate + i) % RT_ELEMENTS(p->aUpdates)].rect;
+                rc = dxHwOutputTargetConvert(pOutputTarget, pDXDevice->pImmediateContext,
+                                             p->pScreenTextureSRV, p->cHwScreenWidth, p->cHwScreenHeight, r);
+            }
+        }
+        else
+#endif
+            rc = dxHwOutputTargetConvert(pOutputTarget, pDXDevice->pImmediateContext,
+                                         p->pScreenTextureSRV, p->cHwScreenWidth, p->cHwScreenHeight, bounds);
         if (RT_FAILURE(rc))
             LogRelMax(16, ("VMSVGA: screen conversion failed: %Rrc\n", rc));
     }
@@ -4047,6 +4104,21 @@ static void dxRequeueScreenUpdates(VMSVGAHWSCREEN *p)
     p->fReadingBack = false;
     for (uint32_t i = 0; i < p->cUpdates; ++i)
         p->aUpdates[(p->idxLastUpdate + i) % RT_ELEMENTS(p->aUpdates)].u64ReadbackFence = p->u64ReadbackFence;
+}
+
+
+/* The ring can wrap and can contain the start of the next transfer. */
+static uint32_t dxCollectCompletedRects(VMSVGAHWSCREEN const *p, SVGASignedRect *paRects)
+{
+    uint32_t i = 0;
+    for (; i < p->cUpdates; ++i)
+    {
+        uint32_t const idx = (p->idxLastUpdate + i) % RT_ELEMENTS(p->aUpdates);
+        if (dxFenceCmp64(p->aUpdates[idx].u64ReadbackFence, p->u64ReadbackFence) >= 0)
+            break;
+        paRects[i] = p->aUpdates[idx].rect;
+    }
+    return i;
 }
 
 
@@ -4075,44 +4147,40 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
         }
         if (hr == S_OK)
         {
-            /* Query has completed. Copy already updated rectangles. */
-            Assert(p->cUpdates);
-            while (p->cUpdates)
+            SVGASignedRect aRects[RT_ELEMENTS(p->aUpdates)];
+            uint32_t const cRects = dxCollectCompletedRects(p, aRects);
+            AssertReturnVoid(cRects);
+
+            /* Targets are created and deleted on the FIFO thread. Publish
+               each target only once and notify after unmapping all copies. */
+            VMSVGAOUTPUTTARGET *pOutputTarget;
+            RTListForEach(&pScreen->listOutputTargets, pOutputTarget, VMSVGAOUTPUTTARGET, nodeOutputTarget)
             {
-                if (dxFenceCmp64(p->aUpdates[p->idxLastUpdate].u64ReadbackFence, p->u64ReadbackFence) >= 0)
-                    break;
-
-                SVGASignedRect const &updateRect = p->aUpdates[p->idxLastUpdate].rect;
-
-                /* Check targets. Targets are created and deleted on FIFO thread so it is ok to access them. */
-                VMSVGAOUTPUTTARGET *pOutputTarget;
-                RTListForEach(&pScreen->listOutputTargets, pOutputTarget, VMSVGAOUTPUTTARGET, nodeOutputTarget)
+                AssertContinue(pOutputTarget->pHwOutputTarget);
+                int const rc = dxHwOutputTargetReadback(pOutputTarget, pDXDevice->pImmediateContext, aRects, cRects);
+                if (rc == VINF_TRY_AGAIN)
+                    return; /* Leave the fence, submitted entries and next batch intact. */
+                if (rc != VINF_SUCCESS)
                 {
-                    VMSVGAHWOUTPUTTARGET *pHwOutputTarget = pOutputTarget->pHwOutputTarget;
-                    AssertContinue(pHwOutputTarget);
-
-                    int const rc = dxHwOutputTargetReadback(pOutputTarget, pDXDevice->pImmediateContext, updateRect);
-                    if (rc != VINF_SUCCESS)
+                    if (RT_FAILURE(rc))
                     {
-                        if (RT_FAILURE(rc))
+                        LogRelMax(16, ("VMSVGA: screen copy failed: %Rrc\n", rc));
+                        if (pOutputTarget == pScreen->pScreenOutputTarget)
                         {
-                            LogRelMax(16, ("VMSVGA: screen copy failed: %Rrc\n", rc));
-                            if (pOutputTarget == pScreen->pScreenOutputTarget)
-                            {
-                                dxRequeueScreenUpdates(p);
-                                return;
-                            }
+                            dxRequeueScreenUpdates(p);
+                            return;
                         }
-                        continue;
                     }
-
-                    /* Increment u64UpdateSequenceNumber, skipping 0 on rollover. */
-                    uint64_t u64 = pOutputTarget->u64UpdateSequenceNumber + 1;
-                    if (u64 == 0)
-                        u64 = 1;
-                    ASMAtomicWriteU64(&pOutputTarget->u64UpdateSequenceNumber, u64);
+                    continue;
                 }
 
+                uint64_t u64 = pOutputTarget->u64UpdateSequenceNumber + 1;
+                ASMAtomicWriteU64(&pOutputTarget->u64UpdateSequenceNumber, u64 ? u64 : 1);
+            }
+
+            for (uint32_t i = 0; i < cRects; ++i)
+            {
+                SVGASignedRect const &updateRect = aRects[i];
                 p->aUpdates[p->idxLastUpdate].u64ReadbackFence = 0;
 
                 vmsvgaR3UpdateScreen(pThisCC, pScreen,
@@ -4138,13 +4206,29 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
     VMSVGAHWSCREEN *p = pScreen->pHwScreen;
 
 #ifdef VBOX_WITH_DXMT
-    /* Only collapse notifications in the not-yet-submitted batch. Never
-       change the coverage of an already submitted staging copy. */
-    for (uint32_t i = 0; i < p->cUpdates; ++i)
+    /* Submitted entries are immutable until their staging transfer completes. */
+    uint32_t cPending = 0;
+    while (cPending < p->cUpdates)
     {
-        uint32_t const idx = (p->idxLastUpdate + i) % RT_ELEMENTS(p->aUpdates);
+        uint32_t const idx = (p->idxLastUpdate + p->cUpdates - 1 - cPending) % RT_ELEMENTS(p->aUpdates);
         if (p->aUpdates[idx].u64ReadbackFence != p->u64ReadbackFence)
-            continue;
+            break;
+        ++cPending;
+    }
+
+    if (   updateRect.left == 0 && updateRect.top == 0
+        && (uint32_t)updateRect.right == p->cHwScreenWidth && (uint32_t)updateRect.bottom == p->cHwScreenHeight)
+    {
+        /* This draw supersedes every pending update, including disjoint ones. */
+        p->fScreenInitialized = true;
+        p->cUpdates -= cPending;
+        cPending = 0;
+    }
+
+    uint32_t const idxPending = p->idxLastUpdate + p->cUpdates - cPending;
+    for (uint32_t i = 0; i < cPending; ++i)
+    {
+        uint32_t const idx = (idxPending + i) % RT_ELEMENTS(p->aUpdates);
         SVGASignedRect &r = p->aUpdates[idx].rect;
         if (   r.left <= updateRect.left && r.top <= updateRect.top
             && r.right >= updateRect.right && r.bottom >= updateRect.bottom)
@@ -4156,7 +4240,7 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
             return;
         }
         /* Merge adjacent or overlapping strips only if their union is a
-           rectangle. This avoids an extra staging map per strip. */
+           rectangle. This avoids an extra notification per strip. */
         if (   r.top == updateRect.top && r.bottom == updateRect.bottom
             && r.left <= updateRect.right && updateRect.left <= r.right)
         {
@@ -4171,6 +4255,33 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
             r.bottom = RT_MAX(r.bottom, updateRect.bottom);
             return;
         }
+    }
+
+    /* Beyond half a ring, expand the cheapest unsent rectangle instead of
+       blocking the FIFO. Until the first full draw, gaps can contain undefined
+       pixels, so retain exact coverage and the bounded fallback below. */
+    if (   p->fScreenInitialized && cPending
+        && (cPending >= RT_ELEMENTS(p->aUpdates) / 2 || p->cUpdates == RT_ELEMENTS(p->aUpdates)))
+    {
+        uint64_t cBest = UINT64_MAX;
+        SVGASignedRect best = updateRect;
+        uint32_t idxBest = 0;
+        for (uint32_t i = 0; i < cPending; ++i)
+        {
+            uint32_t const idx = (idxPending + i) % RT_ELEMENTS(p->aUpdates);
+            SVGASignedRect const &r = p->aUpdates[idx].rect;
+            SVGASignedRect const combined = { RT_MIN(r.left, updateRect.left), RT_MIN(r.top, updateRect.top),
+                                              RT_MAX(r.right, updateRect.right), RT_MAX(r.bottom, updateRect.bottom) };
+            uint64_t const cExtra = dxRectArea(combined) - dxRectArea(r);
+            if (cExtra < cBest)
+            {
+                cBest = cExtra;
+                best = combined;
+                idxBest = idx;
+            }
+        }
+        p->aUpdates[idxBest].rect = best;
+        return;
     }
 #endif
 
@@ -4196,9 +4307,9 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
                 AssertFailedReturnVoid();
             }
 
-            RTThreadSleep(1);
-
             dxProcessPendingUpdates(pThisCC, pScreen);
+            if (p->fReadingBack && p->cUpdates >= RT_ELEMENTS(p->aUpdates))
+                RTThreadSleep(1);
             if (!p->fReadingBack && p->cUpdates >= RT_ELEMENTS(p->aUpdates))
             {
                 /* The failed transfer has been requeued in its entirety. The
@@ -4275,6 +4386,13 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VM
         || width > INT32_MAX || height > INT32_MAX)
         return VERR_NOT_SUPPORTED; /* This blit uses one-to-one coordinates. */
 
+    SVGASignedRect rect = { 0, 0, (int32_t)width, (int32_t)height };
+    if (!cRects)
+    {
+        paRects = &rect;
+        cRects = 1;
+    }
+
     uint32_t texWidth  = pMipLevel->mipmapSize.width;
     uint32_t texHeight = pMipLevel->mipmapSize.height;
     ID3D11ShaderResourceView *pScreenTargetSrv;
@@ -4312,35 +4430,26 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VM
                 return VERR_NOT_SUPPORTED;
             texWidth  = p->cHwScreenWidth;
             texHeight = p->cHwScreenHeight;
-            /* Copy the surface to the screen object texture.
-             * This is necessary because the surface might not have a BIND_SHADER_RESOURCE flag.
-             */
-            UINT DstSubresource = 0;
-            UINT DstX = 0;
-            UINT DstY = 0;
-            UINT DstZ = 0;
-
-            UINT SrcSubresource = 0;
-            D3D11_BOX SrcBox;
-            SrcBox.left   = 0;
-            SrcBox.top    = 0;
-            SrcBox.front  = 0;
-            SrcBox.right  = pMipLevel->mipmapSize.width;
-            SrcBox.bottom = pMipLevel->mipmapSize.height;
-            SrcBox.back   = 1;
-
-            ID3D11Resource *pDstResource = pScreenObjectTexture;
-
-            pDXDevice->pImmediateContext->CopySubresourceRegion(pDstResource, DstSubresource, DstX, DstY, DstZ,
-                                                                pSrcResource, SrcSubresource, &SrcBox);
+            /* No SRV on the source. The point-sampled, unscaled blit
+               needs only the source pixels in the visible clip envelope. */
+            SVGASignedRect envelope = paRects[0];
+            for (uint32_t i = 1; i < cRects; ++i)
+            {
+                envelope.left   = RT_MIN(envelope.left,   paRects[i].left);
+                envelope.top    = RT_MIN(envelope.top,    paRects[i].top);
+                envelope.right  = RT_MAX(envelope.right,  paRects[i].right);
+                envelope.bottom = RT_MAX(envelope.bottom, paRects[i].bottom);
+            }
+            SVGASignedRect src, dst;
+            if (   !dxClipBlitAxis(srcRect.left, destRect.left, envelope.left, envelope.right, width,
+                                   pMipLevel->mipmapSize.width, pScreen->cWidth, src.left, src.right, dst.left, dst.right)
+                || !dxClipBlitAxis(srcRect.top, destRect.top, envelope.top, envelope.bottom, height,
+                                   pMipLevel->mipmapSize.height, pScreen->cHeight, src.top, src.bottom, dst.top, dst.bottom))
+                return VINF_CALLBACK_RETURN;
+            D3D11_BOX const box = { (UINT)src.left, (UINT)src.top, 0, (UINT)src.right, (UINT)src.bottom, 1 };
+            pDXDevice->pImmediateContext->CopySubresourceRegion(pScreenObjectTexture, 0, box.left, box.top, 0,
+                                                                pSrcResource, 0, &box);
         }
-    }
-
-    SVGASignedRect rect = { 0, 0, (int32_t)width, (int32_t)height };
-    if (!cRects)
-    {
-        paRects = &rect;
-        cRects = 1;
     }
 
     DXPIPELINESTATE SavedState;

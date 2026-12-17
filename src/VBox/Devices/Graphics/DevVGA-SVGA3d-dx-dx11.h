@@ -57,7 +57,7 @@ int dxHwOutputTargetConvert(VMSVGAOUTPUTTARGET *pOutputTarget,
                             UINT srcW, UINT srcH, SVGASignedRect const &bounds);
 int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *pOutputTarget,
                              ID3D11DeviceContext1 *pDeviceContext,
-                             SVGASignedRect const &updateRect);
+                             SVGASignedRect const *paRects, uint32_t cRects);
 
 /* A buffer which accumulates data. If the buffer is full (offFree == cbBuffer),
  * then a query is issued. The buffer can be reused when the query finishes.

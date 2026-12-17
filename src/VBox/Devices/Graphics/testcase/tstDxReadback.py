@@ -19,6 +19,21 @@ code = r'''
 #include <cstdint>
 #include <algorithm>
 #include <random>
+#include <cstring>
+#include <cstddef>
+#define DECLINLINE(t) inline t
+#define RT_ZERO(a) (a) = {}
+#define AssertReturn(a, rc) do { if (!(a)) return rc; } while (0)
+#define SUCCEEDED(hr) ((hr) >= 0)
+#define VERR_NOT_SUPPORTED (-1)
+#define VINF_TRY_AGAIN 1
+#define VINF_CALLBACK_RETURN 88
+#define D3D11_MAP_READ 1
+#define D3D11_MAP_WRITE_DISCARD 4
+#define S_OK 0
+#define D3D11_MAP_FLAG_DO_NOT_WAIT 0x100000
+#define DXGI_ERROR_WAS_STILL_DRAWING (-2)
+using HRESULT = int;
 #define RT_MIN std::min
 #define RT_MAX std::max
 #define RT_ELEMENTS(a) (sizeof(a)/sizeof((a)[0]))
@@ -32,14 +47,28 @@ code = r'''
 #define VINF_SUCCESS 0
 using UINT = unsigned;
 struct SVGASignedRect { int left, top, right, bottom; };
+'''
+code += function(dx, 'struct HwScreenUpdateVSConstants') + ';\n'
+code += r'''
 struct VMSVGAHWSCREEN {
+    HwScreenUpdateVSConstants lastVSConstants;
+    bool fVSConstantsValid;
+    void *pVSConstantBuffer;
     uint64_t u64ReadbackFence;
     uint32_t idxLastUpdate, cUpdates;
     bool fReadingBack;
-    struct { SVGASignedRect rect; uint64_t u64ReadbackFence; } aUpdates[8];
+    struct Entry { SVGASignedRect rect; uint64_t u64ReadbackFence; };
+#ifdef VBOX_WITH_DXMT
+    Entry aUpdates[32];
+    bool fScreenInitialized;
+    uint32_t cHwScreenWidth, cHwScreenHeight;
+#else
+    Entry aUpdates[8];
+#endif
 };
 struct VMSVGASCREENOBJECT { VMSVGAHWSCREEN *pHwScreen; };
-struct DXDEVICE { bool pDevice; };
+struct ID3D11DeviceContext1;
+struct DXDEVICE { bool pDevice; ID3D11DeviceContext1 *pImmediateContext; };
 struct Dev { struct { DXDEVICE *p3dState; } svga; };
 using PVGASTATECC = Dev *;
 DXDEVICE *dxDeviceGet(DXDEVICE *p) { return p; }
@@ -49,7 +78,34 @@ void RTThreadSleep(int) { assert(false); }
 struct ID3D11Resource {};
 struct ID3D11ShaderResourceView { void GetResource(ID3D11Resource **) {} };
 struct D3D11_BOX { UINT left, top, front, right, bottom, back; };
+struct D3D11_MAPPED_SUBRESOURCE { void *pData; UINT RowPitch; };
+void vmsvgaR3ClipRect(const SVGASignedRect *bounds, SVGASignedRect *r) {
+    r->left = std::max(bounds->left, r->left);
+    r->right = std::min(bounds->right, r->right);
+    r->top = std::max(bounds->top, r->top);
+    r->bottom = std::min(bounds->bottom, r->bottom);
+}
 struct ID3D11DeviceContext1 {
+    UINT maps, unmaps, pitch, draws;
+    void Draw(UINT count, UINT offset) { assert(count == 4 && !offset); ++draws; }
+    bool busy;
+    HRESULT Map(void *data, UINT, UINT usage, UINT flags, D3D11_MAPPED_SUBRESOURCE *out) {
+        ++maps;
+        if (usage == D3D11_MAP_WRITE_DISCARD) {
+            if (busy) return -1;
+            *out = {data, 0};
+            return S_OK;
+        }
+#ifdef VBOX_WITH_DXMT
+        assert(flags == D3D11_MAP_FLAG_DO_NOT_WAIT);
+        if (busy) return DXGI_ERROR_WAS_STILL_DRAWING;
+#else
+        assert(!flags);
+#endif
+        *out = {data, pitch};
+        return 0;
+    }
+    void Unmap(void *, UINT) { ++unmaps; }
     D3D11_BOX box;
     bool full;
     void CopySubresourceRegion(void *, UINT, UINT x, UINT y, UINT z, ID3D11Resource *, UINT, const D3D11_BOX *b) {
@@ -63,13 +119,21 @@ struct ID3D11DeviceContext1 {
 struct DXOUTPUTTARGET_B8G8R8X8_I { void *pStagingTexture; };
 struct VMSVGAOUTPUTTARGET {
     DXOUTPUTTARGET_B8G8R8X8_I *pHwOutputTarget;
-    struct { UINT cWidth, cHeight; } desc;
+    struct { UINT cWidth, cHeight; void *pvOutputBuffer; } desc;
 };
 '''
+code += function(dx, 'static HRESULT dxUpdateScreenRect(')
 code += function(dx, 'static bool dxClipBlitAxis(')
 code += function(dx, 'static void dxRequeueScreenUpdates(')
 code += function(dx, 'static SVGASignedRect dxReadbackBounds(')
+code += function(dx, 'DECLINLINE(int) dxFenceCmp64(')
+code += function(dx, 'static uint32_t dxCollectCompletedRects(')
+code += '#ifdef VBOX_WITH_DXMT\n'
+code += function(dx, 'static uint64_t dxRectArea(')
+code += function(dx, 'static bool dxUseSparseReadback(')
+code += '#endif\n'
 code += function(dx, 'static void dxStoreScreenUpdate(')
+code += function(output, 'static DECLCALLBACK(int) dxOutputTargetReadback_B8G8R8X8_I(')
 code += function(output, 'static DECLCALLBACK(int) dxOutputTargetConvert_B8G8R8X8_I(')
 code += r'''
 int main() {
@@ -79,6 +143,19 @@ int main() {
     VMSVGAOUTPUTTARGET dst = {&texture, {1439,814}};
     ID3D11ShaderResourceView src;
     ID3D11DeviceContext1 ctx = {};
+    DXDEVICE gpu = {true, &ctx};
+    HwScreenUpdateVSConstants storage = {};
+    hw.pVSConstantBuffer = &storage;
+    SVGASignedRect full = {0,0,1439,814};
+    for (unsigned i=0;i<60;++i)
+        assert(dxUpdateScreenRect(&gpu,&hw,full,1439,814,full,1439,814) == S_OK);
+    assert(ctx.maps == 1 && ctx.unmaps == 1 && ctx.draws == 60);
+    ctx.busy = true;
+    assert(dxUpdateScreenRect(&gpu,&hw,full,1439,814,full,1440,814) < 0);
+    assert(!hw.fVSConstantsValid && ctx.draws == 60);
+    ctx.busy = false;
+    assert(dxUpdateScreenRect(&gpu,&hw,full,1439,814,full,1440,814) == S_OK);
+    assert(ctx.maps == 3 && ctx.unmaps == 2 && ctx.draws == 61 && storage.srcTexcoordScaleX < 1.0f);
     auto copy = [&](SVGASignedRect r, UINT w = 1439) {
         dxOutputTargetConvert_B8G8R8X8_I(&dst, &ctx, &src, w, 814, r);
     };
@@ -87,12 +164,14 @@ int main() {
     copy({0,0,1440,814}); assert(ctx.full);
     copy({0,0,8,0}); assert(ctx.full);
     copy({0,0,7,3},1440); assert(ctx.full);
-    hw.idxLastUpdate = 7;
+    const unsigned capacity = RT_ELEMENTS(hw.aUpdates);
+    hw.idxLastUpdate = capacity - 1;
+    hw.u64ReadbackFence = 1;
     dxStoreScreenUpdate(nullptr, &s, {3,5,61,70});
     ++hw.u64ReadbackFence;
     hw.fReadingBack = true;
     dxStoreScreenUpdate(nullptr, &s, {5,7,9,10});
-    assert(hw.cUpdates == 2 && hw.aUpdates[7].rect.left == 3);
+    assert(hw.cUpdates == 2 && hw.aUpdates[capacity - 1].rect.left == 3);
     dxStoreScreenUpdate(nullptr, &s, {4,6,10,11});
     dxStoreScreenUpdate(nullptr, &s, {4,6,10,11});
 #ifdef VBOX_WITH_DXMT
@@ -100,10 +179,13 @@ int main() {
 #else
     assert(hw.cUpdates == 4);
 #endif
+    SVGASignedRect ready[capacity];
+    assert(dxCollectCompletedRects(&hw, ready) == 1 && ready[0].left == 3);
     dxRequeueScreenUpdates(&hw);
+    assert(dxCollectCompletedRects(&hw, ready) == 0);
     assert(!hw.fReadingBack);
     for (unsigned i=0; i<hw.cUpdates; ++i)
-        assert(hw.aUpdates[(hw.idxLastUpdate+i)%8].u64ReadbackFence == hw.u64ReadbackFence);
+        assert(hw.aUpdates[(hw.idxLastUpdate+i)%capacity].u64ReadbackFence == hw.u64ReadbackFence);
 #ifdef VBOX_WITH_DXMT
     hw = {};
     dxStoreScreenUpdate(nullptr, &s, {0,0,5,3});
@@ -116,6 +198,58 @@ int main() {
     hw.fReadingBack = true;
     dxStoreScreenUpdate(nullptr, &s, {0,6,8,7});
     assert(hw.cUpdates == 3 && hw.aUpdates[0].rect.bottom == 6);
+#endif
+    // One map for two disjoint regions. Test row padding, clipping and retry.
+    for (UINT stride : {8u, 12u}) {
+        uint32_t gpu[48], cpu[32];
+        for (unsigned i=0; i<48; ++i) gpu[i]=100+i;
+        for (auto &v : cpu) v=0;
+        DXOUTPUTTARGET_B8G8R8X8_I staging = {gpu};
+        VMSVGAOUTPUTTARGET target = {&staging, {8,4,cpu}};
+        SVGASignedRect regions[] = {{-2,1,8,3}, {6,3,12,5}};
+        ID3D11DeviceContext1 device = {};
+        device.pitch = stride * 4;
+#ifdef VBOX_WITH_DXMT
+        device.busy = true;
+        assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,regions,2) == VINF_TRY_AGAIN);
+        assert(device.maps == 1 && !device.unmaps);
+        for (auto v : cpu) assert(!v);
+        device.busy = false;
+        device.maps = 0;
+#endif
+        assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,regions,2) == VINF_SUCCESS);
+        assert(device.maps == 1 && device.unmaps == 1);
+        for (unsigned y=0; y<4; ++y)
+            for (unsigned x=0; x<8; ++x)
+                assert(cpu[8*y+x] == ((y==1 || y==2 || (y==3 && x>=6)) ? gpu[stride*y+x] : 0));
+    }
+#ifdef VBOX_WITH_DXMT
+    hw = {};
+    hw.u64ReadbackFence = UINT64_MAX;
+    hw.cHwScreenWidth = 1920;
+    hw.cHwScreenHeight = 1080;
+    hw.idxLastUpdate = capacity - 2;
+    dxStoreScreenUpdate(nullptr,&s,{0,0,8,8});
+    dxStoreScreenUpdate(nullptr,&s,{1900,1060,1920,1080});
+    assert(dxUseSparseReadback(&hw,dxReadbackBounds(&hw)));
+    dxStoreScreenUpdate(nullptr,&s,{0,0,1920,1080});
+    assert(hw.cUpdates == 1 && !dxUseSparseReadback(&hw,dxReadbackBounds(&hw)));
+    hw.u64ReadbackFence = 1; // Wrap and skip zero.
+    hw.fReadingBack = true;
+    for (int x=0; x<1000; x+=5)
+        dxStoreScreenUpdate(nullptr,&s,{x,10,x+2,12});
+    assert(hw.cUpdates <= 1 + capacity/2);
+    assert(dxCollectCompletedRects(&hw,ready)==1 && ready[0].right==1920);
+    for (int x=0; x<1000; x+=5) {
+        bool found=false;
+        for (unsigned i=1; i<hw.cUpdates; ++i) {
+            auto &r=hw.aUpdates[(hw.idxLastUpdate+i)%capacity].rect;
+            if (r.left<=x && r.right>=x+2 && r.top<=10 && r.bottom>=12) found=true;
+        }
+        assert(found);
+    }
+    dxStoreScreenUpdate(nullptr,&s,{0,0,1920,1080});
+    assert(hw.cUpdates==2 && dxCollectCompletedRects(&hw,ready)==1);
 #endif
     // Compare the clipped interval with a pixel-by-pixel reference.
     for (int a=-6; a<=8; ++a)
@@ -136,7 +270,7 @@ int main() {
     std::mt19937 rng(38);
     for (int t=0; t<10000; ++t) {
         hw = {};
-        hw.idxLastUpdate = rng()%8;
+        hw.idxLastUpdate = rng()%capacity;
         SVGASignedRect expected = {1439,814,0,0};
         for (unsigned i=0; i<=unsigned(t%8); ++i) {
             int x=rng()%1439, y=rng()%814;
