@@ -1,7 +1,9 @@
 # ARM64 development build outputs
 
 The ARM64 workflow builds the macOS host and Windows guest drivers from the
-same push to `build/arm64-7.2.22`. Match both artifacts to the run's commit.
+same push to `build/arm64-7.2.22` by default. A commit subject starting with
+`CI(mac) ` or `CI(win) ` limits the run to that platform. Match both artifacts
+to the run's commit when testing a paired build.
 A `components-only` artifact is for diagnosis after a failed build.
 
 * macOS: extract the Actions artifact first. The inner ZIP produced by
