@@ -1,9 +1,14 @@
-"""Build-free source checks and lifecycle models for native DXMT archives."""
+"""DXMT archive checks. Add --native on macOS to run the production archive code."""
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 
+NATIVE = __name__ == "__main__" and "--native" in sys.argv
 SRC = Path(__file__).resolve().parents[4] / "libs/dxmt-0.60/src"
 
 
@@ -135,5 +140,71 @@ class PipelineArchiveChecks(unittest.TestCase):
         self.assertEqual(BRIDGE.count("if (!info->colors[i].blending_enabled)"), 2)
 
 
+@unittest.skipUnless(NATIVE, "pass --native on macOS 15+ to exercise the Objective-C archive")
+class NativePipelineArchiveChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.probe = Path(tmp.name) / "archive-probe"
+        subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-fblocks", "-fno-objc-arc",
+                        "-mmacosx-version-min=15.0", "-framework", "Foundation", "-framework", "Metal",
+                        "-I", str(SRC / "winemetal/unix"), str(Path(__file__).with_suffix(".m").resolve()),
+                        "-o", str(cls.probe)], check=True)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+
+    def launch(self, *, writes=None, disabled=False, fail=False):
+        env = os.environ.copy()
+        for key, value in (("VBOX_DXMT_EXPERIMENTAL_PIPELINE_WRITES", writes),
+                           ("VBOX_DXMT_DISABLE_PIPELINE_CACHE", "1" if disabled else None),
+                           ("TEST_FAIL_ARCHIVE_SAVE", "1" if fail else None)):
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+        result = subprocess.run([str(self.probe)], cwd=self.folder, env=env, check=True,
+                                capture_output=True, text=True, timeout=20)
+        if result.stdout.strip() == "disabled":
+            return None
+        # Readers, queue present, writers, additions, checkpoints, total saves after close.
+        return tuple(map(int, result.stdout.split()))
+
+    def test_startup_and_close_never_serialize_by_default(self):
+        for value in (None, "", "0", "true", "10", "1 "):
+            with self.subTest(writes=value):
+                self.assertEqual(self.launch(writes=value), (0, 0, 0, 0, 0, 0))
+                self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_opt_in_then_read_only_restart(self):
+        self.assertEqual(self.launch(writes="1"), (0, 1, 1, 3, 2, 3))
+        archive, = self.folder.glob("pipeline-*.metallib")
+        self.assertEqual(archive.read_bytes(), b"3")
+        before = archive.stat().st_ino
+        self.assertEqual(self.launch(), (1, 0, 0, 0, 0, 0))
+        self.assertEqual(archive.stat().st_ino, before)
+        self.assertEqual(archive.read_bytes(), b"3")
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), sorted([archive.name, "pipeline.lock"]))
+
+    def test_disable_overrides_explicit_writes(self):
+        self.assertIsNone(self.launch(writes="1", disabled=True))
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_contending_vm_skips_all_saves(self):
+        import fcntl
+        with (self.folder / "pipeline.lock").open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.launch(writes="1"), (0, 0, 0, 0, 0, 0))
+
+    def test_failed_checkpoint_is_not_retried_at_close(self):
+        self.assertEqual(self.launch(writes="1", fail=True), (0, 1, 1, 1, 1, 1))
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["pipeline.lock"])
+
+
 if __name__ == "__main__":
+    if NATIVE:
+        sys.argv.remove("--native")
     unittest.main()
