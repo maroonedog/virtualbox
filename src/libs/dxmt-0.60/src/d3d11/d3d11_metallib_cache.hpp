@@ -70,6 +70,7 @@ public:
     auto addDigest = [&](const Digest &value) { CC_SHA256_Update(&ctx, value.data(), value.size()); };
     auto add = [&](uint32_t value) { CC_SHA256_Update(&ctx, &value, sizeof(value)); };
     addDigest(environment_);
+    add(2); // Sampler argument layout with transparent border RGB.
     addDigest(shader->bytecode_digest);
     add(static_cast<uint32_t>(variant.index()));
     std::visit([&](const auto &v) {

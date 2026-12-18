@@ -116,6 +116,117 @@ class DxmtTransfers(unittest.TestCase):
                                  r"std::move\(dxmt::CreateDeferredContext[^}]+} catch \(const MTLD3DError &err\)"
                                  r"[^}]+return E_FAIL;")
 
+    def test_filtered_transparent_border(self):
+        air = read("airconv/air_operations.cpp")
+        self.assertIn("static pvalue sample_with_border(", air)
+        mixed = body(air, "sample_with_border")
+        self.assertIn("ir.CreateFAdd(lo, ir.CreateFMul(ir.CreateFSub(hi, lo), c))", mixed)
+        self.assertIn("auto *rgb = black;", mixed)
+        self.assertIn("i < 3", mixed)
+        self.assertLess(mixed.index("CreateCondBr(enabled"), mixed.index("args[1] = sampler.white"))
+        self.assertEqual(air.count("co_return sample_with_border("), 2)
+        # Compare bilinear filtering at the edge and corner to a D3D RGBA reference.
+        for rgb in ((1, 1, 1), (0, 0, 0), (0.2, 0.45, 0.9)):
+            for texel in ((1, 1, 1, 1), (0.9, 0.3, 0.1, 0.25), (0, 0, 1, 0)):
+                for x in (0, 0.1, 0.5, 1):
+                    for y in (0, 0.5, 1):
+                        inside = x * y
+                        black = [v * inside for v in texel]
+                        white = [v + (1 - inside) for v in black]
+                        result = [b + (w - b) * c for b, w, c in zip(black, white, rgb)] + [black[3]]
+                        for value, source, border in zip(result, texel, (*rgb, 0)):
+                            self.assertAlmostEqual(value, source * inside + border * (1 - inside))
+
+    def test_sampler_arguments(self):
+        header = read("dxmt/dxmt_context.hpp")
+        self.assertIn("uint64_t sampler_id = 0;", header)
+        self.assertIn("uint64_t white_id = 0;", header)
+        public = read("airconv/airconv_public.h")
+        self.assertIn("return 5 * SM50BindingSlot + 32;", public)
+        fields = [32 + 5 * slot + i for slot in range(16) for i in range(5)]
+        self.assertEqual(len(set(fields)), 80)
+        self.assertLess(max(fields), 128)
+        conv = read("airconv/dxbc_converter.cpp")
+        for name, offset in (("white_s", 2), ("border_rg_s", 3), ("border_b_s", 4)):
+            self.assertIn(f'"{name}" + std::to_string(range_id), attr_index + {offset}', conv)
+        ctx = read("dxmt/dxmt_context.cpp")
+        self.assertIn("out[2] = out[0];", ctx)
+        self.assertIn("out[3] = out[4] = 0;", ctx)
+        self.assertIn("out[1] |= uint64_t(1) << 32;", ctx)
+        self.assertIn("out[2] = binding.white_id;", ctx)
+        self.assertIn("add(2); // Sampler", read("d3d11/d3d11_metallib_cache.hpp"))
+        bb = read("airconv/dxbc_converter_basicblock.cpp")
+        self.assertEqual(bb.count("sampler_h.white = co_yield border(0);"), 4)
+        self.assertEqual(bb.count("sampler_h.b = co_yield border(2);"), 4)
+
+    def test_sampler_rebinding_and_failure(self):
+        impl = read("d3d11/d3d11_context_impl.cpp")
+        self.assertEqual(impl.count("sampler->GetWhiteHandle(), sampler->GetBorderColor()"), 2)
+        self.assertEqual(impl.count("NumSamplers > 16 - StartSlot"), 2)
+        bind = impl.split("  SetSamplers(UINT", 1)[1].split("  GetSamplers(UINT", 1)[0]
+        self.assertLess(bind.index("if (!expected)"), bind.index("ShaderStage.Samplers.bind("))
+        state = read("d3d11/d3d11_state_object.cpp")
+        self.assertIn("needs_white = !D3D11_DECODE_IS_COMPARISON_FILTER", state)
+        self.assertRegex(state, r"if \(!white\) \{\s*cache.erase\(it\);\s*return E_FAIL;")
+        self.assertIn("white_info.border_color = WMTSamplerBorderColorOpaqueWhite;", state)
+        self.assertIn("if (!dummy_sampler_)", read("dxmt/dxmt_context.cpp"))
+
+    def test_binding_slot_limits(self):
+        conv = read("airconv/dxbc_converter.cpp")
+        for name, limit in (("cbuffer", 14), ("sampler", 16), ("srv", 128), ("uav", 64)):
+            self.assertIn(f"!valid_slots(shader_info->{name}Map, {limit})", conv)
+        self.assertLess(conv.index("Shader binding slot out of range"), conv.index("binding_sampler_mask |="))
+        self.assertIn("*ppShader = nullptr;", conv)
+
+    def test_encoder_heap_growth(self):
+        header = read("dxmt/dxmt_context.hpp")
+        self.assertIn("pad > cpu_remaining_ || size > cpu_remaining_ - pad", header)
+        self.assertNotIn("cpu argument heap overflow", header)
+        ctx = read("dxmt/dxmt_context.cpp")
+        self.assertIn("size > SIZE_MAX - (alignment - 1)", ctx)
+        self.assertIn("overflow_.push_back(std::move(block));", ctx)
+        self.assertIn("overflow_.clear();", ctx)
+        self.assertLess(ctx.index("if (!dummy_cbuffer_"), ctx.index("std::memset(dummy_cbuffer_info_"))
+        remaining, blocks = 16 << 20, 1
+        for size, pad in ((1, 0), ((16 << 20) - 16, 15), (1, 0), (2 << 20, 15)):
+            if pad > remaining or size > remaining - pad:
+                remaining, blocks = max(1 << 20, size + 15), blocks + 1
+            remaining -= size + pad
+            self.assertGreaterEqual(remaining, 0)
+        self.assertEqual(blocks, 3)
+
+    def test_failed_encoding_retires_fences(self):
+        queue = read("dxmt/dxmt_command_queue.cpp")
+        self.assertIn("encoding_failed_.store(true, std::memory_order_release);", queue)
+        self.assertLess(queue.index("if (!cmdbuf)"), queue.index("chunk.encode("))
+        self.assertLess(queue.index("encoding_failed_.store("), queue.index("ready_for_commit.fetch_add("))
+        self.assertIn("chunk.attached_cmdbuf && chunk.attached_cmdbuf.status()", queue)
+        finish = body(queue, "WaitForFinishThread")
+        for statement in ("frame_latency_fence_.signal(", "cpu_coherent.signal(", "chunk_ongoing.notify_one()"):
+            self.assertIn(statement, finish)
+        for name in ("d3d11_context_imm.cpp", "d3d11_device.cpp"):
+            self.assertRegex(read("d3d11/" + name), r"EncodingFailed\(\)[^;]+DXGI_ERROR_DEVICE_REMOVED")
+
+    def test_clear_planes_and_order(self):
+        ctx = read("dxmt/dxmt_context.cpp")
+        self.assertIn("flag & DepthStencilPlanarFlags(texture->pixelFormat(viewId))", ctx)
+        clear = body(ctx, "clearDepthStencil")
+        self.assertLess(clear.index("if (!planes)"), clear.index("allocate<ClearEncoderData>"))
+        self.assertIn("texture->width(viewId)", clear)
+        self.assertNotIn("EncoderType::Clear && former->type == EncoderType::Clear", ctx)
+        self.assertRegex(ctx, r"if \(isClearDepthSignatureMatched\(clear, render\)\) \{\s*render->info.depth.store_action")
+        self.assertRegex(ctx, r"if \(isClearStencilSignatureMatched\(clear, render\)\) \{\s*render->info.stencil.store_action")
+        self.assertEqual(ctx.count("former = &encoder_head;"), 3)
+
+    def test_command_list_and_metal_reference_lifetime(self):
+        commands = read("dxmt/dxmt_command_list.hpp")
+        self.assertIn("list_end = empty.next ? move.list_end : &empty;", commands)
+        self.assertIn("move.list_end = &move.empty;", commands)
+        self.assertIn("if (this == &move)", commands)
+        metal = read("winemetal/Metal.hpp")
+        for guard in ("this->handle == copy.handle", "this->handle == non_retained.handle", "this == &move"):
+            self.assertIn(f"if ({guard})", metal)
+
     def test_staging_pool_and_map(self):
         stage = read("dxmt/dxmt_staging.hpp")
         lookup = stage.split("WMT::Buffer currentBuffer()", 1)[1].split("};", 1)[0]

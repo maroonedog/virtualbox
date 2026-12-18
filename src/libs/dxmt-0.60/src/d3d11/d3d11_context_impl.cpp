@@ -3239,24 +3239,25 @@ public:
   template <PipelineStage Stage>
   void
   SetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) {
+    if (!ppSamplers || StartSlot >= 16 || NumSamplers > 16 - StartSlot)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
     for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
       auto pSampler = ppSamplers[Slot - StartSlot];
       if (pSampler) {
-        bool replaced = false;
-        auto &entry = ShaderStage.Samplers.bind(Slot, {pSampler}, replaced);
-        if (!replaced)
+        if (ShaderStage.Samplers.test_bound(Slot) && ShaderStage.Samplers[Slot].RawPointer == pSampler)
           continue;
-        if (auto expected = com_cast<IMTLD3D11SamplerState>(pSampler)) {
-          entry.Sampler = expected.ptr();
-          EmitST([=, sampler = entry.Sampler](ArgumentEncodingContext &enc) {
-            enc.bindSampler<Stage>(Slot, sampler->GetSamplerState(), sampler->GetArgumentHandle(), sampler->GetLODBias());
-          });
-        } else {
-          D3D11_ASSERT(0 && "wtf");
-        }
+        auto expected = com_cast<IMTLD3D11SamplerState>(pSampler);
+        if (!expected)
+          continue; // Keep the previous binding intact on an invalid interface.
+        bool replaced = false;
+        ShaderStage.Samplers.bind(Slot, {pSampler, expected.ptr()}, replaced);
+        EmitST([=, sampler = expected.ptr()](ArgumentEncodingContext &enc) {
+          enc.bindSampler<Stage>(Slot, sampler->GetSamplerState(), sampler->GetArgumentHandle(), sampler->GetLODBias(),
+                                 sampler->GetWhiteSampler(), sampler->GetWhiteHandle(), sampler->GetBorderColor());
+        });
       } else {
         // BIND NULL
         if (ShaderStage.Samplers.unbind(Slot)) {
@@ -3271,16 +3272,16 @@ public:
   template <PipelineStage Stage>
   void
   GetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) {
+    if (!ppSamplers || StartSlot >= 16 || NumSamplers > 16 - StartSlot)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
-    if (ppSamplers) {
-      for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
-        if (ShaderStage.Samplers.test_bound(Slot)) {
-          ShaderStage.Samplers[Slot].Sampler->QueryInterface(IID_PPV_ARGS(&ppSamplers[Slot - StartSlot]));
-        } else {
-          ppSamplers[Slot - StartSlot] = nullptr;
-        }
+    for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
+      if (ShaderStage.Samplers.test_bound(Slot)) {
+        ShaderStage.Samplers[Slot].Sampler->QueryInterface(IID_PPV_ARGS(&ppSamplers[Slot - StartSlot]));
+      } else {
+        ppSamplers[Slot - StartSlot] = nullptr;
       }
     }
   }
@@ -4645,7 +4646,8 @@ public:
       }
       for (const auto &[slot, entry] : ShaderStage.Samplers) {
         EmitST([=, sampler = entry.Sampler](ArgumentEncodingContext &enc) {
-          enc.bindSampler<Stage>(slot, sampler->GetSamplerState(), sampler->GetArgumentHandle(), sampler->GetLODBias());
+          enc.bindSampler<Stage>(slot, sampler->GetSamplerState(), sampler->GetArgumentHandle(), sampler->GetLODBias(),
+                                   sampler->GetWhiteSampler(), sampler->GetWhiteHandle(), sampler->GetBorderColor());
         });
       }
       for (const auto &[slot, entry] : ShaderStage.SRVs) {

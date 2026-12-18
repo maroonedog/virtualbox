@@ -1,6 +1,7 @@
 #pragma once
 #include <concepts>
 #include <functional>
+#include <utility>
 
 namespace dxmt {
 
@@ -71,20 +72,19 @@ public:
   }
 
   CommandList(const CommandList &copy) = delete;
-  CommandList(CommandList &&move) {
-    this->reset();
-    empty.next = move.empty.next;
-    list_end = move.list_end;
-    move.empty.next = nullptr;
-    move.list_end = nullptr;
+  CommandList(CommandList &&move) noexcept : CommandList() {
+    *this = std::move(move);
   }
 
-  CommandList& operator=(CommandList&& move) {
-    this->reset();
+  CommandList& operator=(CommandList&& move) noexcept {
+    if (this == &move)
+      return *this;
+    reset();
     empty.next = move.empty.next;
-    list_end = move.list_end;
+    // Empty lists use their own sentinel, never the other list's address.
+    list_end = empty.next ? move.list_end : &empty;
     move.empty.next = nullptr;
-    move.list_end = nullptr;
+    move.list_end = &move.empty;
     return *this;
   }
 

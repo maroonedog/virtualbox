@@ -2342,15 +2342,20 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
                  );
                  auto &[res, res_handle_fn, res_metadata] =
                    ctx.resource.srv_range_map[sample.src_resource.range_id];
-                 auto &[sampler_handle_fn, sampler_metadata] =
+                 auto &[sampler_handle_fn, sampler_metadata, border] =
                    ctx.resource.sampler_range_map[sample.src_sampler.range_id];
                  auto res_h = co_yield res_handle_fn(nullptr);
-                 auto sampler_h = co_yield sampler_handle_fn(nullptr);
+                 air::FilteredSampler sampler_h;
+                 sampler_h.base = co_yield sampler_handle_fn(nullptr);
+                 sampler_h.metadata = co_yield sampler_metadata(nullptr);
+                 sampler_h.white = co_yield border(0);
+                 sampler_h.rg = co_yield border(1);
+                 sampler_h.b = co_yield border(2);
                  auto res_min_lod_clamp = co_yield metadata_get_min_lod_clamp(
                    co_yield res_metadata(nullptr)
                  );
                  auto sampler_bias = co_yield metadata_get_sampler_bias(
-                   co_yield sampler_metadata(nullptr)
+                   sampler_h.metadata
                  );
                  auto coord = co_yield load_src_op<true>(sample.src_address);
                  switch (res.resource_kind_logical) {
@@ -2444,13 +2449,18 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
                  auto &[res, res_handle_fn, _] =
                    ctx.resource.srv_range_map[sample.src_resource.range_id];
                  // Sampler states MIPLODBIAS and MAX/MINMIPLEVEL are honored.
-                 auto &[sampler_handle_fn, sampler_metadata] =
+                 auto &[sampler_handle_fn, sampler_metadata, border] =
                    ctx.resource.sampler_range_map[sample.src_sampler.range_id];
                  auto res_h = co_yield res_handle_fn(nullptr);
-                 auto sampler_h = co_yield sampler_handle_fn(nullptr);
+                 air::FilteredSampler sampler_h;
+                 sampler_h.base = co_yield sampler_handle_fn(nullptr);
+                 sampler_h.metadata = co_yield sampler_metadata(nullptr);
+                 sampler_h.white = co_yield border(0);
+                 sampler_h.rg = co_yield border(1);
+                 sampler_h.b = co_yield border(2);
                  auto coord = co_yield load_src_op<true>(sample.src_address);
                  auto sampler_bias = co_yield metadata_get_sampler_bias(
-                   co_yield sampler_metadata(nullptr)
+                   sampler_h.metadata
                  );
                  auto LOD = ctx.builder.CreateFAdd(
                    co_yield load_src_op<true>(sample.src_lod) >>=
@@ -2550,14 +2560,19 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
                  );
                  auto& [res, res_handle_fn, res_metadata] =
                    ctx.resource.srv_range_map[sample.src_resource.range_id];
-                 auto& [sampler_handle_fn, sampler_metadata] =
+                 auto &[sampler_handle_fn, sampler_metadata, border] =
                    ctx.resource.sampler_range_map[sample.src_sampler.range_id];
                  auto res_h = co_yield res_handle_fn(nullptr);
-                 auto sampler_h = co_yield sampler_handle_fn(nullptr);
+                 air::FilteredSampler sampler_h;
+                 sampler_h.base = co_yield sampler_handle_fn(nullptr);
+                 sampler_h.metadata = co_yield sampler_metadata(nullptr);
+                 sampler_h.white = co_yield border(0);
+                 sampler_h.rg = co_yield border(1);
+                 sampler_h.b = co_yield border(2);
                  auto coord = co_yield load_src_op<true>(sample.src_address);
                  
                  auto sampler_bias = co_yield metadata_get_sampler_bias(
-                   co_yield sampler_metadata(nullptr)
+                   sampler_h.metadata
                  );
                  auto bias = ctx.builder.CreateFAdd(
                    co_yield load_src_op<true>(sample.src_bias) >>=
@@ -2662,10 +2677,15 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
                  auto &[res, res_handle_fn, __] =
                    ctx.resource.srv_range_map[sample.src_resource.range_id];
                  // sampler bias ignored
-                 auto &[sampler_handle_fn, _] =
+                 auto &[sampler_handle_fn, sampler_metadata, border] =
                    ctx.resource.sampler_range_map[sample.src_sampler.range_id];
                  auto res_h = co_yield res_handle_fn(nullptr);
-                 auto sampler_h = co_yield sampler_handle_fn(nullptr);
+                 air::FilteredSampler sampler_h;
+                 sampler_h.base = co_yield sampler_handle_fn(nullptr);
+                 sampler_h.metadata = co_yield sampler_metadata(nullptr);
+                 sampler_h.white = co_yield border(0);
+                 sampler_h.rg = co_yield border(1);
+                 sampler_h.b = co_yield border(2);
                  auto coord = co_yield load_src_op<true>(sample.src_address);
                  auto dpdx =
                    co_yield load_src_op<true>(sample.src_x_derivative);
@@ -2754,7 +2774,7 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
                  );
                  auto &[res, res_handle_fn, res_metadata] =
                    ctx.resource.srv_range_map[sample.src_resource.range_id];
-                 auto &[sampler_handle_fn, sampler_metadata] =
+                 auto &[sampler_handle_fn, sampler_metadata, unused_border] =
                    ctx.resource.sampler_range_map[sample.src_sampler.range_id];
                  auto res_h = co_yield res_handle_fn(nullptr);
                  auto sampler_h = co_yield sampler_handle_fn(nullptr);
@@ -2834,7 +2854,7 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
               auto &[res, res_handle_fn, __] =
                 ctx.resource.srv_range_map[sample.src_resource.range_id];
               // sampler bias ignored
-              auto &[sampler_handle_fn, _] =
+              auto &[sampler_handle_fn, _, unused_border] =
                 ctx.resource.sampler_range_map[sample.src_sampler.range_id];
               auto res_h = co_yield res_handle_fn(nullptr);
               auto sampler_h = co_yield sampler_handle_fn(nullptr);
@@ -2907,7 +2927,7 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
                  auto &[res, res_handle_fn, __] =
                    ctx.resource.srv_range_map[sample.src_resource.range_id];
                  // sampler bias ignored
-                 auto &[sampler_handle_fn, sampler_metadata] =
+                 auto &[sampler_handle_fn, sampler_metadata, unused_border] =
                    ctx.resource.sampler_range_map[sample.src_sampler.range_id];
                  auto res_h = co_yield res_handle_fn(nullptr);
                  auto sampler_h = co_yield sampler_handle_fn(nullptr);
@@ -4105,7 +4125,7 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
                 auto &[res, res_handle_fn, _] =
                   ctx.resource.srv_range_map[calc.src_resource.range_id];
                 // FIXME: sampelr bias is not respected
-                auto &[sampler_handle_fn, __] =
+                auto &[sampler_handle_fn, __, unused_border] =
                   ctx.resource.sampler_range_map[calc.src_sampler.range_id];
                 auto res_h = co_yield res_handle_fn(nullptr);
                 auto sampler_h = co_yield sampler_handle_fn(nullptr);

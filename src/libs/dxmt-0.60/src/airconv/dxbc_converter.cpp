@@ -167,6 +167,9 @@ void setup_binding_table(
       [=, index = sampler.arg_metadata_index](pvalue) {
         // ignore index in SM 5.0
         return get_item_in_argbuf_binding_table(binding_table_index, index);
+      },
+      [=, index = sampler.arg_metadata_index + 1](unsigned field) {
+        return get_item_in_argbuf_binding_table(binding_table_index, index + field);
       }
     };
   }
@@ -1977,6 +1980,7 @@ AIRCONV_API int SM50Initialize(
   if (ppShader == nullptr) {
     return reportSM50Error(ppError, "ppShader can not be null");
   }
+  *ppShader = nullptr;
 
   CDXBCParser DXBCParser;
   if (DXBCParser.ReadDXBC(pBytecode, BytecodeSize) != S_OK) {
@@ -2746,6 +2750,19 @@ AIRCONV_API int SM50Initialize(
   uint64_t binding_srv_hi_mask = 0;
   uint64_t binding_srv_lo_mask = 0;
 
+  // These IDs are used as both mask shifts and fixed-size binding array indices.
+  auto valid_slots = [](const auto &bindings, unsigned limit) {
+    for (const auto &binding : bindings)
+      if (binding.first >= limit)
+        return false;
+    return true;
+  };
+  if (!valid_slots(shader_info->cbufferMap, 14) || !valid_slots(shader_info->samplerMap, 16) ||
+      !valid_slots(shader_info->srvMap, 128) || !valid_slots(shader_info->uavMap, 64)) {
+    delete sm50_shader;
+    return reportSM50Error(ppError, "Shader binding slot out of range");
+  }
+
   for (auto &[range_id, cbv] : shader_info->cbufferMap) {
     // TODO: abstract SM 5.0 binding
     cbv.arg_index = binding_table_cbuffer.DefineBuffer(
@@ -2770,6 +2787,9 @@ AIRCONV_API int SM50Initialize(
     sampler.arg_metadata_index = binding_table.DefineInteger64(
       "meta_s" + std::to_string(range_id), attr_index + 1
     );
+    binding_table.DefineSampler("white_s" + std::to_string(range_id), attr_index + 2);
+    binding_table.DefineInteger64("border_rg_s" + std::to_string(range_id), attr_index + 3);
+    binding_table.DefineInteger64("border_b_s" + std::to_string(range_id), attr_index + 4);
     sm50_shader->args_reflection.push_back({
       .Type = SM50BindingType::Sampler,
       .SM50BindingSlot = range_id,

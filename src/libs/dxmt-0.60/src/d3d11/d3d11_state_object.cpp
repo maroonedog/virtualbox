@@ -186,10 +186,11 @@ public:
   friend class MTLD3D11DeviceContext;
   MTLD3D11SamplerState(MTLD3D11Device *device, const WMTSamplerInfo &info,
                        WMT::Reference<WMT::SamplerState> &&samplerState,
-                       const D3D11_SAMPLER_DESC &desc, float lod_bias)
+                       const D3D11_SAMPLER_DESC &desc, float lod_bias,
+                       WMT::Reference<WMT::SamplerState> &&white, uint64_t white_id)
       : ManagedDeviceChild<IMTLD3D11SamplerState>(device), desc_(desc),
         metal_sampler_state_(std::move(samplerState)), d3d10_(this), info(info),
-        lod_bias(lod_bias) {}
+        lod_bias(lod_bias), white_(std::move(white)), white_id_(white_id) {}
   ~MTLD3D11SamplerState() {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -230,6 +231,9 @@ public:
   virtual uint64_t GetArgumentHandle() { return info.gpu_resource_id; }
 
   virtual float GetLODBias() { return lod_bias; }
+  WMT::SamplerState GetWhiteSampler() override { return white_; }
+  uint64_t GetWhiteHandle() override { return white_id_; }
+  const float *GetBorderColor() override { return desc_.BorderColor; }
 
 private:
   const D3D11_SAMPLER_DESC desc_;
@@ -237,6 +241,8 @@ private:
   MTLD3D10SamplerState d3d10_;
   WMTSamplerInfo info;
   float lod_bias;
+  WMT::Reference<WMT::SamplerState> white_;
+  uint64_t white_id_;
 };
 
 // BlendState
@@ -764,15 +770,17 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
   if (D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter))
     info.compare_function = kCompareFunctionMap[desc.ComparisonFunc];
 
-  // border color
+  // A pair of identical filters with black and white borders lets AIR
+  // recover the border contribution without approximating derivatives or LOD.
+  bool needs_white = false;
   info.border_color = WMTSamplerBorderColorOpaqueWhite;
   if ((desc.AddressU == D3D11_TEXTURE_ADDRESS_BORDER ||
        desc.AddressV == D3D11_TEXTURE_ADDRESS_BORDER ||
        desc.AddressW == D3D11_TEXTURE_ADDRESS_BORDER)) {
-    // Metal only offers transparent black for zero alpha. Never turn a
-    // transparent D3D border (including transparent white) into opaque white.
     if (desc.BorderColor[3] == 0.0f) {
       info.border_color = WMTSamplerBorderColorTransparentBlack;
+      needs_white = !D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter) &&
+                    (desc.BorderColor[0] != 0 || desc.BorderColor[1] != 0 || desc.BorderColor[2] != 0);
     } else if (desc.BorderColor[0] == 0.0f && desc.BorderColor[1] == 0.0f &&
                desc.BorderColor[2] == 0.0f && desc.BorderColor[3] == 1.0f) {
       info.border_color = WMTSamplerBorderColorOpaqueBlack;
@@ -795,7 +803,20 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
     return E_FAIL;
   }
 
-  it->second = std::make_unique<MTLD3D11SamplerState>(device, info, std::move(mtl_sampler), desc, desc.MipLODBias);
+  WMT::Reference<WMT::SamplerState> white;
+  uint64_t white_id = 0;
+  if (needs_white) {
+    auto white_info = info;
+    white_info.border_color = WMTSamplerBorderColorOpaqueWhite;
+    white = device->GetMTLDevice().newSamplerState(white_info);
+    if (!white) {
+      cache.erase(it);
+      return E_FAIL;
+    }
+    white_id = white_info.gpu_resource_id;
+  }
+  it->second = std::make_unique<MTLD3D11SamplerState>(
+      device, info, std::move(mtl_sampler), desc, desc.MipLODBias, std::move(white), white_id);
   it->second->QueryInterface(IID_PPV_ARGS(ppSamplerState));
 
   return S_OK;

@@ -144,7 +144,8 @@ private:
   std::atomic_uint64_t failed_event_seq_id = 0;
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
-  std::atomic_bool stopped;
+  std::atomic_bool stopped{false};
+  std::atomic_bool encoding_failed_{false};
 
   std::array<CommandChunk, kCommandChunkCount> chunks;
   uint64_t encoder_seq = 1;
@@ -206,6 +207,10 @@ public:
     return current_event_seq_id;
   };
 
+
+  bool EncodingFailed() const {
+    return encoding_failed_.load(std::memory_order_acquire);
+  }
 
   uint64_t
   FailedEventSeqId() const {

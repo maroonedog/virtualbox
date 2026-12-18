@@ -358,6 +358,9 @@ public:
     if (!pAsync || (DataSize && !pData))
       return E_INVALIDARG;
 
+    if (cmd_queue.EncodingFailed())
+      return DXGI_ERROR_DEVICE_REMOVED;
+
     // A size-zero poll must never write a result.
     if (!DataSize)
       pData = nullptr;

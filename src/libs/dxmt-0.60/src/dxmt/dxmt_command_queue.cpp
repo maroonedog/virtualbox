@@ -4,6 +4,8 @@
 #include "util_env.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
+#include <cstdio>
+#include <exception>
 
 #define ASYNC_ENCODING 1
 
@@ -143,10 +145,22 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   }
   }
 
-  auto cmdbuf = commandQueue.commandBuffer();
-  chunk.attached_cmdbuf = cmdbuf;
-  chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
-  cmdbuf.commit();
+  // Once encoding aborts, partially recorded state must not be reused.
+  // Still hand every chunk to the finish thread to retire CPU and frame fences.
+  if (!EncodingFailed()) {
+    try {
+      auto cmdbuf = commandQueue.commandBuffer();
+      if (!cmdbuf)
+        throw MTLD3DError("Metal command buffer unavailable");
+      chunk.attached_cmdbuf = cmdbuf;
+      chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+      cmdbuf.commit();
+    } catch (const std::exception &error) {
+      chunk.attached_cmdbuf = nullptr;
+      encoding_failed_.store(true, std::memory_order_release);
+      std::fprintf(stderr, "DXMT: command encoding failed: %s\n", error.what());
+    }
+  }
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
   ready_for_commit.notify_one();
@@ -182,11 +196,11 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+    if (chunk.attached_cmdbuf && chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
       chunk.attached_cmdbuf.waitUntilCompleted();
     }
     auto pool = WMT::MakeAutoreleasePool();
-    const auto status = chunk.attached_cmdbuf.status();
+    const auto status = chunk.attached_cmdbuf ? chunk.attached_cmdbuf.status() : WMTCommandBufferStatusNotEnqueued;
     const bool succeeded = status == WMTCommandBufferStatusCompleted;
     if (!succeeded)
       failed_event_seq_id.store(chunk.chunk_event_id, std::memory_order_release);
@@ -195,9 +209,11 @@ CommandQueue::WaitForFinishThread() {
     if (status == WMTCommandBufferStatusError) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
     }
-    if (auto logs = chunk.attached_cmdbuf.logs()) {
-      for (auto &log : logs.elements()) {
-        ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+    if (chunk.attached_cmdbuf) {
+      if (auto logs = chunk.attached_cmdbuf.logs()) {
+        for (auto &log : logs.elements()) {
+          ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+        }
       }
     }
 

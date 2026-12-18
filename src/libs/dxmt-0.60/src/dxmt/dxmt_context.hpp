@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 
 #include "Metal.hpp"
 #include "dxmt_buffer.hpp"
@@ -9,11 +10,14 @@
 #include "dxmt_statistics.hpp"
 #include "dxmt_texture.hpp"
 #include "log/log.hpp"
+#include "util_likely.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include "airconv_public.h"
 #include <cassert>
 #include <functional>
 #include <list>
+#include <memory>
+#include <vector>
 
 #define DXMT_IMPLEMENT_ME __builtin_unreachable();
 #define DXMT_UNREACHABLE __builtin_unreachable();
@@ -58,8 +62,12 @@ struct ConstantBufferBinding {
 
 struct SamplerBinding {
   WMT::Reference<WMT::SamplerState> sampler;
-  uint32_t sampler_id;
-  float bias;
+  uint64_t sampler_id = 0;
+  float bias = 0;
+  WMT::Reference<WMT::SamplerState> white;
+  uint64_t white_id = 0;
+  uint64_t border_rg = 0;
+  uint64_t border_b = 0;
 };
 
 struct ResourceViewBinding {
@@ -333,12 +341,20 @@ public:
 
   template <PipelineStage stage>
   void
-  bindSampler(unsigned slot, WMT::SamplerState sampler, uint64_t sampler_id, float bias) {
+  bindSampler(unsigned slot, WMT::SamplerState sampler, uint64_t sampler_id, float bias,
+              WMT::SamplerState white = {}, uint64_t white_id = 0, const float *border = nullptr) {
     unsigned idx = slot + 16 * unsigned(stage);
     auto &entry = sampler_[idx];
     entry.sampler = sampler;
     entry.sampler_id = sampler_id;
     entry.bias = bias;
+    entry.white = white;
+    entry.white_id = white_id;
+    entry.border_rg = entry.border_b = 0;
+    if (white && border) {
+      entry.border_rg = uint64_t(std::bit_cast<uint32_t>(border[0])) | (uint64_t(std::bit_cast<uint32_t>(border[1])) << 32);
+      entry.border_b = std::bit_cast<uint32_t>(border[2]);
+    }
   }
 
   template <PipelineStage stage>
@@ -591,13 +607,13 @@ public:
 
   void *
   allocate_cpu_heap(size_t size, size_t alignment) {
-    std::size_t adjustment = align_forward_adjustment((void *)cpu_buffer_offset_, alignment);
-    auto aligned = cpu_buffer_offset_ + adjustment;
-    cpu_buffer_offset_ = aligned + size;
-    if (cpu_buffer_offset_ >= kEncodingContextCPUHeapSize) {
-      ERR(cpu_buffer_offset_, " - cpu argument heap overflow, expect error.");
-    }
-    return ptr_add(cpu_buffer_, aligned);
+    const size_t pad = align_forward_adjustment(cpu_next_, alignment);
+    if (unlikely(pad > cpu_remaining_ || size > cpu_remaining_ - pad))
+      return allocateOverflow(size, alignment);
+    auto *result = cpu_next_ + pad;
+    cpu_next_ = result + size;
+    cpu_remaining_ -= pad + size;
+    return result;
   }
 
   template <typename T, bool ComputeCommandEncoder = false>
@@ -672,7 +688,7 @@ public:
   ClearRenderTargetContext clear_rt_cmd;
 
 private:
-  DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
+  DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData *&former, EncoderData *latter);
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
   WMTColorAttachmentInfo *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
@@ -690,10 +706,10 @@ private:
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;
 
   WMT::Reference<WMT::SamplerState> dummy_sampler_;
-  WMTSamplerInfo dummy_sampler_info_;
+  WMTSamplerInfo dummy_sampler_info_{};
   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
   void *dummy_cbuffer_host_;
-  WMTBufferInfo dummy_cbuffer_info_;
+  WMTBufferInfo dummy_cbuffer_info_{};
 
   EncoderData encoder_head = {EncoderType::Null, nullptr};
   EncoderData *encoder_last = &encoder_head;
@@ -701,7 +717,11 @@ private:
   unsigned encoder_count_ = 0;
 
   void *cpu_buffer_;
-  uint64_t cpu_buffer_offset_;
+  // Commands point directly at earlier records. Never move them on growth.
+  uint8_t *cpu_next_ = nullptr;
+  size_t cpu_remaining_ = 0;
+  std::vector<std::unique_ptr<uint8_t[]>> overflow_;
+  void *allocateOverflow(size_t size, size_t alignment);
   uint64_t seq_id_;
   uint64_t frame_id_;
 

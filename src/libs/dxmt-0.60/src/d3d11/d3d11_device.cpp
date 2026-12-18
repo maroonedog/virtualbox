@@ -831,8 +831,7 @@ public:
   UINT STDMETHODCALLTYPE GetCreationFlags() override { return m_FeatureFlags & 0x7fffffff; }
 
   HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override {
-    // unless we are deal with eGPU, this method should awalys return S_OK?
-    return S_OK;
+    return device_.queue().EncodingFailed() ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
   }
 
   void STDMETHODCALLTYPE
