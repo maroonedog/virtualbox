@@ -1,12 +1,13 @@
 name: VirtualBox 7.2.22 ARM64 build
 on:
+  workflow_dispatch:
   push:
     branches: ['build/arm64-7.2.22']
 permissions:
   contents: read
 jobs:
   build:
-    if: github.repository == 'maroonedog/virtualbox'
+    if: github.repository == 'maroonedog/virtualbox' && github.ref == 'refs/heads/build/arm64-7.2.22'
     timeout-minutes: 120
     strategy:
       fail-fast: false
