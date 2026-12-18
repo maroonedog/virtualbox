@@ -1,5 +1,6 @@
 """Build-free checks for DXMT uploads, guest memory layout and query batching."""
 from pathlib import Path
+import math
 import re
 import unittest
 
@@ -152,9 +153,10 @@ class DxmtTransfers(unittest.TestCase):
         ctx = read("dxmt/dxmt_context.cpp")
         self.assertIn("out[2] = out[0];", ctx)
         self.assertIn("out[3] = out[4] = 0;", ctx)
-        self.assertIn("out[1] |= uint64_t(1) << 32;", ctx)
+        self.assertIn("out[1] |= binding.border_flags;", ctx)
+        self.assertIn("SM50_BORDER_COLOR = 1ull << 32", public)
         self.assertIn("out[2] = binding.white_id;", ctx)
-        self.assertIn("add(2); // Sampler", read("d3d11/d3d11_metallib_cache.hpp"))
+        self.assertIn("add(3); // Sampler", read("d3d11/d3d11_metallib_cache.hpp"))
         bb = read("airconv/dxbc_converter_basicblock.cpp")
         self.assertEqual(bb.count("sampler_h.white = co_yield border(0);"), 4)
         self.assertEqual(bb.count("sampler_h.b = co_yield border(2);"), 4)
@@ -226,6 +228,107 @@ class DxmtTransfers(unittest.TestCase):
         metal = read("winemetal/Metal.hpp")
         for guard in ("this->handle == copy.handle", "this->handle == non_retained.handle", "this == &move"):
             self.assertIn(f"if ({guard})", metal)
+
+    def test_single_sample_border_coverage(self):
+        air = read("airconv/air_operations.cpp")
+        self.assertIn("if (is_2d && sampler.zero_offset)", air)
+        self.assertIn("auto *outside = ir.CreateFSub(one, coverage);", air)
+        self.assertIn("ir.CreateFMul(outside, c)", air)
+        self.assertIn("simple_rgb = black;", air)
+        self.assertIn("CreateFCmpOLT(uv, one)", air)
+        # Independent reference: sum the weights of actual out-of-range texel taps.
+        def taps(u, n, point):
+            if point:
+                return [(math.floor(u * n), 1)]
+            t = u * n - 0.5
+            i = math.floor(t)
+            return [(i, 1 - (t - i)), (i + 1, t - i)]
+
+        def coverage(u, n, point, enabled):
+            if not enabled:
+                return 1
+            if point:
+                return int(0 <= u < 1)
+            return min(1, max(0, min(u, 1 - u) * n + 0.5))
+
+        def coords(n):
+            return (-1, -0.5/n, -0.25/n, 0, 0.25/n, 0.5, 1-0.25/n, 1, 1+0.25/n, 1+0.5/n, 2)
+
+        for w, h in ((1, 1), (3, 7), (64, 32), (1024, 2048)):
+            for point in (True, False):
+                for mask in range(4):
+                    for u in coords(w):
+                        for v in coords(h):
+                            outside = sum(wx * wy for x, wx in taps(u, w, point) for y, wy in taps(v, h, point)
+                                          if (mask & 1 and not 0 <= x < w) or (mask & 2 and not 0 <= y < h))
+                            inside = coverage(u, w, point, mask & 1) * coverage(v, h, point, mask & 2)
+                            self.assertAlmostEqual(1 - inside, outside)
+
+    def test_sampler_fallback_and_null_texture(self):
+        state = read("d3d11/d3d11_state_object.cpp")
+        self.assertIn("!D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter) && info.min_filter == info.mag_filter", state)
+        self.assertIn("SM50_BORDER_POINT : SM50_BORDER_LINEAR", state)
+        air = body(read("airconv/air_operations.cpp"), "sample_with_border")
+        self.assertIn("enabled = ir.CreateAnd(enabled, bound)", air)
+        self.assertIn("SM50_BORDER_U | SM50_BORDER_V", air)
+        self.assertIn("ir.CreateAnd(single_mip, has_flag(SM50_BORDER_LINEAR))", air)
+        self.assertIn("ir.CreateOr(point, linear), simple, fallback", air)
+        simple = air.split("SetInsertPoint(simple)", 1)[1].split("SetInsertPoint(fallback)", 1)[0]
+        self.assertNotIn("CreateCall", simple)
+        self.assertIn("ir.CreateBr(done);", simple)
+        self.assertLess(air.index("SetInsertPoint(fallback)"), air.index("args[1] = sampler.white"))
+        bb = read("airconv/dxbc_converter_basicblock.cpp")
+        self.assertEqual(bb.count("sampler_h.zero_offset = !sample.offsets[0] && !sample.offsets[1];"), 4)
+        self.assertEqual(bb.count("sampler_h.texture_metadata = co_yield res_metadata(nullptr);"), 4)
+
+    def test_cached_mip_dimensions_and_residency(self):
+        tex = read("dxmt/dxmt_texture.cpp")
+        self.assertIn("view.sample_metadata = uint64_t(1) << 32;", tex)
+        self.assertIn("desc.miplevelCount != 1 || desc.firstMiplevel >= 32", tex)
+        self.assertIn("info_.width >> desc.firstMiplevel", tex)
+        self.assertIn("(uint64_t(w) << 32) | (uint64_t(h) << 48)", tex)
+        ctx = read("dxmt/dxmt_context.cpp")
+        self.assertIn("encoded_buffer[arg.StructurePtrOffset + 1] = view.sample_metadata;", ctx)
+        self.assertEqual(ctx.count("makeResident<stage, kind>(view);"), 2)
+        self.assertEqual(ctx.count("makeResident<stage, kind>(view, read, write);"), 2)
+        self.assertIn("access(uav.buffer, uav.viewId, access_flags)", ctx)
+
+    def test_buffer_view_ranges(self):
+        helper = read("d3d11/mtld11_resource.hpp")
+        self.assertIn("num_elements > capacity - first_element", helper)
+        self.assertLess(helper.index("num_elements > capacity - first_element"), helper.index("offset = first_element *"))
+        create = read("d3d11/d3d11_buffer.cpp")
+        self.assertEqual(create.count("if (!CalculateBufferViewOffsetAndSize("), 6)
+        self.assertNotIn("offset = finalDesc.Buffer.FirstElement *", create)
+        self.assertIn("!pDesc->StructureByteStride ||", read("d3d11/d3d11_device.cpp"))
+        for stride, first, count, valid in ((4, 7, 1, True), (4, 8, 1, False), (0, 0, 2, False),
+                                            (8, 1 << 29, 2, False), (4, 3, 1 << 30, False), (8, 1, 0, False)):
+            capacity = 32 // stride if stride else 0
+            self.assertEqual(first < capacity and 0 < count <= capacity - first, valid)
+
+    def test_staging_submission_and_map_errors(self):
+        imm = read("d3d11/d3d11_context_imm.cpp")
+        self.assertIn("if (target >= cmd_queue.CurrentSeqId())", imm)
+        self.assertRegex(imm, r"cmd_queue.WaitCPUFence\(target\);\s*if \(cmd_queue.EncodingFailed\(\)\)\s*"
+                              r"return DXGI_ERROR_DEVICE_REMOVED;")
+        for source in (imm, read("d3d11/d3d11_context_def.cpp")):
+            mapping = source.split("  Map(ID3D11Resource", 1)[1].split("  Unmap(", 1)[0]
+            self.assertIn("*pMappedResource = {};", mapping)
+            self.assertEqual(mapping.count("if (Subresource != 0)"), 2)
+            self.assertEqual(mapping.count("switch (MapType) {\n      default:"), 2)
+            self.assertGreaterEqual(source.count("if (!pAsync)"), 2)
+
+    def test_rebinding_limits_and_counter(self):
+        impl = read("d3d11/d3d11_context_impl.cpp")
+        self.assertIn("!new_counter->buffer() || !new_counter->mappedMemory(0)", impl)
+        self.assertIn("if (!pNumConstants && entry.ExplicitRange)", impl)
+        self.assertIn("const UINT first = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;", impl)
+        for count, limit in (("NumBuffers", 14), ("NumViews", 128), ("NumUAVs", 64)):
+            self.assertEqual(impl.count(f"{count} > {limit} - StartSlot"), 2)
+        self.assertEqual(impl.count("NumRTVs > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT"), 2)
+        self.assertIn("cbuf.offset >= cbuf.buffer->length()", read("dxmt/dxmt_context.cpp"))
+        header = read("dxmt/dxmt_context.hpp")
+        self.assertEqual(header.count("entry.counter = {};"), 2)
 
     def test_staging_pool_and_map(self):
         stage = read("dxmt/dxmt_staging.hpp")

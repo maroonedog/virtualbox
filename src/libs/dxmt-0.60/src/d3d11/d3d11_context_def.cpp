@@ -98,12 +98,16 @@ public:
   STDMETHODCALLTYPE
   Map(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
       D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
+    if (!pResource || !pMappedResource)
+      return E_INVALIDARG;
+    *pMappedResource = {};
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
-      if (!pMappedResource)
+      if (Subresource != 0)
         return E_INVALIDARG;
       switch (MapType) {
+      default:
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
       case D3D11_MAP_READ_WRITE:
@@ -181,9 +185,10 @@ public:
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, &row_pitch, &depth_pitch)) {
-      if (!pMappedResource)
+      if (Subresource != 0)
         return E_INVALIDARG;
       switch (MapType) {
+      default:
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
       case D3D11_MAP_READ_WRITE:
@@ -237,6 +242,8 @@ public:
   void
   STDMETHODCALLTYPE
   Unmap(ID3D11Resource *pResource, UINT Subresource) override {
+    if (!pResource || Subresource != 0)
+      return;
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
@@ -251,6 +258,8 @@ public:
   void
   STDMETHODCALLTYPE
   Begin(ID3D11Asynchronous *pAsync) override {
+    if (!pAsync)
+      return;
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {
@@ -293,6 +302,8 @@ public:
   void
   STDMETHODCALLTYPE
   End(ID3D11Asynchronous *pAsync) override {
+    if (!pAsync)
+      return;
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {

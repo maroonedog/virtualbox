@@ -35,6 +35,7 @@ struct TextureViewDescriptor {
 struct TextureView {
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpu_resource_id;
+  uint64_t sample_metadata = 0;
   mutable DXMT_RESOURCE_RESIDENCY_STATE residency{};
 
   TextureView(WMT::Reference<WMT::Texture> &&texture, uint64_t gpu_resource_id) :

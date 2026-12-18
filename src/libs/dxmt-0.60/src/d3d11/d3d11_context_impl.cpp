@@ -2382,6 +2382,8 @@ public:
   void
   STDMETHODCALLTYPE
   CSGetUnorderedAccessViews(UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView **ppUnorderedAccessViews) override {
+    if (!ppUnorderedAccessViews || StartSlot >= 64 || NumUAVs > 64 - StartSlot)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     for (auto i = 0u; i < NumUAVs; i++) {
@@ -2476,6 +2478,8 @@ public:
   ValidateSetRenderTargets(
       UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
   ) {
+    if (NumRTVs > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT || (NumRTVs && !ppRenderTargetViews))
+      return false;
     MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr;
 
     // FIXME: static_cast? but I don't really want a com_cast
@@ -2585,6 +2589,9 @@ public:
       UINT NumRTVs, ID3D11RenderTargetView **ppRenderTargetViews, ID3D11DepthStencilView **ppDepthStencilView,
       UINT UAVStartSlot, UINT NumUAVs, ID3D11UnorderedAccessView **ppUnorderedAccessViews
   ) override {
+    if (NumRTVs > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT ||
+        (ppUnorderedAccessViews && NumUAVs && (UAVStartSlot >= 64 || NumUAVs > 64 - UAVStartSlot)))
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     if (ppRenderTargetViews) {
@@ -3108,32 +3115,43 @@ public:
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
       const UINT *pNumConstants
   ) {
+    if (!ppConstantBuffers || StartSlot >= 14 || NumBuffers > 14 - StartSlot)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
 
     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
       auto pConstantBuffer = ppConstantBuffers[slot - StartSlot];
+      if (pConstantBuffer && pFirstConstant && pFirstConstant[slot - StartSlot] > (UINT32_MAX >> 4))
+        continue;
       if (pConstantBuffer) {
         bool replaced = false;
         auto &entry = ShaderStage.ConstantBuffers.bind(slot, {pConstantBuffer}, replaced);
         if (!replaced) {
-          if (pFirstConstant &&
-              pFirstConstant[slot - StartSlot] != entry.FirstConstant) {
+          const UINT first = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
+          if (first != entry.FirstConstant) {
             ShaderStage.ConstantBuffers.set_dirty(slot);
-            entry.FirstConstant = pFirstConstant[slot - StartSlot];
+            entry.FirstConstant = first;
             EmitST([=, offset = entry.FirstConstant
                                 << 4](ArgumentEncodingContext &enc) mutable {
               enc.bindConstantBufferOffset<Stage>(slot, offset);
             });
           }
-          if (pNumConstants && pNumConstants[slot - StartSlot] != entry.NumConstants) {
+          if (!pNumConstants && entry.ExplicitRange) {
+            D3D11_BUFFER_DESC desc;
+            pConstantBuffer->GetDesc(&desc);
+            entry.NumConstants = desc.ByteWidth >> 4;
+            ShaderStage.ConstantBuffers.set_dirty(slot);
+          } else if (pNumConstants && pNumConstants[slot - StartSlot] != entry.NumConstants) {
             ShaderStage.ConstantBuffers.set_dirty(slot);
             entry.NumConstants = pNumConstants[slot - StartSlot];
           }
+          entry.ExplicitRange = pNumConstants != nullptr;
           continue;
         }
         entry.FirstConstant = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
+        entry.ExplicitRange = pNumConstants != nullptr;
         if (pNumConstants) {
           entry.NumConstants = pNumConstants[slot - StartSlot];
         } else {
@@ -3158,6 +3176,8 @@ public:
   GetConstantBuffer(
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant, UINT *pNumConstants
   ) {
+    if (StartSlot >= 14 || NumBuffers > 14 - StartSlot)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
@@ -3185,6 +3205,8 @@ public:
   template <PipelineStage Stage>
   void
   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
+    if (!ppShaderResourceViews || StartSlot >= 128 || NumViews > 128 - StartSlot)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
 
@@ -3221,6 +3243,8 @@ public:
   template <PipelineStage Stage>
   void
   GetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView **ppShaderResourceViews) {
+    if (StartSlot >= 128 || NumViews > 128 - StartSlot)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
@@ -3256,7 +3280,8 @@ public:
         ShaderStage.Samplers.bind(Slot, {pSampler, expected.ptr()}, replaced);
         EmitST([=, sampler = expected.ptr()](ArgumentEncodingContext &enc) {
           enc.bindSampler<Stage>(Slot, sampler->GetSamplerState(), sampler->GetArgumentHandle(), sampler->GetLODBias(),
-                                 sampler->GetWhiteSampler(), sampler->GetWhiteHandle(), sampler->GetBorderColor());
+                                 sampler->GetWhiteSampler(), sampler->GetWhiteHandle(), sampler->GetBorderColor(),
+                                 sampler->GetBorderFlags());
         });
       } else {
         // BIND NULL
@@ -3292,7 +3317,9 @@ public:
       if (!counter.ptr())
         return;
       auto new_counter = counter->allocate(BufferAllocationFlag::GpuManaged);
-      *reinterpret_cast<uint32_t *>(new_counter->mappedMemory(0 /* TODO: suballocate uav counter */)) = value;
+      if (!new_counter || !new_counter->buffer() || !new_counter->mappedMemory(0))
+        throw MTLD3DError("Cannot map the Metal UAV counter");
+      *reinterpret_cast<uint32_t *>(new_counter->mappedMemory(0)) = value;
       new_counter->buffer().didModifyRange(0, 4);
       auto old = counter->rename(std::move(new_counter));
       // TODO: reused discarded buffer
@@ -3305,6 +3332,8 @@ public:
       UINT StartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews,
       const UINT *pUAVInitialCounts
   ) {
+    if (!ppUnorderedAccessViews || StartSlot >= 64 || NumUAVs > 64 - StartSlot)
+      return;
     auto &binding_set = Stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
 
     // std::erase_if(state_.ComputeStageUAV.UAVs, [&](const auto &item) -> bool
@@ -4647,7 +4676,8 @@ public:
       for (const auto &[slot, entry] : ShaderStage.Samplers) {
         EmitST([=, sampler = entry.Sampler](ArgumentEncodingContext &enc) {
           enc.bindSampler<Stage>(slot, sampler->GetSamplerState(), sampler->GetArgumentHandle(), sampler->GetLODBias(),
-                                   sampler->GetWhiteSampler(), sampler->GetWhiteHandle(), sampler->GetBorderColor());
+                                   sampler->GetWhiteSampler(), sampler->GetWhiteHandle(), sampler->GetBorderColor(),
+                                 sampler->GetBorderFlags());
         });
       }
       for (const auto &[slot, entry] : ShaderStage.SRVs) {

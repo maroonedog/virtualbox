@@ -16,6 +16,7 @@ DEFINE_COM_INTERFACE("77f0bbd5-2be7-4e9e-ad61-70684ff19e01",
   virtual WMT::SamplerState GetWhiteSampler() = 0;
   virtual uint64_t GetWhiteHandle() = 0;
   virtual const float *GetBorderColor() = 0;
+  virtual uint64_t GetBorderFlags() = 0;
 };
 
 DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",

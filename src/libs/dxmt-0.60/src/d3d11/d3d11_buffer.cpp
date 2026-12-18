@@ -158,10 +158,9 @@ public:
         return E_INVALIDARG;
       }
       // StructuredBuffer
-      CalculateBufferViewOffsetAndSize(
-          this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset,
-          size
-      );
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       view_format = WMTPixelFormatR32Uint;
       viewElementOffset = finalDesc.Buffer.FirstElement * (desc.StructureByteStride >> 2);
       viewElementWidth = finalDesc.Buffer.NumElements * (desc.StructureByteStride >> 2);
@@ -170,9 +169,9 @@ public:
         return E_INVALIDARG;
       if (finalDesc.Format != DXGI_FORMAT_R32_TYPELESS)
         return E_INVALIDARG;
-      CalculateBufferViewOffsetAndSize(
-          this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size
-      );
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       view_format = WMTPixelFormatR32Uint;
       viewElementOffset = finalDesc.Buffer.FirstElement;
       viewElementWidth = finalDesc.Buffer.NumElements;
@@ -183,8 +182,9 @@ public:
       }
 
       view_format = format.PixelFormat;
-      offset = finalDesc.Buffer.FirstElement * format.BytesPerTexel;
-      size = finalDesc.Buffer.NumElements * format.BytesPerTexel;
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, format.BytesPerTexel, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       viewElementOffset = finalDesc.Buffer.FirstElement;
       viewElementWidth = finalDesc.Buffer.NumElements;
     }
@@ -228,26 +228,28 @@ public:
         return E_INVALIDARG;
       }
       // StructuredBuffer
-      CalculateBufferViewOffsetAndSize(
-          this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset,
-          size
-      );
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       view_format = WMTPixelFormatR32Uint;
       // when structured buffer is interpreted as typed buffer for any reason
       viewElementOffset = finalDesc.Buffer.FirstElement * (desc.StructureByteStride >> 2);
       viewElementWidth = finalDesc.Buffer.NumElements * (desc.StructureByteStride >> 2);
       if (finalDesc.Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) {
         counter = new dxmt::Buffer(sizeof(uint32_t), m_parent->GetMTLDevice());
-        counter->rename(counter->allocate(BufferAllocationFlag::GpuManaged));
+        auto allocation = counter->allocate(BufferAllocationFlag::GpuManaged);
+        if (!allocation || !allocation->buffer() || !allocation->mappedMemory(0))
+          return E_OUTOFMEMORY;
+        counter->rename(std::move(allocation));
       }
     } else if (finalDesc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW) {
       if (!allow_raw_view)
         return E_INVALIDARG;
       if (finalDesc.Format != DXGI_FORMAT_R32_TYPELESS)
         return E_INVALIDARG;
-      CalculateBufferViewOffsetAndSize(
-          this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size
-      );
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       view_format = WMTPixelFormatR32Uint;
       viewElementOffset = finalDesc.Buffer.FirstElement;
       viewElementWidth = finalDesc.Buffer.NumElements;
@@ -258,8 +260,9 @@ public:
       }
 
       view_format = format.PixelFormat;
-      offset = finalDesc.Buffer.FirstElement * format.BytesPerTexel;
-      size = finalDesc.Buffer.NumElements * format.BytesPerTexel;
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, format.BytesPerTexel, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       viewElementOffset = finalDesc.Buffer.FirstElement;
       viewElementWidth = finalDesc.Buffer.NumElements;
     }

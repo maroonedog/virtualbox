@@ -118,12 +118,18 @@ public:
 
     if (unlikely(!pResource || !pMappedResource))
       return E_INVALIDARG;
+    *pMappedResource = {};
+    if (cmd_queue.EncodingFailed())
+      return DXGI_ERROR_DEVICE_REMOVED;
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
     auto current_seq_id = cmd_queue.CurrentSeqId();
     auto coherent_seq_id = cmd_queue.CoherentSeqId();
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
+      if (Subresource != 0)
+        return E_INVALIDARG;
       switch (MapType) {
+      default:
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
       case D3D11_MAP_READ_WRITE:
@@ -173,7 +179,10 @@ public:
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, &row_pitch, &depth_pitch)) {
+      if (Subresource != 0)
+        return E_INVALIDARG;
       switch (MapType) {
+      default:
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
       case D3D11_MAP_READ_WRITE:
@@ -246,7 +255,14 @@ public:
         TRACE("staging map block");
         auto& statistics = cmd_queue.CurrentFrameStatistics();
         auto t0 = clock::now();
-        cmd_queue.WaitCPUFence(coherent_seq_id + uint64_t(result));
+        // A fence for the current (unsubmitted) chunk cannot advance while
+        // this thread holds the immediate context lock.
+        const auto target = coherent_seq_id + uint64_t(result);
+        if (target >= cmd_queue.CurrentSeqId())
+          return E_FAIL;
+        cmd_queue.WaitCPUFence(target);
+        if (cmd_queue.EncodingFailed())
+          return DXGI_ERROR_DEVICE_REMOVED;
         auto t1 = clock::now();
         statistics.sync_count++;
         statistics.sync_interval += (t1 - t0);
@@ -275,6 +291,8 @@ public:
   void
   STDMETHODCALLTYPE
   Begin(ID3D11Asynchronous *pAsync) override {
+    if (!pAsync)
+      return;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     // in theory pAsync could be any of them: { Query, Predicate, Counter }.
@@ -309,6 +327,8 @@ public:
   void
   STDMETHODCALLTYPE
   End(ID3D11Asynchronous *pAsync) override {
+    if (!pAsync)
+      return;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     D3D11_QUERY_DESC desc;

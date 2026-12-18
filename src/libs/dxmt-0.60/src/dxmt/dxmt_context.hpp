@@ -66,6 +66,7 @@ struct SamplerBinding {
   float bias = 0;
   WMT::Reference<WMT::SamplerState> white;
   uint64_t white_id = 0;
+  uint64_t border_flags = 0;
   uint64_t border_rg = 0;
   uint64_t border_b = 0;
 };
@@ -342,7 +343,8 @@ public:
   template <PipelineStage stage>
   void
   bindSampler(unsigned slot, WMT::SamplerState sampler, uint64_t sampler_id, float bias,
-              WMT::SamplerState white = {}, uint64_t white_id = 0, const float *border = nullptr) {
+              WMT::SamplerState white = {}, uint64_t white_id = 0, const float *border = nullptr,
+              uint64_t border_flags = 0) {
     unsigned idx = slot + 16 * unsigned(stage);
     auto &entry = sampler_[idx];
     entry.sampler = sampler;
@@ -350,6 +352,7 @@ public:
     entry.bias = bias;
     entry.white = white;
     entry.white_id = white_id;
+    entry.border_flags = border_flags;
     entry.border_rg = entry.border_b = 0;
     if (white && border) {
       entry.border_rg = uint64_t(std::bit_cast<uint32_t>(border[0])) | (uint64_t(std::bit_cast<uint32_t>(border[1])) << 32);
@@ -472,22 +475,18 @@ public:
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(Buffer *buffer, unsigned viewId, bool read = true, bool write = false) {
-    auto allocation = buffer->current();
+  makeResident(const BufferView &view, bool read = true, bool write = false) {
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    const auto &view = buffer->view_(viewId, allocation);
     if (view.texture && CheckResourceResidency(view.residency, encoder_id, requested)) {
       makeResident<stage, kind>(view.texture, requested);
     }
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(Texture *texture, unsigned viewId, bool read = true, bool write = false) {
-    auto allocation = texture->current();
+  makeResident(const TextureView &view, bool read = true, bool write = false) {
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    const auto &view = texture->view_(viewId, allocation);
     if (view.texture && CheckResourceResidency(view.residency, encoder_id, requested)) {
       makeResident<stage, kind>(view.texture, requested);
     }
@@ -768,6 +767,8 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
 ) {
   auto &entry = cs_uav_[slot];
   entry.buffer = {};
+  entry.counter = {};
+  entry.slice = {};
   entry.texture = std::move(texture);
   entry.viewId = viewId;
 }
@@ -778,6 +779,8 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
 ) {
   auto &entry = om_uav_[slot];
   entry.buffer = {};
+  entry.counter = {};
+  entry.slice = {};
   entry.texture = std::move(texture);
   entry.viewId = viewId;
 }

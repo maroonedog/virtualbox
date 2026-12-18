@@ -40,6 +40,7 @@ TextureAllocation::~TextureAllocation(){
 
 void
 Texture::prepareAllocationViewsLocked(TextureAllocation *allocaiton) {
+  const auto first_new_view = allocaiton->version_;
   if (allocaiton->version_ < 1) {
     allocaiton->cached_view_.push_back(std::make_unique<TextureView>(allocaiton->obj_, allocaiton->gpuResourceID));
     allocaiton->version_ = 1;
@@ -82,6 +83,22 @@ Texture::prepareAllocationViewsLocked(TextureAllocation *allocaiton) {
          view.opaque_alpha ? WMTTextureSwizzleOne : WMTTextureSwizzleAlpha}, gpu_resource_id
     );
     allocaiton->cached_view_.push_back(std::make_unique<TextureView>(std::move(ref), gpu_resource_id));
+  }
+  // Compute once under the view lock, including the original view at index 0.
+  // Low 32 bits are reserved for the SRV minimum LOD. In the high half,
+  // zero means unbound. A valid view with zero height needs hardware LOD.
+  for (unsigned i = first_new_view; i < version_; ++i) {
+    const auto &desc = viewDescriptors_[i];
+    auto &view = *allocaiton->cached_view_[i];
+    if (!view.texture || (desc.type != WMTTextureType2D && desc.type != WMTTextureType2DArray))
+      continue;
+    view.sample_metadata = uint64_t(1) << 32;
+    if (desc.miplevelCount != 1 || desc.firstMiplevel >= 32)
+      continue;
+    const auto w = std::max(info_.width >> desc.firstMiplevel, 1u);
+    const auto h = std::max(info_.height >> desc.firstMiplevel, 1u);
+    if (w <= UINT16_MAX && h <= UINT16_MAX)
+      view.sample_metadata = (uint64_t(w) << 32) | (uint64_t(h) << 48);
   }
   allocaiton->version_ = version_;
 }

@@ -50,6 +50,8 @@ AIRBuilderResult call_count_zero(bool trail, pvalue a);
 
 struct FilteredSampler {
   pvalue base, metadata, white, rg, b;
+  pvalue texture_metadata;
+  bool zero_offset;
 };
 
 AIRBuilderResult call_sample(

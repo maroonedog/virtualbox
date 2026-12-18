@@ -160,7 +160,7 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
     switch (arg.Type) {
     case SM50BindingType::ConstantBuffer: {
       auto &cbuf = cbuf_[slot];
-      if (!cbuf.buffer.ptr()) {
+      if (!cbuf.buffer.ptr() || cbuf.offset >= cbuf.buffer->length()) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
         makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
         continue;
@@ -269,7 +269,7 @@ ArgumentEncodingContext::encodeShaderResources(
       out[2] = out[0];
       out[3] = out[4] = 0;
       if (binding.sampler && binding.white) {
-        out[1] |= uint64_t(1) << 32;
+        out[1] |= binding.border_flags;
         out[2] = binding.white_id;
         out[3] = binding.border_rg;
         out[4] = binding.border_b;
@@ -297,14 +297,14 @@ ArgumentEncodingContext::encodeShaderResources(
           encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] =
               ((uint64_t)srv.slice.elementCount << 32) | (uint64_t)(srv.slice.firstElement + offset);
-          makeResident<stage, kind>(srv.buffer.ptr(), srv.viewId);
+          makeResident<stage, kind>(view);
         } else if (srv.texture.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          encoded_buffer[arg.StructurePtrOffset] =
-              access(srv.texture, viewIdChecked, DXMT_ENCODER_RESOURCE_ACESS_READ).gpu_resource_id;
-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
+          const auto &view = access(srv.texture, viewIdChecked, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
+          encoded_buffer[arg.StructurePtrOffset + 1] = view.sample_metadata;
+          makeResident<stage, kind>(view);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
@@ -333,17 +333,18 @@ ArgumentEncodingContext::encodeShaderResources(
       } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
         if (uav.buffer.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
-          auto [view, offset] = access(uav.buffer, uav.viewId, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto [view, offset] = access(uav.buffer, uav.viewId, access_flags);
           encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] =
               ((uint64_t)uav.slice.elementCount << 32) | (uint64_t)(uav.slice.firstElement + offset);
-          makeResident<stage, kind>(uav.buffer.ptr(), uav.viewId, read, write);
+          makeResident<stage, kind>(view, read, write);
         } else if (uav.texture.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          encoded_buffer[arg.StructurePtrOffset] = access(uav.texture, viewIdChecked, access_flags).gpu_resource_id;
+          const auto &view = access(uav.texture, viewIdChecked, access_flags);
+          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
+          makeResident<stage, kind>(view, read, write);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;

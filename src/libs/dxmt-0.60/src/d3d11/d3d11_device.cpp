@@ -178,6 +178,9 @@ public:
       return E_INVALIDARG;
     if (!pDesc->ByteWidth && (pDesc->Usage == D3D11_USAGE_DYNAMIC || !(pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL)))
       return E_INVALIDARG;
+    if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) &&
+        (!pDesc->StructureByteStride || (pDesc->StructureByteStride & 3) || pDesc->ByteWidth % pDesc->StructureByteStride))
+      return E_INVALIDARG;
 
     try {
       switch (pDesc->Usage) {
@@ -188,7 +191,7 @@ public:
       case D3D11_USAGE_STAGING:
         return CreateStagingBuffer(this, pDesc, pInitialData, ppBuffer);
       default:
-        DXMT_UNREACHABLE
+        return E_INVALIDARG;
       }
     } catch (const MTLD3DError &err) {
       ERR(err.message());

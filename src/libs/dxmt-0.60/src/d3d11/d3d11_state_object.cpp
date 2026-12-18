@@ -1,5 +1,6 @@
 
 #include <iterator>
+#include "airconv_public.h"
 #include "Metal.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_state_object.hpp"
@@ -190,7 +191,17 @@ public:
                        WMT::Reference<WMT::SamplerState> &&white, uint64_t white_id)
       : ManagedDeviceChild<IMTLD3D11SamplerState>(device), desc_(desc),
         metal_sampler_state_(std::move(samplerState)), d3d10_(this), info(info),
-        lod_bias(lod_bias), white_(std::move(white)), white_id_(white_id) {}
+        lod_bias(lod_bias), white_(std::move(white)), white_id_(white_id) {
+    if (!white_)
+      return;
+    border_flags_ = SM50_BORDER_COLOR;
+    if (desc.AddressU == D3D11_TEXTURE_ADDRESS_BORDER)
+      border_flags_ |= SM50_BORDER_U;
+    if (desc.AddressV == D3D11_TEXTURE_ADDRESS_BORDER)
+      border_flags_ |= SM50_BORDER_V;
+    if (!D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter) && info.min_filter == info.mag_filter)
+      border_flags_ |= info.min_filter == WMTSamplerMinMagFilterNearest ? SM50_BORDER_POINT : SM50_BORDER_LINEAR;
+  }
   ~MTLD3D11SamplerState() {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -234,6 +245,7 @@ public:
   WMT::SamplerState GetWhiteSampler() override { return white_; }
   uint64_t GetWhiteHandle() override { return white_id_; }
   const float *GetBorderColor() override { return desc_.BorderColor; }
+  uint64_t GetBorderFlags() override { return border_flags_; }
 
 private:
   const D3D11_SAMPLER_DESC desc_;
@@ -243,6 +255,7 @@ private:
   float lod_bias;
   WMT::Reference<WMT::SamplerState> white_;
   uint64_t white_id_;
+  uint64_t border_flags_ = 0;
 };
 
 // BlendState
