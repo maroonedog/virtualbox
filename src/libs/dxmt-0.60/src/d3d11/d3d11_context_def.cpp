@@ -351,13 +351,18 @@ public:
   FinishCommandList(BOOL RestoreDeferredContextState, ID3D11CommandList **ppCommandList) override {
     ResetEncodingContextState();
 
-    ctx_state.current_cmdlist->promote_flush = promote_flush;
-    promote_flush = false;
-
-    for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
-      End(building_query.first.ptr());
+    // End erases the entry it closes. Finish outstanding queries in
+    // place, then clear the map once traversal is complete.
+    for (auto &[_, building] : ctx_state.building_visibility_queries) {
+      EmitST([query_id = building.second](ArgumentEncodingContext &enc) {
+        enc.endVisibilityResultQuery(enc.currentDeferredVisibilityQuery(query_id));
+      });
+      ctx_state.current_cmdlist->issued_visibility_query.push_back(std::move(building));
+      promote_flush = true;
     }
     ctx_state.building_visibility_queries.clear();
+    ctx_state.current_cmdlist->promote_flush = promote_flush;
+    promote_flush = false;
     D3D11_ASSERT(
         ctx_state.current_cmdlist->visibility_query_count == ctx_state.current_cmdlist->issued_visibility_query.size()
     );

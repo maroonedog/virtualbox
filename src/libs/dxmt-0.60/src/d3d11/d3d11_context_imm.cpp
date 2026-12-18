@@ -354,10 +354,13 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
     if (!pAsync || (DataSize && !pData))
       return E_INVALIDARG;
 
-    // Allow dataSize to be zero
+    // A size-zero poll must never write a result.
+    if (!DataSize)
+      pData = nullptr;
     if (DataSize && DataSize != pAsync->GetDataSize())
       return E_INVALIDARG;
 
@@ -369,7 +372,10 @@ public:
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
+      const auto failed_through = cmd_queue.FailedEventSeqId();
+      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId(), failed_through)) {
+      case EventState::Failed:
+        return E_FAIL;
       case EventState::Pending:
         break;
       case EventState::Stall:
@@ -456,16 +462,12 @@ public:
     Com<MTLD3D11CommandList> cmdlist = static_cast<MTLD3D11CommandList *>(pCommandList);
     auto seq_id = ctx_state.cmd_queue.CurrentSeqId();
 
-    promote_flush = cmdlist->promote_flush;
+    promote_flush |= cmdlist->promote_flush;
 
     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
       query_list[index] = new VisibilityResultQuery();
       query->DoDeferredQuery(query_list[index]);
-    }
-
-    for (const auto &query : cmdlist->issued_event_query) {
-      End(query.ptr());
     }
 
     for (const auto &staging : cmdlist->read_staging_resources) {
@@ -488,12 +490,16 @@ public:
       used_dynamic.texture->updateImmediateName(seq_id, Rc(used_dynamic.allocation), true);
     }
 
-    EmitOP([cmdlist = std::move(cmdlist), query_list = std::move(query_list)](ArgumentEncodingContext &enc) {
+    EmitOP([cmdlist, query_list = std::move(query_list)](ArgumentEncodingContext &enc) {
       // Finished command list should clean up the encoding context
       enc.pushDeferredVisibilityQuerys(query_list.data());
       cmdlist->Execute(enc);
       enc.popDeferredVisibilityQuerys();
     });
+
+    // Do not signal an event for work that has not even been queued yet.
+    for (const auto &query : cmdlist->issued_event_query)
+      End(query.ptr());
 
     if (RestoreContextState)
       RestoreEncodingContextState();

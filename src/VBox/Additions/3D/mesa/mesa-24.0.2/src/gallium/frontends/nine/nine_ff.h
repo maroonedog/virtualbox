@@ -11,7 +11,7 @@
 bool nine_ff_init(struct NineDevice9 *);
 void nine_ff_fini(struct NineDevice9 *);
 
-void nine_ff_update(struct NineDevice9 *);
+bool nine_ff_update(struct NineDevice9 *);
 
 void
 nine_d3d_matrix_matrix_mul(D3DMATRIX *, const D3DMATRIX *, const D3DMATRIX *);

@@ -10372,7 +10372,6 @@ static int dxGetQueryResult(PVGASTATECC pThisCC, DXQUERY *pDXQuery,
 
     DXQUERYRESULT dxQueryResult;
     HRESULT hr = pDXDevice->pImmediateContext->GetData(pDXQuery->pQuery, &dxQueryResult, pQueryInfo->cbDataD3D11, fGetData);
-    Assert(SUCCEEDED(hr));
     if (hr != S_OK)
         return hr == S_FALSE ? VINF_TRY_AGAIN : VERR_NOT_AVAILABLE;
 
@@ -10506,17 +10505,21 @@ static DECLCALLBACK(int) vmsvga3dBackDXEndQuerySync(PVGASTATECC pThisCC, PVMSVGA
     if (RT_BOOL(pDXQuery->u32QueryFlags & DX_QUERY_F_PREDICATEHINT))
         return VINF_SUCCESS; /* No GetData for a predicate. */
 
-    int rc;
+    /* Use the same deadline as the device event wait. The caller
+       publishes a failed query to the guest on a negative result. */
+    uint64_t const nsStart = RTTimeNanoTS();
     for (;;)
     {
-        rc = dxGetQueryResult(pThisCC, pDXQuery, pQueryResult, pcbOut, 0);
+        int const rc = dxGetQueryResult(pThisCC, pDXQuery, pQueryResult, pcbOut, 0);
         if (rc != VINF_TRY_AGAIN)
-            break;
-
-        RTThreadYield();
+            return rc;
+        if (RTTimeNanoTS() - nsStart >= UINT64_C(5000000000))
+        {
+            LogRelMax(16, ("VMSVGA: synchronous query %u timed out\n", queryId));
+            return VERR_TIMEOUT;
+        }
+        RTThreadSleep(1);
     }
-
-    return rc;
 }
 
 

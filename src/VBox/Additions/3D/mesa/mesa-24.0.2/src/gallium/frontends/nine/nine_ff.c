@@ -348,6 +348,8 @@ nine_ff_build_vs(struct NineDevice9 *device, struct vs_build_ctx *vs)
     bool need_aVtx = key->lighting || key->fog_mode || key->pointscale || key->ucp;
     const unsigned texcoord_sn = get_texcoord_sn(device->screen);
 
+    if (!ureg)
+        return NULL;
     vs->ureg = ureg;
 
     /* Check which inputs we should transform. */
@@ -1346,6 +1348,30 @@ ps_do_ts_op(struct ps_build_ctx *ps, unsigned top, struct ureg_dst dst, struct u
     ureg_release_temporary(ureg, tmp2);
 }
 
+/* Use the normalized shader key for both sampler binding and shader
+ * declarations. Unused arguments are zero in the key, and modifiers
+ * (COMPLEMENT, ALPHAREPLICATE) have already been split from selectors. */
+static bool
+nine_ff_stage_uses_texture(const struct nine_ff_ps_key *key, unsigned s)
+{
+    if (key->ts[s].colorop == D3DTOP_DISABLE)
+        return false;
+    return key->ts[s].colorarg0 == D3DTA_TEXTURE ||
+           key->ts[s].colorarg1 == D3DTA_TEXTURE ||
+           key->ts[s].colorarg2 == D3DTA_TEXTURE ||
+           key->ts[s].alphaarg0 == D3DTA_TEXTURE ||
+           key->ts[s].alphaarg1 == D3DTA_TEXTURE ||
+           key->ts[s].alphaarg2 == D3DTA_TEXTURE ||
+           key->ts[s].colorop == D3DTOP_BLENDTEXTUREALPHA ||
+           key->ts[s].colorop == D3DTOP_BLENDTEXTUREALPHAPM ||
+           key->ts[s].alphaop == D3DTOP_BLENDTEXTUREALPHA ||
+           key->ts[s].alphaop == D3DTOP_BLENDTEXTUREALPHAPM ||
+           key->ts[s].colorop == D3DTOP_BUMPENVMAP ||
+           key->ts[s].colorop == D3DTOP_BUMPENVMAPLUMINANCE ||
+           (s && (key->ts[s - 1].colorop == D3DTOP_PREMODULATE ||
+                  key->ts[s - 1].alphaop == D3DTOP_PREMODULATE));
+}
+
 static void *
 nine_ff_build_ps(struct NineDevice9 *device, struct nine_ff_ps_key *key)
 {
@@ -1355,6 +1381,8 @@ nine_ff_build_ps(struct NineDevice9 *device, struct nine_ff_ps_key *key)
     unsigned s;
     const unsigned texcoord_sn = get_texcoord_sn(device->screen);
 
+    if (!ureg)
+        return NULL;
     memset(&ps, 0, sizeof(ps));
     ps.ureg = ureg;
     ps.color_interpolate_flag = key->flatshade ? TGSI_INTERPOLATE_CONSTANT : TGSI_INTERPOLATE_PERSPECTIVE;
@@ -1377,39 +1405,20 @@ nine_ff_build_ps(struct NineDevice9 *device, struct nine_ff_ps_key *key)
     for (s = 0; s < 8; ++s) {
         ps.s[s] = ureg_src_undef();
 
-        if (key->ts[s].colorop != D3DTOP_DISABLE) {
-            if (key->ts[s].colorarg0 == D3DTA_SPECULAR ||
-                key->ts[s].colorarg1 == D3DTA_SPECULAR ||
-                key->ts[s].colorarg2 == D3DTA_SPECULAR)
-                ps.vC[1] = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_COLOR, 1, ps.color_interpolate_flag);
+        if (key->ts[s].colorop == D3DTOP_DISABLE)
+            continue;
 
-            if (key->ts[s].colorarg0 == D3DTA_TEXTURE ||
-                key->ts[s].colorarg1 == D3DTA_TEXTURE ||
-                key->ts[s].colorarg2 == D3DTA_TEXTURE ||
-                key->ts[s].colorop == D3DTOP_BLENDTEXTUREALPHA ||
-                key->ts[s].colorop == D3DTOP_BLENDTEXTUREALPHAPM) {
-                ps.s[s] = ureg_DECL_sampler(ureg, s);
-                ps.vT[s] = ureg_DECL_fs_input(ureg, texcoord_sn, s, TGSI_INTERPOLATE_PERSPECTIVE);
-            }
-            if (s && (key->ts[s - 1].colorop == D3DTOP_PREMODULATE ||
-                      key->ts[s - 1].alphaop == D3DTOP_PREMODULATE))
-                ps.s[s] = ureg_DECL_sampler(ureg, s);
-        }
+        if (key->ts[s].colorarg0 == D3DTA_SPECULAR ||
+            key->ts[s].colorarg1 == D3DTA_SPECULAR ||
+            key->ts[s].colorarg2 == D3DTA_SPECULAR ||
+            key->ts[s].alphaarg0 == D3DTA_SPECULAR ||
+            key->ts[s].alphaarg1 == D3DTA_SPECULAR ||
+            key->ts[s].alphaarg2 == D3DTA_SPECULAR)
+            ps.vC[1] = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_COLOR, 1, ps.color_interpolate_flag);
 
-        if (key->ts[s].alphaop != D3DTOP_DISABLE) {
-            if (key->ts[s].alphaarg0 == D3DTA_SPECULAR ||
-                key->ts[s].alphaarg1 == D3DTA_SPECULAR ||
-                key->ts[s].alphaarg2 == D3DTA_SPECULAR)
-                ps.vC[1] = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_COLOR, 1, ps.color_interpolate_flag);
-
-            if (key->ts[s].alphaarg0 == D3DTA_TEXTURE ||
-                key->ts[s].alphaarg1 == D3DTA_TEXTURE ||
-                key->ts[s].alphaarg2 == D3DTA_TEXTURE ||
-                key->ts[s].colorop == D3DTOP_BLENDTEXTUREALPHA ||
-                key->ts[s].colorop == D3DTOP_BLENDTEXTUREALPHAPM) {
-                ps.s[s] = ureg_DECL_sampler(ureg, s);
-                ps.vT[s] = ureg_DECL_fs_input(ureg, texcoord_sn, s, TGSI_INTERPOLATE_PERSPECTIVE);
-            }
+        if (nine_ff_stage_uses_texture(key, s)) {
+            ps.s[s] = ureg_DECL_sampler(ureg, s);
+            ps.vT[s] = ureg_DECL_fs_input(ureg, texcoord_sn, s, TGSI_INTERPOLATE_PERSPECTIVE);
         }
     }
     if (key->specular)
@@ -1732,7 +1741,13 @@ nine_ff_get_vs(struct NineDevice9 *device)
     vs = util_hash_table_get(device->ff.ht_vs, &key);
     if (vs)
         return vs;
-    NineVertexShader9_new(device, &vs, NULL, nine_ff_build_vs(device, &bld));
+    void *cso = nine_ff_build_vs(device, &bld);
+    if (!cso)
+        return NULL;
+    if (FAILED(NineVertexShader9_new(device, &vs, NULL, cso))) {
+        device->context.pipe->delete_vs_state(device->context.pipe, cso);
+        return NULL;
+    }
 
     nine_ff_prune_vs(device);
     if (vs) {
@@ -1763,7 +1778,6 @@ nine_ff_get_ps(struct NineDevice9 *device)
     struct NinePixelShader9 *ps;
     struct nine_ff_ps_key key;
     unsigned s;
-    uint8_t sampler_mask = 0;
 
     assert(sizeof(key) <= sizeof(key.value32));
 
@@ -1782,11 +1796,11 @@ nine_ff_get_ps(struct NineDevice9 *device)
         }
 
         if (!context->texture[s].enabled &&
-            ((context->ff.tex_stage[s][D3DTSS_COLORARG0] == D3DTA_TEXTURE &&
+            (((context->ff.tex_stage[s][D3DTSS_COLORARG0] & D3DTA_SELECTMASK) == D3DTA_TEXTURE &&
               used_c & 0x1) ||
-             (context->ff.tex_stage[s][D3DTSS_COLORARG1] == D3DTA_TEXTURE &&
+             ((context->ff.tex_stage[s][D3DTSS_COLORARG1] & D3DTA_SELECTMASK) == D3DTA_TEXTURE &&
               used_c & 0x2) ||
-             (context->ff.tex_stage[s][D3DTSS_COLORARG2] == D3DTA_TEXTURE &&
+             ((context->ff.tex_stage[s][D3DTSS_COLORARG2] & D3DTA_SELECTMASK) == D3DTA_TEXTURE &&
               used_c & 0x4))) {
             /* Tested on Windows: Invalid texture read disables the stage
              * and the subsequent ones, but only for colorop. For alpha,
@@ -1796,14 +1810,6 @@ nine_ff_get_ps(struct NineDevice9 *device)
             key.ts[s].colorop = key.ts[s].alphaop = D3DTOP_DISABLE;
             break;
         }
-
-        if (context->ff.tex_stage[s][D3DTSS_COLORARG0] == D3DTA_TEXTURE ||
-            context->ff.tex_stage[s][D3DTSS_COLORARG1] == D3DTA_TEXTURE ||
-            context->ff.tex_stage[s][D3DTSS_COLORARG2] == D3DTA_TEXTURE ||
-            context->ff.tex_stage[s][D3DTSS_ALPHAARG0] == D3DTA_TEXTURE ||
-            context->ff.tex_stage[s][D3DTSS_ALPHAARG1] == D3DTA_TEXTURE ||
-            context->ff.tex_stage[s][D3DTSS_ALPHAARG2] == D3DTA_TEXTURE)
-            sampler_mask |= (1 << s);
 
         if (key.ts[s].colorop != D3DTOP_DISABLE) {
             if (used_c & 0x1) key.ts[s].colorarg0 = context->ff.tex_stage[s][D3DTSS_COLORARG0] & 0x7;
@@ -1877,7 +1883,13 @@ nine_ff_get_ps(struct NineDevice9 *device)
     ps = util_hash_table_get(device->ff.ht_ps, &key);
     if (ps)
         return ps;
-    NinePixelShader9_new(device, &ps, NULL, nine_ff_build_ps(device, &key));
+    void *cso = nine_ff_build_ps(device, &key);
+    if (!cso)
+        return NULL;
+    if (FAILED(NinePixelShader9_new(device, &ps, NULL, cso))) {
+        device->context.pipe->delete_fs_state(device->context.pipe, cso);
+        return NULL;
+    }
 
     nine_ff_prune_ps(device);
     if (ps) {
@@ -1887,7 +1899,10 @@ nine_ff_get_ps(struct NineDevice9 *device)
         device->ff.num_ps++;
 
         ps->rt_mask = 0x1;
-        ps->sampler_mask = sampler_mask;
+        ps->sampler_mask = 0;
+        for (s = 0; s < 8; ++s)
+            if (nine_ff_stage_uses_texture(&key, s))
+                ps->sampler_mask |= 1u << s;
     }
     return ps;
 }
@@ -2071,7 +2086,7 @@ nine_ff_load_viewport_info(struct NineDevice9 *device)
     dst[101].z = (float)(viewport->MinZ);
 }
 
-void
+bool
 nine_ff_update(struct NineDevice9 *device)
 {
     struct nine_context *context = &device->context;
@@ -2083,14 +2098,20 @@ nine_ff_update(struct NineDevice9 *device)
      * have NINE_STATE_FF_SHADER == 0. SVGA only needs a new binding when
      * the selected shader changed or the caller explicitly dirtied it. */
     if (!context->programmable_vs) {
-        device->ff.vs = nine_ff_get_vs(device);
+        struct NineVertexShader9 *next = nine_ff_get_vs(device);
+        if (!next)
+            return false;
+        device->ff.vs = next;
 #ifdef VBOX_WITH_MESA3D_NINE_SVGA
         if (context->cso_shader.vs != device->ff.vs->ff_cso)
 #endif
             context->changed.group |= NINE_STATE_VS;
     }
     if (!context->ps) {
-        device->ff.ps = nine_ff_get_ps(device);
+        struct NinePixelShader9 *next = nine_ff_get_ps(device);
+        if (!next)
+            return false;
+        device->ff.ps = next;
 #ifdef VBOX_WITH_MESA3D_NINE_SVGA
         if (context->cso_shader.ps != device->ff.ps->ff_cso)
 #endif
@@ -2141,6 +2162,7 @@ nine_ff_update(struct NineDevice9 *device)
 
         context->changed.group &= ~NINE_STATE_FF_PS;
     }
+    return true;
 }
 
 

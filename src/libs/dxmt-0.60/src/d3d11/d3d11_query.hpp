@@ -115,13 +115,14 @@ enum class EventState {
   Pending,
   Signaled,
   Stall,
+  Failed,
 };
 
 constexpr size_t kEventStallThreshold = 64;
 
 struct MTLD3D11EventQuery : public ID3D11Query {
   virtual void Issue(uint64_t current_seq_id) = 0;
-  virtual EventState CheckEventState(uint64_t coherent_seq_id) = 0;
+  virtual EventState CheckEventState(uint64_t coherent_seq_id, uint64_t failed_through) = 0;
 };
 
 template <typename DataType>
@@ -134,15 +135,24 @@ public:
 
   void Issue(uint64_t current_seq_id) override {
     state = QueryState::Issued;
+    failed_ = false;
     should_be_signaled_at = current_seq_id;
     stall_counter = 0;
   }
 
-  EventState CheckEventState(uint64_t coherent_seq_id) override {
+  EventState CheckEventState(uint64_t coherent_seq_id, uint64_t failed_through) override {
+    if (failed_)
+      return EventState::Failed;
     if (state == QueryState::Signaled || should_be_signaled_at <= coherent_seq_id) {
       state = QueryState::Signaled;
       stall_counter = 0;
       return EventState::Signaled;
+    }
+    // The finish worker retired a failed chunk without reaching this
+    // event. More Flush calls cannot make it signal.
+    if (should_be_signaled_at <= failed_through) {
+      failed_ = true;
+      return EventState::Failed;
     }
     if (stall_counter != ~0u) {
       if (stall_counter < kEventStallThreshold) {
@@ -156,6 +166,7 @@ public:
 
 private:
   QueryState state = QueryState::Signaled;
+  bool failed_ = false;
   uint32_t stall_counter = 0;
   uint64_t should_be_signaled_at = 0;
 };

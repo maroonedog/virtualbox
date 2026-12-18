@@ -721,7 +721,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   std::unique_ptr<VisibilityResultReadback> visibility_readback {};
 
-  if (auto count = vro_state_.reset()) {
+  // End can land in a later chunk with no draws of its own. Retire
+  // that chunk too, without allocating an empty Metal buffer.
+  auto count = vro_state_.reset();
+  if (count || !pending_queries_.empty()) {
     visibility_readback = std::make_unique<VisibilityResultReadback>(
         device_, seqId, count, pending_queries_
     );
@@ -734,8 +737,17 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
       if (data->use_visibility_result) {
-        assert(visibility_readback);
-        data->info.visibility_buffer = visibility_readback->visibility_result_heap;
+        if (visibility_readback && visibility_readback->visibility_result_heap) {
+          data->info.visibility_buffer = visibility_readback->visibility_result_heap;
+        } else {
+          // No visibility buffer: keep unrelated rendering and synchronization,
+          // but never ask Metal to write counters to an absent allocation.
+          for (auto cmd = static_cast<wmtcmd_base *>(data->cmd_head.next.get()); cmd;
+               cmd = static_cast<wmtcmd_base *>(cmd->next.get())) {
+            if (cmd->type == WMTRenderCommandSetVisibilityMode)
+              cmd->type = WMTRenderCommandNop;
+          }
+        }
       }
       auto gpu_buffer_ = data->allocated_argbuf;
       // CPU argument encoding and pass optimization can overlap compilation.

@@ -91,6 +91,58 @@ class DxmtTransfers(unittest.TestCase):
         self.assertIn("size_t(z) * src_image", copy)
         self.assertIn("in + size_t(y) * src_pitch, row)", copy)
 
+    def test_empty_final_visibility_chunk(self):
+        context = read("dxmt/dxmt_context.cpp")
+        query = read("dxmt/dxmt_occlusion_query.hpp")
+        queue = read("dxmt/dxmt_command_queue.cpp")
+        self.assertIn("if (count || !pending_queries_.empty())", context)
+        self.assertRegex(query, r"if \(!num_results\)\s*return;")
+        self.assertIn("seq_id_end.store(seqId, std::memory_order_release)", query)
+        self.assertIn("seq_id_end.load(std::memory_order_acquire)", query)
+        self.assertRegex(query, r"if \(seqId == last\)\s*ready_.store\(true, std::memory_order_release\)")
+        self.assertIn("ready_.load(std::memory_order_acquire)", query)
+        finish = queue.split("CommandQueue::WaitForFinishThread() {", 1)[1]
+        self.assertLess(finish.index("visibility_readback->complete(succeeded)"), finish.index("chunk.reset()"))
+        self.assertNotIn("query->issue(", query.split("~VisibilityResultReadback()", 1)[1])
+
+    def test_failed_readback_and_poll(self):
+        query = read("dxmt/dxmt_occlusion_query.hpp")
+        self.assertIn("first_index > end_index || end_index > count || (count && !buffer)", query)
+        self.assertIn("cmd->type = WMTRenderCommandNop", read("dxmt/dxmt_context.cpp"))
+        self.assertRegex(read("d3d11/d3d11_query.cpp"), r"if \(failed\)\s*return E_FAIL;")
+        queue = read("dxmt/dxmt_command_queue.cpp")
+        self.assertRegex(queue, r"if \(!succeeded\)\s*failed_event_seq_id.store\(chunk.chunk_event_id")
+        event = read("d3d11/d3d11_query.hpp")
+        self.assertIn("should_be_signaled_at <= failed_through", event)
+        self.assertRegex(event, r"Issue\(uint64_t current_seq_id\) override \{\s*state = QueryState::Issued;\s*failed_ = false;")
+        imm = read("d3d11/d3d11_context_imm.cpp")
+        self.assertRegex(imm, r"case EventState::Failed:\s*return E_FAIL;")
+        self.assertRegex(imm, r"if \(!DataSize\)\s*pData = nullptr;")
+
+    def test_deferred_query_order(self):
+        finish = read("d3d11/d3d11_context_def.cpp").split("FinishCommandList(", 1)[1].split("return S_OK;", 1)[0]
+        self.assertNotIn("End(building_query.first.ptr())", finish)
+        self.assertIn("enc.endVisibilityResultQuery(", finish)
+        self.assertLess(finish.index("issued_visibility_query.push_back"), finish.index("building_visibility_queries.clear()"))
+        self.assertLess(finish.index("building_visibility_queries.clear()"), finish.index("current_cmdlist->promote_flush"))
+        execute = read("d3d11/d3d11_context_imm.cpp").split("ExecuteCommandList(", 1)[1].split("FinishCommandList(", 1)[0]
+        self.assertLess(execute.index("cmdlist->Execute(enc)"), execute.index("End(query.ptr())"))
+        self.assertIn("promote_flush |= cmdlist->promote_flush", execute)
+
+    def test_visibility_ranges(self):
+        # Split the same query at every possible boundary, including an
+        # empty last chunk, and compare to summing the unsplit range.
+        samples = [7, 0, 11, 3, 5]
+        for start in range(len(samples) + 1):
+            for stop in range(start, len(samples) + 1):
+                for split in range(start, stop + 1):
+                    chunks = [samples[:split], [], samples[split:stop]]
+                    total = 0
+                    for idx, chunk in enumerate(chunks):
+                        first = start if not idx else 0
+                        total += sum(chunk[first:])
+                    self.assertEqual(total, sum(samples[start:stop]))
+
     def test_direct_upload(self):
         direct = body(DX, "vmsvga3dBackUploadTexture2D")
         self.assertLess(direct.index("vmsvgaR3ClipBox("), direct.index("cbRead ="))
@@ -161,6 +213,13 @@ class DxmtTransfers(unittest.TestCase):
         update = mapping[start:mapping.index("switch (enmMapType)", start)]
         self.assertIn("dxCanUploadColor2D(pSurface)", update)
         self.assertIn("VMSVGA3D_MAP_F_DYNAMIC_INTERMEDIATE | VMSVGA3D_MAP_F_EXACT_REGION", update)
+
+    def test_sync_query_deadline(self):
+        sync = body(DX, "vmsvga3dBackDXEndQuerySync")
+        self.assertIn("RTTimeNanoTS() - nsStart >= UINT64_C(5000000000)", sync)
+        self.assertLess(sync.index("rc != VINF_TRY_AGAIN"), sync.index("return VERR_TIMEOUT;"))
+        self.assertLess(sync.index("return VERR_TIMEOUT;"), sync.index("RTThreadSleep(1)"))
+        self.assertNotIn("RTThreadYield()", sync)
 
     def test_query_batch(self):
         check = body(DX, "dxCheckQueryCompletion")

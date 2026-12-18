@@ -96,6 +96,42 @@ class NineRendering(unittest.TestCase):
         self.assertRegex(body, r"if \(ret\)\s+\*result = \(uint64_t\)occResult.samplesRendered;")
         self.assertRegex(body, r"if \(ret\)\s+vresult->b = occResult.anySamplesRendered")
 
+    def test_fixed_function_alpha_sampler(self):
+        path = NINE / "nine_ff.c"
+        build = function(path, "nine_ff_build_ps")
+        select = function(path, "nine_ff_get_ps")
+        self.assertIn("nine_ff_stage_uses_texture(key, s)", build)
+        self.assertIn("nine_ff_stage_uses_texture(&key, s)", select)
+        needs = function(path, "nine_ff_stage_uses_texture")
+        for channel in ("color", "alpha"):
+            for arg in range(3):
+                self.assertIn(f"key->ts[s].{channel}arg{arg} == D3DTA_TEXTURE", needs)
+            for op in ("BLENDTEXTUREALPHA", "BLENDTEXTUREALPHAPM"):
+                self.assertIn(f"key->ts[s].{channel}op == D3DTOP_{op}", needs)
+        self.assertEqual(select.count("& D3DTA_SELECTMASK) == D3DTA_TEXTURE"), 3)
+        self.assertRegex(build, r"nine_ff_stage_uses_texture\(key, s\)\) \{\s*ps.s\[s\] = ureg_DECL_sampler"
+                                r"[^;]+;\s*ps.vT\[s\] = ureg_DECL_fs_input")
+
+    def test_fixed_function_creation_failure(self):
+        path = NINE / "nine_ff.c"
+        for stage, name, delete in (("vs", "Vertex", "vs"), ("ps", "Pixel", "fs")):
+            build = function(path, "nine_ff_build_" + stage)
+            select = function(path, "nine_ff_get_" + stage)
+            self.assertRegex(build, r"if \(!ureg\)\s*return NULL;")
+            self.assertIn(f"if (FAILED(Nine{name}Shader9_new(", select)
+            self.assertLess(select.index("if (!cso)"), select.index(f"Nine{name}Shader9_new("))
+            self.assertLess(select.index(f"delete_{delete}_state("), select.index("nine_ff_prune_"))
+        self.assertEqual(function(path, "nine_ff_update").count("if (!next)"), 2)
+        self.assertIn("if (!nine_ff_init(This))", (NINE / "device9.c").read_text(encoding="utf-8"))
+        state = (NINE / "nine_state.c").read_text(encoding="utf-8")
+        self.assertEqual(state.count("if (!nine_update_state(device))"), 3)
+
+    def test_missing_index_buffer(self):
+        state = (NINE / "nine_state.c").read_text(encoding="utf-8")
+        self.assertIn("!context->idxbuf || (context->index_size != 2 && context->index_size != 4)", state)
+        self.assertLess(state.index("if (!context->idxbuf ||"), state.index("context->index_offset / context->index_size"))
+        self.assertIn("(index_size != 2 && index_size != 4) || (!ibuf && !user_ibuf)", state)
+
     def test_constant_invalidation(self):
         header = (NINE / "nine_state.h").read_text(encoding="utf-8")
         bits = {key: int(value, 0) << int(shift) for key, value, shift in re.findall(

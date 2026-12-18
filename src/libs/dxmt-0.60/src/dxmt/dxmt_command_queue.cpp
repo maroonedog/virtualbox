@@ -186,7 +186,13 @@ CommandQueue::WaitForFinishThread() {
       chunk.attached_cmdbuf.waitUntilCompleted();
     }
     auto pool = WMT::MakeAutoreleasePool();
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+    const auto status = chunk.attached_cmdbuf.status();
+    const bool succeeded = status == WMTCommandBufferStatusCompleted;
+    if (!succeeded)
+      failed_event_seq_id.store(chunk.chunk_event_id, std::memory_order_release);
+    if (chunk.visibility_readback)
+      chunk.visibility_readback->complete(succeeded);
+    if (status == WMTCommandBufferStatusError) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {

@@ -141,6 +141,7 @@ private:
   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
   std::atomic_uint64_t ready_for_commit = 1;
   std::atomic_uint64_t chunk_ongoing = 0;
+  std::atomic_uint64_t failed_event_seq_id = 0;
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
@@ -205,6 +206,11 @@ public:
     return current_event_seq_id;
   };
 
+
+  uint64_t
+  FailedEventSeqId() const {
+    return failed_event_seq_id.load(std::memory_order_acquire);
+  }
 
   uint64_t
   SignaledEventSeqId() {

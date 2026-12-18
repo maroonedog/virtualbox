@@ -1248,7 +1248,7 @@ commit_ps(struct NineDevice9 *device)
     NINE_STATE_STENCIL_REF | \
     NINE_STATE_SAMPLE_MASK)
 
-static void
+static bool
 nine_update_state(struct NineDevice9 *device)
 {
     struct nine_context *context = &device->context;
@@ -1265,8 +1265,10 @@ nine_update_state(struct NineDevice9 *device)
      */
 
     /* ff_update may change VS/PS dirty bits */
-    if (unlikely(!context->programmable_vs || !context->ps))
-        nine_ff_update(device);
+    /* Keep dirty bits for retry. Never draw with a stale fixed-function
+     * shader when creating the requested variant failed. */
+    if (unlikely(!context->programmable_vs || !context->ps) && !nine_ff_update(device))
+        return false;
     group = context->changed.group;
 
     if (group & (NINE_STATE_SHADER_CHANGE_VS | NINE_STATE_SHADER_CHANGE_PS)) {
@@ -1354,6 +1356,7 @@ nine_update_state(struct NineDevice9 *device)
         (NINE_STATE_FF | NINE_STATE_VS_CONST | NINE_STATE_PS_CONST);
 
     DBG("finished\n");
+    return true;
 }
 
 #define RESZ_CODE 0x7fa05000
@@ -2481,7 +2484,8 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_primitive,
     if (context->vs && context->vs->swvp_only && !context->swvp)
         return;
 
-    nine_update_state(device);
+    if (!nine_update_state(device))
+        return;
 
     init_draw_info(&info, &draw, device, PrimitiveType, PrimitiveCount);
     info.index_size = 0;
@@ -2509,7 +2513,10 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive,
     if (context->vs && context->vs->swvp_only && !context->swvp)
         return;
 
-    nine_update_state(device);
+    if (!context->idxbuf || (context->index_size != 2 && context->index_size != 4))
+        return;
+    if (!nine_update_state(device))
+        return;
 
     init_draw_info(&info, &draw, device, PrimitiveType, PrimitiveCount);
     info.index_size = context->index_size;
@@ -2542,6 +2549,8 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf,
 
     if (context->vs && context->vs->swvp_only && !context->swvp)
         return;
+    if ((index_size != 2 && index_size != 4) || (!ibuf && !user_ibuf))
+        return;
 
 #ifdef VBOX_WITH_MESA3D_NINE_SVGA
     /* Install stream zero before building the vertex element map. Rebinding
@@ -2559,7 +2568,8 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf,
     }
 #endif
 
-    nine_update_state(device);
+    if (!nine_update_state(device))
+        return;
 
     init_draw_info(&info, &draw, device, PrimitiveType, PrimitiveCount);
     info.index_size = index_size;
@@ -3126,10 +3136,10 @@ nine_context_clear(struct NineDevice9 *device)
     }
 }
 
-void
+bool
 nine_context_update_state(struct NineDevice9 *device)
 {
-    nine_update_state(device);
+    return nine_update_state(device);
 }
 
 void

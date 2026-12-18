@@ -605,7 +605,11 @@ NineDevice9_ctor( struct NineDevice9 *This,
      * handle the conversion of integer constants */
     This->context.inline_constants &= This->driver_caps.vs_integer && This->driver_caps.ps_integer;
 
-    nine_ff_init(This); /* initialize fixed function code */
+    if (!nine_ff_init(This)) {
+        if (This->params.BehaviorFlags & D3DCREATE_FPU_PRESERVE)
+            nine_setup_set_fpu(fpu_cw);
+        return E_OUTOFMEMORY;
+    }
 
     NineDevice9_SetDefaultState(This, false);
 
@@ -623,13 +627,14 @@ NineDevice9_ctor( struct NineDevice9 *This,
                       pD3D9 parameter is treated, so, assume this is wrong and pD3D9 is right. */
     ID3DPresentGroup_Release(This->present);
 #endif
-    nine_context_update_state(This); /* Some drivers needs states to be initialized */
+    /* Some drivers require valid bound shaders during initialization. */
+    hr = nine_context_update_state(This) ? D3D_OK : D3DERR_DRIVERINTERNALERROR;
     nine_csmt_process(This);
 
     if (This->params.BehaviorFlags & D3DCREATE_FPU_PRESERVE)
         nine_setup_set_fpu(fpu_cw);
 
-    return D3D_OK;
+    return hr;
 }
 #undef GET_PCAP
 
