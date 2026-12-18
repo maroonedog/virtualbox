@@ -48,6 +48,22 @@ class PipelineArchiveChecks(unittest.TestCase):
         self.assertIn("@available(macOS 15.0, *)", mesh)
         self.assertIn("__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000", mesh)
 
+    def test_read_only_default_skips_checkpoints_and_shutdown_save(self):
+        opening = ARCHIVE.split("VBoxDxmtOpenArchive(obj_handle_t handle, int directory) {", 1)[1]
+        opening = opening.split("return cache;", 1)[0]
+        self.assertLess(opening.index("VBOX_DXMT_DISABLE_PIPELINE_CACHE"),
+                        opening.index("VBOX_DXMT_EXPERIMENTAL_PIPELINE_WRITES"))
+        self.assertRegex(opening, r'cache->lock_fd = -1;\s+const char \*writes = getenv\("VBOX_DXMT_EXPERIMENTAL_PIPELINE_WRITES"\);'
+                                  r'\s+if \(writes && strcmp\(writes, "1"\) == 0\)\s+cache->lock_fd = openat\(')
+        self.assertLess(opening.index("cache->readers = [archives copy]"),
+                        opening.index("if (cache->lock_fd >= 0 && target)"))
+        self.assertRegex(opening, r"if \(cache->lock_fd >= 0 && target\) \{[^}]*cache->queue = dispatch_queue_create")
+        self.assertEqual(opening.count("cache->queue ="), 1)
+        self.assertIn("if (!cache || !cache->queue || dispatch_semaphore_wait", ARCHIVE)
+        self.assertRegex(ARCHIVE, r"if \(cache->queue\) \{\s+dispatch_sync\(cache->queue,")
+        self.assertIn("if (!cache->queue || !cache->writer ||", ARCHIVE)
+        self.assertEqual(ARCHIVE.count("serializeToURL:temp error:&error"), 1)
+
     def test_bounded_serial_writer_and_shutdown(self):
         self.assertIn("LOCK_EX | LOCK_NB", ARCHIVE)
         self.assertIn("dispatch_semaphore_wait(cache->capacity, DISPATCH_TIME_NOW)", ARCHIVE)
@@ -76,11 +92,11 @@ class PipelineArchiveChecks(unittest.TestCase):
         self.assertIn("unlink(path)", save)
 
     def test_generation_model(self):
-        # A cold run writes only misses. A hit-only run must not evict anything.
+        # Read-only launches must neither create nor replace generations.
         count = int(re.search(r"VBoxArchiveSlots = (\d+)", ARCHIVE)[1])
         slots = [None] * count
 
-        def launch(now, requested, *, writable=True, publish=True):
+        def launch(now, requested, *, writable=False, publish=True):
             known = set().union(*(entry[1] for entry in slots if entry))
             misses = set(requested) - known
             if misses and writable and publish:
@@ -88,14 +104,16 @@ class PipelineArchiveChecks(unittest.TestCase):
                 slots[target] = (now, misses)
             return misses
 
-        self.assertEqual(launch(1, "ab"), set("ab"))
+        self.assertEqual(launch(0, "ab"), set("ab"))
+        self.assertFalse(any(slots))
+        self.assertEqual(launch(1, "ab", writable=True), set("ab"))
         self.assertFalse(launch(2, "ab"))
         snapshot = slots.copy()
-        launch(3, "c", writable=False)
-        launch(4, "d", publish=False)
+        self.assertEqual(launch(3, "ac"), {"c"})
+        launch(4, "d", writable=True, publish=False)
         self.assertEqual(slots, snapshot)
         for n in range(1, count + 1):
-            launch(4 + n, [n])
+            launch(4 + n, [n], writable=True)
         self.assertEqual(launch(10, "ab", writable=False), set("ab"))
         self.assertFalse(launch(11, range(1, count + 1)))
 

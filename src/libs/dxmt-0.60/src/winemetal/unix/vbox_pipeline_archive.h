@@ -19,6 +19,7 @@ obj_handle_t VBoxDxmtNewComputeState(void *archive, obj_handle_t device, obj_han
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -54,16 +55,22 @@ vboxValidArchive(const char *path, struct stat *st) {
  * with a same-directory rename and retain the previous one on any error. */
 static void
 vboxSaveArchive(VBoxDxmtArchive *cache) {
-  if (cache->added == cache->saved || cache->full)
+  if (!cache->queue || !cache->writer || cache->added == cache->saved || cache->full)
     return;
 
   NSURL *folder = [cache->output URLByDeletingLastPathComponent];
   NSString *name = [NSString stringWithFormat:@".pso-%@.metallib", [NSUUID UUID].UUIDString];
   NSURL *temp = [folder URLByAppendingPathComponent:name];
   const char *path = temp.fileSystemRepresentation;
+  const char *destination = cache->output.fileSystemRepresentation;
+  if (!path || !destination) {
+    cache->full = YES;
+    return;
+  }
+  NSError *error = nil;
   struct stat st;
-  if ([cache->writer serializeToURL:temp error:NULL] && chmod(path, 0600) == 0 &&
-      vboxValidArchive(path, &st) && rename(path, cache->output.fileSystemRepresentation) == 0) {
+  if ([cache->writer serializeToURL:temp error:&error] && chmod(path, 0600) == 0 &&
+      vboxValidArchive(path, &st) && rename(path, destination) == 0) {
     cache->saved = cache->added;
   } else {
     unlink(path);
@@ -87,8 +94,14 @@ VBoxDxmtOpenArchive(obj_handle_t handle, int directory) {
     NSURL *target = nil;
     time_t oldest = 0;
 
-    /* Contending VM processes can use the immutable archives immediately. */
-    cache->lock_fd = openat(directory, "pipeline.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    /* On Apple silicon, Metal's airntSerializeToURL:options:error: can
+     * fault inside the VM process before returning an NSError. Keep existing
+     * archives readable but do not create a writer queue by default. This
+     * covers both asynchronous checkpoints and the final save on close. */
+    cache->lock_fd = -1;
+    const char *writes = getenv("VBOX_DXMT_EXPERIMENTAL_PIPELINE_WRITES");
+    if (writes && strcmp(writes, "1") == 0)
+      cache->lock_fd = openat(directory, "pipeline.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
     struct stat lock_stat;
     if (cache->lock_fd >= 0 &&
         (fstat(cache->lock_fd, &lock_stat) || !S_ISREG(lock_stat.st_mode) ||
@@ -105,7 +118,8 @@ VBoxDxmtOpenArchive(obj_handle_t handle, int directory) {
       if (vboxValidArchive(url.fileSystemRepresentation, &st)) {
         MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
         desc.url = url;
-        reader = [device newBinaryArchiveWithDescriptor:desc error:NULL];
+        NSError *error = nil;
+        reader = [device newBinaryArchiveWithDescriptor:desc error:&error];
         [desc release];
       }
       if (reader) {
@@ -121,7 +135,7 @@ VBoxDxmtOpenArchive(obj_handle_t handle, int directory) {
       }
     }
     cache->readers = [archives copy];
-    if (cache->lock_fd >= 0) {
+    if (cache->lock_fd >= 0 && target) {
       cache->output = [target retain];
       cache->queue = dispatch_queue_create("org.virtualbox.dxmt.archive",
           dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
@@ -165,22 +179,23 @@ vboxRecordPipeline(VBoxDxmtArchive *cache, id<MTLDevice> device,
   dispatch_async(cache->queue, ^{
     @autoreleasepool {
       if (!cache->full && cache->added < VBoxArchiveMaxEntries) {
+        NSError *error = nil;
         if (!cache->writer) {
           MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
-          cache->writer = [device newBinaryArchiveWithDescriptor:desc error:NULL];
+          cache->writer = [device newBinaryArchiveWithDescriptor:desc error:&error];
           [desc release];
           if (!cache->writer)
             cache->full = YES;
         }
         BOOL added = NO;
         if (render)
-          added = [cache->writer addRenderPipelineFunctionsWithDescriptor:render error:NULL];
+          added = [cache->writer addRenderPipelineFunctionsWithDescriptor:render error:&error];
         else if (compute)
-          added = [cache->writer addComputePipelineFunctionsWithDescriptor:compute error:NULL];
+          added = [cache->writer addComputePipelineFunctionsWithDescriptor:compute error:&error];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         else if (mesh) {
           if (@available(macOS 15.0, *))
-            added = [cache->writer addMeshRenderPipelineFunctionsWithDescriptor:mesh error:NULL];
+            added = [cache->writer addMeshRenderPipelineFunctionsWithDescriptor:mesh error:&error];
         }
 #endif
         if (added) {

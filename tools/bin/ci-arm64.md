@@ -15,6 +15,22 @@ A `components-only` artifact is for diagnosis after a failed build.
   Windows job before test signing. Catalog generation, test signing and
   assembling a Guest Additions ISO are separate from this workflow.
 
+## DXMT pipeline archives
+
+Build `4f3c05f` can crash in Metal while saving a pipeline archive. For
+that build, shut down the VM, then start it from Terminal with the following
+temporary override. Replace the app path and VM name as needed.
+
+```sh
+VBOX_DXMT_DISABLE_PIPELINE_CACHE=1 "/Applications/VirtualBox_edit.app/Contents/Resources/VirtualBoxVM.app/Contents/MacOS/VirtualBoxVM" --startvm "VM name"
+```
+
+With the fix, existing Metal pipeline archives are read-only by default.
+Misses compile normally. The independent shader library cache is unchanged.
+Only for investigating the Metal crash in a disposable VM,
+`VBOX_DXMT_EXPERIMENTAL_PIPELINE_WRITES=1` opts into writing archives and
+can cause the VM process to crash. The disable switch takes precedence.
+
 For DXMT cache checks, use the same VM, GPU, binaries and workload across
 two launches. Compare cold and warm runs separately. Mesh archive hits are
 only expected for workloads that exercise the geometry or tessellation paths
