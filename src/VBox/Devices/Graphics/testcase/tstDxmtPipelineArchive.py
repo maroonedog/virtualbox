@@ -25,14 +25,17 @@ class PipelineArchiveChecks(unittest.TestCase):
         self.assertIn("NewRenderState(info, err)", pipeline)
         self.assertIn("NewComputeState(cs.Function, err)", pipeline)
         self.assertIn("NewRenderState(info, err)", tess)
-        self.assertIn("newRenderPipelineState(info_mesh, err)", tess)
+        self.assertIn("NewMeshState(info_mesh, err)", tess)
+        self.assertIn("NewMeshState(info, err)", read("d3d11/d3d11_pipeline_gs.cpp"))
+        self.assertIn("return device.newRenderPipelineState(info, error);", DEVICE.split("::NewMeshState(", 1)[1])
         self.assertIn("VBOX_DXMT_DISABLE_PIPELINE_CACHE", ARCHIVE)
         self.assertIn("return device.newRenderPipelineState(info, error);", DEVICE)
         self.assertIn("return device.newComputePipelineState(function, error);", DEVICE)
 
     def test_hits_and_clean_miss_retry(self):
-        render, compute = ARCHIVE.split("vboxNewRenderState(", 1)[1].split("VBoxDxmtNewComputeState(", 1)
-        for path in (render, compute):
+        render, rest = ARCHIVE.split("vboxNewRenderState(", 1)[1].split("vboxNewMeshState(", 1)
+        mesh, compute = rest.split("VBoxDxmtNewComputeState(", 1)
+        for path in (render, mesh, compute):
             self.assertLess(path.index("descriptor.binaryArchives = cache->readers"),
                             path.index("MTLPipelineOptionFailOnBinaryArchiveMiss"))
             self.assertLess(path.index("MTLPipelineOptionFailOnBinaryArchiveMiss"),
@@ -41,12 +44,15 @@ class PipelineArchiveChecks(unittest.TestCase):
             self.assertRegex(path, r"if \(state\)\s+vboxRecordPipeline")
         self.assertLess(render.index("return hit;"), render.index("error:error]"))
         self.assertLess(compute.index("if (!state)"), compute.index("options:MTLPipelineOptionNone"))
+        self.assertLess(mesh.index("return hit;"), mesh.index("options:MTLPipelineOptionNone"))
+        self.assertIn("@available(macOS 15.0, *)", mesh)
+        self.assertIn("__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000", mesh)
 
     def test_bounded_serial_writer_and_shutdown(self):
         self.assertIn("LOCK_EX | LOCK_NB", ARCHIVE)
         self.assertIn("dispatch_semaphore_wait(cache->capacity, DISPATCH_TIME_NOW)", ARCHIVE)
         record = ARCHIVE.split("vboxRecordPipeline(", 1)[1]
-        for kind in ("Render", "Compute"):
+        for kind in ("Render", "Compute", "MeshRender"):
             self.assertLess(record.index("dispatch_async("), record.index(f"add{kind}PipelineFunctions"))
         close = ARCHIVE.split("VBoxDxmtCloseArchive(void *opaque)", 1)[1].split("free(cache)", 1)[0]
         self.assertLess(close.index("dispatch_sync("), close.index("vboxSaveArchive("))

@@ -7,6 +7,7 @@
 #include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
 #include "util_hash.hpp"
+#include <unordered_map>
 
 struct MTL_GRAPHICS_PIPELINE_DESC {
   ManagedShader VertexShader;
@@ -44,9 +45,6 @@ struct MTL_COMPILED_COMPUTE_PIPELINE {
 struct MTL_COMPILED_TESSELLATION_PIPELINE {
   WMT::RenderPipelineState MeshPipelineState;
   WMT::RenderPipelineState RasterizationPipelineState;
-  uint32_t NumControlPointOutputElement;
-  uint32_t NumPatchConstantOutputScalar;
-  uint32_t ThreadsPerPatch;
 };
 
 DEFINE_COM_INTERFACE("7ee15804-8604-41fc-ad0c-4ecf97e2e6fe",
@@ -190,9 +188,12 @@ Com<IMTLCompiledGraphicsPipeline> CreateGraphicsPipeline(
 Com<IMTLCompiledComputePipeline>
 CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader);
 
+// Owned by PipelineCache and accessed under its tessellation lock.
+using TessellationMeshCache = std::unordered_map<CompiledShader *, Com<IMTLCompiledGraphicsPipeline>>;
+
 Com<IMTLCompiledTessellationPipeline>
-CreateTessellationPipeline(MTLD3D11Device *pDevice,
-                           MTL_GRAPHICS_PIPELINE_DESC *pDesc);
+CreateTessellationPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                           TessellationMeshCache &meshes);
 
 Com<IMTLCompiledGeometryPipeline>
 CreateGeometryPipeline(MTLD3D11Device *pDevice,

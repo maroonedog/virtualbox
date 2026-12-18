@@ -552,10 +552,8 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLDevice_newMeshRenderPipelineState(void *obj) {
-  struct unixcall_mtldevice_newmeshrenderpso *params = obj;
-  const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
+static MTLMeshRenderPipelineDescriptor *
+newMeshDescriptor(const struct WMTMeshRenderPipelineInfo *info) {
   MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
 
   for (unsigned i = 0; i < 8; i++) {
@@ -600,14 +598,40 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
   descriptor.meshFunction = (id<MTLFunction>)info->mesh_function;
   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
   descriptor.payloadMemoryLength = info->payload_memory_length;
+  return descriptor;
+}
 
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+obj_handle_t
+VBoxDxmtNewMeshState(void *archive, obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info,
+                     obj_handle_t *error, int *archive_hit) {
+  @autoreleasepool {
+    MTLMeshRenderPipelineDescriptor *descriptor = newMeshDescriptor(info);
+    NSError *err = nil;
+    id<MTLRenderPipelineState> state = vboxNewMeshState(archive, (id<MTLDevice>)device, descriptor, &err, archive_hit);
+    [descriptor release];
+    *error = (obj_handle_t)[err retain];
+    return (obj_handle_t)state;
+  }
+}
+#endif
+
+static NTSTATUS
+_MTLDevice_newMeshRenderPipelineState(void *obj) {
+  struct unixcall_mtldevice_newmeshrenderpso *params = obj;
+  MTLMeshRenderPipelineDescriptor *descriptor = newMeshDescriptor(params->info.ptr);
   NSError *err = NULL;
   params->ret_pso =
       (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
                                                                                     options:MTLPipelineOptionNone
                                                                                  reflection:nil
                                                                                       error:&err];
+#ifdef DXMT_NATIVE
+  /* Match the owning WMT::Reference used with or without the archive. */
+  params->ret_error = (obj_handle_t)[err retain];
+#else
   params->ret_error = (obj_handle_t)err;
+#endif
   [descriptor release];
   return STATUS_SUCCESS;
 }
@@ -777,6 +801,9 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  // A failed pipeline invalidates only its draws. Preserve resources, state
+  // changes, barriers and fences, including across merged render passes.
+  BOOL pipelineFailed = NO;
   while (next) {
     switch ((enum WMTRenderCommandType)next->type) {
     default:
@@ -862,7 +889,9 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
-      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      pipelineFailed = !body->pso;
+      if (!pipelineFailed)
+        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
       break;
     }
     case WMTRenderCommandSetDSSO: {
@@ -883,6 +912,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDraw: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_draw *body = (struct wmtcmd_render_draw *)next;
       [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
                   vertexStart:body->vertex_start
@@ -892,6 +923,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawIndexed: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_draw_indexed *body = (struct wmtcmd_render_draw_indexed *)next;
       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                           indexCount:body->index_count
@@ -904,6 +937,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawIndirect: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_draw_indirect *body = (struct wmtcmd_render_draw_indirect *)next;
       [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
                 indirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
@@ -911,6 +946,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawIndexedIndirect: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_draw_indexed_indirect *body = (struct wmtcmd_render_draw_indexed_indirect *)next;
       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                            indexType:(MTLIndexType)body->index_type
@@ -921,6 +958,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawMeshThreadgroups: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_draw_meshthreadgroups *body = (struct wmtcmd_render_draw_meshthreadgroups *)next;
       [encoder drawMeshThreadgroups:MTLSizeMake(
                                         body->threadgroup_per_grid.width, body->threadgroup_per_grid.height,
@@ -937,6 +976,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawMeshThreadgroupsIndirect: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_draw_meshthreadgroups_indirect *body =
           (struct wmtcmd_render_draw_meshthreadgroups_indirect *)next;
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
@@ -961,6 +1002,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTTessellationDraw: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_dxmt_tess_draw *body = (struct wmtcmd_render_dxmt_tess_draw *)next;
       [encoder setVertexBufferOffset:body->draw_arguments_offset atIndex:23];
       [encoder setVertexBuffer:(id<MTLBuffer>)body->control_point_buffer
@@ -985,6 +1028,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTTessellationMeshDispatchIndexed: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_dxmt_tess_mesh_dispatch_indexed *body =
           (struct wmtcmd_render_dxmt_tess_mesh_dispatch_indexed *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer offset:body->index_buffer_offset atIndex:20];
@@ -1004,6 +1049,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTTessellationMeshDispatch: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_dxmt_tess_mesh_dispatch *body = (struct wmtcmd_render_dxmt_tess_mesh_dispatch *)next;
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:21];
       [encoder setMeshBuffer:(id<MTLBuffer>)body->control_point_buffer
@@ -1021,6 +1068,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTGeometryDraw: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_dxmt_geometry_draw *body = (struct wmtcmd_render_dxmt_geometry_draw *)next;
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:21];
       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
@@ -1029,6 +1078,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTGeometryDrawIndexed: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_dxmt_geometry_draw_indexed *body = (struct wmtcmd_render_dxmt_geometry_draw_indexed *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer offset:body->index_buffer_offset atIndex:20];
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:21];
@@ -1038,6 +1089,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTGeometryDrawIndirect: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_dxmt_geometry_draw_indirect *body = (struct wmtcmd_render_dxmt_geometry_draw_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer offset:body->indirect_args_offset atIndex:21];
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
@@ -1048,6 +1101,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTGeometryDrawIndexedIndirect: {
+      if (pipelineFailed)
+        break;
       struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *body =
           (struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer offset:body->index_buffer_offset atIndex:20];

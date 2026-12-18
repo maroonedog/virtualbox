@@ -1237,6 +1237,8 @@ public:
   Draw(UINT VertexCount, UINT StartVertexLocation) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    if (!VertexCount)
+      return;
     WMTPrimitiveType Primitive;
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
@@ -1309,6 +1311,8 @@ public:
       override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    if (!VertexCountPerInstance || !InstanceCount)
+      return;
     WMTPrimitiveType Primitive;
     uint32_t ControlPointCount;
     if (!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
@@ -1345,7 +1349,7 @@ public:
   ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (!IndexCountPerInstance)
+    if (!IndexCountPerInstance || !InstanceCount)
       return;
     WMTPrimitiveType Primitive;
     uint32_t ControlPointCount;
@@ -1392,7 +1396,9 @@ public:
       UINT NumControlPoint, UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
       UINT StartInstanceLocation
   ) {
-    assert(NumControlPoint);
+    // Ignore incomplete patches before computing (patch count - 1).
+    if (!NumControlPoint || VertexCountPerInstance < NumControlPoint || !InstanceCount)
+      return;
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 4);
     EmitOP([=](ArgumentEncodingContext &enc) {
       DXMT_DRAW_ARGUMENTS *draw_arugment = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
@@ -1448,7 +1454,9 @@ public:
       UINT NumControlPoint, UINT IndexCountPerInstance, UINT StartIndexLocation, INT BaseVertexLocation,
       UINT InstanceCount, UINT BaseInstance
   ) {
-    assert(NumControlPoint);
+    // Ignore incomplete patches before computing (patch count - 1).
+    if (!NumControlPoint || IndexCountPerInstance < NumControlPoint || !InstanceCount)
+      return;
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 4);
     EmitOP([=](ArgumentEncodingContext &enc) {
@@ -4209,7 +4217,11 @@ public:
     if (!HS) {
       return DrawCallStatus::Invalid;
     }
-    switch (HS->reflection().Tessellator.OutputPrimitive) {
+    // These values are known at DXBC parse time, before either PSO is ready.
+    const auto &reflection = HS->reflection();
+    if (!reflection.ThreadsPerPatch || reflection.ThreadsPerPatch > 32)
+      return DrawCallStatus::Invalid;
+    switch (reflection.Tessellator.OutputPrimitive) {
     case MTL_TESSELLATOR_OUTPUT_LINE:
       EmitST([](ArgumentEncodingContext &enc) {
         enc.setCompatibilityFlag(FeatureCompatibility::UnsupportedTessellationOutputPrimitive);
@@ -4245,22 +4257,33 @@ public:
 
     device->CreateTessellationPipeline(&pipelineDesc, &pipeline);
 
-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
+    EmitST([pso = std::move(pipeline), elements = reflection.NumOutputElement,
+            scalars = reflection.NumPatchConstantOutputScalar, threads = reflection.ThreadsPerPatch](
+               ArgumentEncodingContext &enc) {
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_tessellation = 1;
-      MTL_COMPILED_TESSELLATION_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
-      enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
-      enc.tess_num_output_patch_constant_scalar = GraphicsPipeline.NumPatchConstantOutputScalar;
-      enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
-      if (!(GraphicsPipeline.MeshPipelineState && GraphicsPipeline.RasterizationPipelineState))
-        return;
-      auto &cmd_pretess = enc.encodePreTessRenderCommand<wmtcmd_render_setpso>();
-      cmd_pretess.type = WMTRenderCommandSetPSO;
-      cmd_pretess.pso = GraphicsPipeline.MeshPipelineState;
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-      cmd.type = WMTRenderCommandSetPSO;
-      cmd.pso = GraphicsPipeline.RasterizationPipelineState;
+      enc.tess_num_output_control_point_element = elements;
+      enc.tess_num_output_patch_constant_scalar = scalars;
+      enc.tess_threads_per_patch = threads;
+
+      // Preserve both command positions across pass merging. Publish neither
+      // PSO if either half failed, and retain the pair until the pass flushes.
+      auto &mesh = enc.encodePreTessRenderCommand<wmtcmd_render_setpso>();
+      auto &raster = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+      mesh.type = raster.type = WMTRenderCommandSetPSO;
+      mesh.pso = raster.pso = 0;
+      auto resolve = [mesh_cmd = &mesh, raster_cmd = &raster](IMTLCompiledTessellationPipeline *pipeline) {
+        MTL_COMPILED_TESSELLATION_PIPELINE result{};
+        pipeline->GetPipeline(&result);
+        if (result.MeshPipelineState && result.RasterizationPipelineState) {
+          mesh_cmd->pso = result.MeshPipelineState;
+          raster_cmd->pso = result.RasterizationPipelineState;
+        }
+      };
+      if (pso->IsReady())
+        resolve(pso.ptr());
+      else
+        render_encoder->pending_pipelines.emplace_back([pso, resolve] { resolve(pso.ptr()); });
     });
 
     cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
@@ -4319,24 +4342,22 @@ public:
   Assume we have all things needed to build PSO
   If the current encoder is not a render encoder, switch to it.
   */
-  // Ordinary and geometry draws don't need the compiled PSO to encode
-  // arguments. Tessellation still needs its patch metadata immediately.
+  // Ordinary and geometry draws need a single pipeline command.
   template <typename Pipeline>
   static void
   EncodeRenderPipeline(ArgumentEncodingContext &enc, const Com<Pipeline> &pso) {
     auto resolve = [](Pipeline *pipeline, wmtcmd_render_setpso &cmd) {
       MTL_COMPILED_GRAPHICS_PIPELINE result{};
       pipeline->GetPipeline(&result);
-      if (result.PipelineState) {
+      if (result.PipelineState)
         cmd.pso = result.PipelineState;
-        cmd.type = WMTRenderCommandSetPSO;
-      }
     };
 
-    // Reserve the original position, including on failure (a no-op). Commands
-    // live in the encoding heap until flush, even when passes are merged.
+    // A null PSO tells the encoder to skip draws until the next valid bind.
+    // A no-op would leave the previous pipeline active after a compile failure.
     auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-    cmd.type = WMTRenderCommandNop;
+    cmd.type = WMTRenderCommandSetPSO;
+    cmd.pso = 0;
     if (pso->IsReady()) {
       resolve(pso.ptr(), cmd);
     } else {

@@ -49,6 +49,8 @@ public:
 #endif
   WMT::Reference<WMT::RenderPipelineState>
   NewRenderState(const WMTRenderPipelineInfo &info, WMT::Error &error);
+  WMT::Reference<WMT::RenderPipelineState>
+  NewMeshState(const WMTMeshRenderPipelineInfo &info, WMT::Error &error);
   WMT::Reference<WMT::ComputePipelineState>
   NewComputeState(const WMT::Function &function, WMT::Error &error);
 

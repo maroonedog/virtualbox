@@ -9,6 +9,8 @@ void *VBoxDxmtOpenArchive(obj_handle_t device, int directory);
 void VBoxDxmtCloseArchive(void *archive);
 obj_handle_t VBoxDxmtNewRenderState(void *archive, obj_handle_t device, const struct WMTRenderPipelineInfo *info,
                                     obj_handle_t *error, int *archive_hit);
+obj_handle_t VBoxDxmtNewMeshState(void *archive, obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info,
+                                  obj_handle_t *error, int *archive_hit);
 obj_handle_t VBoxDxmtNewComputeState(void *archive, obj_handle_t device, obj_handle_t function, obj_handle_t *error, int *archive_hit);
 #ifdef __cplusplus
 }
@@ -154,7 +156,8 @@ VBoxDxmtCloseArchive(void *opaque) {
 
 static void
 vboxRecordPipeline(VBoxDxmtArchive *cache, id<MTLDevice> device,
-                   MTLRenderPipelineDescriptor *render, MTLComputePipelineDescriptor *compute) {
+                   MTLRenderPipelineDescriptor *render, MTLComputePipelineDescriptor *compute,
+                   MTLMeshRenderPipelineDescriptor *mesh) {
   if (!cache || !cache->queue || dispatch_semaphore_wait(cache->capacity, DISPATCH_TIME_NOW))
     return;
   /* dispatch_async copies this block and retains the finalized descriptors.
@@ -169,8 +172,17 @@ vboxRecordPipeline(VBoxDxmtArchive *cache, id<MTLDevice> device,
           if (!cache->writer)
             cache->full = YES;
         }
-        BOOL added = render ? [cache->writer addRenderPipelineFunctionsWithDescriptor:render error:NULL]
-                            : [cache->writer addComputePipelineFunctionsWithDescriptor:compute error:NULL];
+        BOOL added = NO;
+        if (render)
+          added = [cache->writer addRenderPipelineFunctionsWithDescriptor:render error:NULL];
+        else if (compute)
+          added = [cache->writer addComputePipelineFunctionsWithDescriptor:compute error:NULL];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        else if (mesh) {
+          if (@available(macOS 15.0, *))
+            added = [cache->writer addMeshRenderPipelineFunctionsWithDescriptor:mesh error:NULL];
+        }
+#endif
         if (added) {
           ++cache->added;
           /* Checkpoint geometrically to avoid repeatedly writing a growing file. */
@@ -200,7 +212,38 @@ vboxNewRenderState(VBoxDxmtArchive *cache, id<MTLDevice> device,
   }
   id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:descriptor error:error];
   if (state)
-    vboxRecordPipeline(cache, device, descriptor, nil);
+    vboxRecordPipeline(cache, device, descriptor, nil, nil);
+  return state;
+}
+
+static id<MTLRenderPipelineState>
+vboxNewMeshState(VBoxDxmtArchive *cache, id<MTLDevice> device,
+                 MTLMeshRenderPipelineDescriptor *descriptor, NSError **error, int *archive_hit) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+  if (@available(macOS 15.0, *)) {
+    if (cache && cache->readers.count) {
+      descriptor.binaryArchives = cache->readers;
+      id<MTLRenderPipelineState> hit =
+          [device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                  options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                               reflection:NULL error:NULL];
+      descriptor.binaryArchives = nil;
+      if (hit) {
+        *archive_hit = 1;
+        return hit;
+      }
+    }
+  }
+#endif
+  id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                                              options:MTLPipelineOptionNone
+                                                                           reflection:NULL error:error];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+  if (@available(macOS 15.0, *)) {
+    if (state)
+      vboxRecordPipeline(cache, device, nil, nil, descriptor);
+  }
+#endif
   return state;
 }
 
@@ -226,7 +269,7 @@ VBoxDxmtNewComputeState(void *opaque, obj_handle_t handle, obj_handle_t function
                                                    options:MTLPipelineOptionNone
                                                 reflection:NULL error:&err];
       if (state)
-        vboxRecordPipeline(cache, device, nil, descriptor);
+        vboxRecordPipeline(cache, device, nil, descriptor, nil);
     }
     [descriptor release];
     *error = (obj_handle_t)[err retain];

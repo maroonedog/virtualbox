@@ -1,6 +1,7 @@
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "Metal.hpp"
 #include "airconv_public.h"
+#include "com/com_object.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
@@ -8,11 +9,80 @@
 
 namespace dxmt {
 
+class TessellationMeshTask final : public ComObject<IMTLCompiledGraphicsPipeline> {
+public:
+  TessellationMeshTask(MTLD3D11Device *device, Com<CompiledShader> vertex, Com<CompiledShader> hull)
+      : device_(device), vertex_(std::move(vertex)), hull_(std::move(hull)) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **out) override {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IMTLThreadpoolWork) ||
+        riid == __uuidof(IMTLCompiledGraphicsPipeline)) {
+      *out = ref(this);
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+
+  void SubmitWork() override { device_->SubmitThreadgroupWork(this); }
+  bool IsReady() override { return ready_.load(std::memory_order_acquire); }
+  bool GetIsDone() override { return IsReady(); }
+  void SetIsDone(bool state) override {
+    ready_.store(state, std::memory_order_release);
+    ready_.notify_all();
+  }
+
+  void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *result) override {
+    ready_.wait(false, std::memory_order_acquire);
+    *result = {state_mesh_};
+  }
+
+  IMTLThreadpoolWork *RunThreadpoolWork() override {
+    MTL_COMPILED_SHADER vs, hs;
+    if (!vertex_->GetShader(&vs))
+      return vertex_.ptr();
+    if (!hull_->GetShader(&hs))
+      return hull_.ptr();
+    if (!vs.Function || !hs.Function) {
+      ERR("Cannot create a tessellation mesh pipeline with a failed shader");
+      return this;
+    }
+    WMT::Reference<WMT::Error> err;
+    WMTMeshRenderPipelineInfo info_mesh;
+    WMT::InitializeMeshRenderPipelineInfo(info_mesh);
+
+    info_mesh.object_function = vs.Function;
+    info_mesh.mesh_function = hs.Function;
+    info_mesh.rasterization_enabled = false;
+    info_mesh.payload_memory_length = 16256;
+
+    info_mesh.immutable_object_buffers = (1 << 16) | (1 << 21) | (1 << 29) | (1 << 30);
+    info_mesh.immutable_mesh_buffers = (1 << 29) | (1 << 30);
+
+    state_mesh_ = device_->NewMeshState(info_mesh, err);
+
+    if (state_mesh_ == nullptr) {
+      ERR("Failed to create tessellation mesh PSO: ", err.description().getUTF8String());
+      return this;
+    }
+
+    return this;
+  }
+
+private:
+  MTLD3D11Device *device_;
+  Com<CompiledShader> vertex_, hull_;
+  WMT::Reference<WMT::RenderPipelineState> state_mesh_;
+  std::atomic_bool ready_{false};
+};
+
 class MTLCompiledTessellationPipeline
     : public ComObject<IMTLCompiledTessellationPipeline> {
 public:
   MTLCompiledTessellationPipeline(MTLD3D11Device *pDevice,
-                                  const MTL_GRAPHICS_PIPELINE_DESC *pDesc)
+                                  const MTL_GRAPHICS_PIPELINE_DESC *pDesc, TessellationMeshCache &meshes)
       : ComObject<IMTLCompiledTessellationPipeline>(),
         num_rtvs(pDesc->NumColorAttachments),
         depth_stencil_format(pDesc->DepthStencilFormat),
@@ -25,12 +95,18 @@ public:
       rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
       unorm_output_reg_mask |= (uint32_t(IsUnorm8RenderTargetFormat(pDesc->ColorAttachmentFormats[i])) << i);
     }
-    VertexShader =
-        pDesc->VertexShader->get_shader(ShaderVariantTessellationVertex{
-            (uint64_t)pDesc->InputLayout, pDesc->HullShader,
-            pDesc->IndexBufferFormat});
-    HullShader = pDesc->HullShader->get_shader(
-        ShaderVariantTessellationHull{pDesc->VertexShader});
+    // The vertex variant already identifies VS, HS, layout and index format.
+    // The hull variant depends only on the same VS/HS pair. Neither mesh
+    // function uses the domain/pixel shaders or any raster attachment state.
+    auto vertex = pDesc->VertexShader->get_shader(ShaderVariantTessellationVertex{
+        (uint64_t)pDesc->InputLayout, pDesc->HullShader, pDesc->IndexBufferFormat});
+    auto [it, inserted] = meshes.try_emplace(vertex.ptr());
+    if (inserted) {
+      auto hull = pDesc->HullShader->get_shader(ShaderVariantTessellationHull{pDesc->VertexShader});
+      it->second = new TessellationMeshTask(pDevice, std::move(vertex), std::move(hull));
+      it->second->SubmitWork();
+    }
+    mesh_ = it->second;
     DomainShader =
         pDesc->DomainShader->get_shader(ShaderVariantTessellationDomain{
             pDesc->HullShader, pDesc->GSPassthrough, !pDesc->RasterizationEnabled});
@@ -52,7 +128,7 @@ public:
     *ppvObject = nullptr;
 
     if (riid == __uuidof(IUnknown) || riid == __uuidof(IMTLThreadpoolWork) ||
-        riid == __uuidof(IMTLCompiledGraphicsPipeline)) {
+        riid == __uuidof(IMTLCompiledTessellationPipeline)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -64,50 +140,26 @@ public:
 
   void GetPipeline(MTL_COMPILED_TESSELLATION_PIPELINE *pPipeline) final {
     ready_.wait(false, std::memory_order_acquire);
-    *pPipeline = {state_mesh_,
-                  state_rasterization_,
-                  hull_reflection.NumOutputElement,
-                  hull_reflection.NumPatchConstantOutputScalar,
-                  hull_reflection.ThreadsPerPatch};
+    MTL_COMPILED_GRAPHICS_PIPELINE mesh{};
+    if (state_rasterization_)
+      mesh_->GetPipeline(&mesh);
+    *pPipeline = {mesh.PipelineState, state_rasterization_};
   }
 
   IMTLThreadpoolWork *RunThreadpoolWork() {
-
+    // On resumption after a mesh dependency, the raster PSO is already built.
+    if (state_rasterization_)
+      return this;
     WMT::Reference<WMT::Error> err;
-    MTL_COMPILED_SHADER vs, hs, ds, ps;
-
-    if (!VertexShader->GetShader(&vs)) {
-      return VertexShader.ptr();
-    }
-    if (!HullShader->GetShader(&hs)) {
-      return HullShader.ptr();
-    }
+    MTL_COMPILED_SHADER ds, ps;
     if (!DomainShader->GetShader(&ds)) {
       return DomainShader.ptr();
     }
     if (PixelShader && !PixelShader->GetShader(&ps)) {
       return PixelShader.ptr();
     }
-    if (!vs.Function || !hs.Function || !ds.Function || (PixelShader && !ps.Function)) {
+    if (!ds.Function || (PixelShader && !ps.Function)) {
       ERR("Cannot create a render pipeline with a failed shader");
-      return this;
-    }
-
-    WMTMeshRenderPipelineInfo info_mesh;
-    WMT::InitializeMeshRenderPipelineInfo(info_mesh);
-
-    info_mesh.object_function = vs.Function;
-    info_mesh.mesh_function = hs.Function;
-    info_mesh.rasterization_enabled = false;
-    info_mesh.payload_memory_length = 16256;
-
-    info_mesh.immutable_object_buffers = (1 << 16) | (1 << 21) | (1 << 29) | (1 << 30);
-    info_mesh.immutable_mesh_buffers = (1 << 29) | (1 << 30);
-
-    state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info_mesh, err);
-
-    if (state_mesh_ == nullptr) {
-      ERR("Failed to create tessellation mesh PSO: ", err.description().getUTF8String());
       return this;
     }
 
@@ -118,7 +170,7 @@ public:
     if (PixelShader) {
       info.fragment_function = ps.Function;
     }
-   info.rasterization_enabled = RasterizationEnabled;
+    info.rasterization_enabled = RasterizationEnabled;
 
     uint32_t max_tess_factor = hull_reflection.Tessellator.MaxFactor;
     max_tess_factor = std::max(1u, std::min(64u, max_tess_factor));
@@ -185,7 +237,11 @@ public:
     state_rasterization_ = device_->NewRenderState(info, err);
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ", err.description().getUTF8String());
+      return this;
     }
+    // Register a dependency rather than blocking a compilation worker.
+    if (!mesh_->IsReady())
+      return mesh_.ptr();
 
     return this;
   }
@@ -203,26 +259,24 @@ private:
   WMTPixelFormat depth_stencil_format;
   WMTPrimitiveTopologyClass topology_class;
   MTLD3D11Device *device_;
-  std::atomic_bool ready_;
+  std::atomic_bool ready_{false};
   IMTLD3D11BlendState *pBlendState;
-  WMT::Reference<WMT::RenderPipelineState> state_mesh_;
+  Com<IMTLCompiledGraphicsPipeline> mesh_;
   WMT::Reference<WMT::RenderPipelineState> state_rasterization_;
   bool RasterizationEnabled;
   UINT SampleCount;
 
   MTL_SHADER_REFLECTION hull_reflection;
 
-  Com<CompiledShader> VertexShader;
   Com<CompiledShader> PixelShader;
-  Com<CompiledShader> HullShader;
   Com<CompiledShader> DomainShader;
 };
 
 Com<IMTLCompiledTessellationPipeline>
-CreateTessellationPipeline(MTLD3D11Device *pDevice,
-                           MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
+CreateTessellationPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                           TessellationMeshCache &meshes) {
   Com<IMTLCompiledTessellationPipeline> pipeline =
-      new MTLCompiledTessellationPipeline(pDevice, pDesc);
+      new MTLCompiledTessellationPipeline(pDevice, pDesc, meshes);
   pipeline->SubmitWork();
   return pipeline;
 }

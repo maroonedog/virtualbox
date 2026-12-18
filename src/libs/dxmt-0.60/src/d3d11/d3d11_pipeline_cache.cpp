@@ -177,6 +177,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       pipelines_;
   dxmt::mutex mutex_;
 
+  TessellationMeshCache tessellation_meshes_;
   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC,
                      Com<IMTLCompiledTessellationPipeline>>
       pipelines_ts_;
@@ -380,7 +381,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
     auto [it, inserted] = pipelines_ts_.try_emplace(*pDesc);
     if (inserted)
-      it->second = dxmt::CreateTessellationPipeline(device, pDesc);
+      it->second = dxmt::CreateTessellationPipeline(device, pDesc, tessellation_meshes_);
     *ppPipeline = it->second.ref();
   }
 

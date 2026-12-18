@@ -21,13 +21,28 @@ class CompileChecks(unittest.TestCase):
     def test_cold_commands_retain_pipeline_and_slot(self):
         bind = CTX.split("EncodeRenderPipeline(ArgumentEncodingContext", 1)[1].split("\n  }", 1)[0]
         self.assertEqual(CTX.count("EncodeRenderPipeline(enc, pso);"), 2)
-        self.assertLess(bind.index("WMTRenderCommandNop"), bind.index("if (pso->IsReady())"))
-        self.assertLess(bind.index("if (result.PipelineState)"), bind.index("WMTRenderCommandSetPSO"))
+        self.assertLess(bind.index("WMTRenderCommandSetPSO"), bind.index("if (pso->IsReady())"))
+        self.assertLess(bind.index("cmd.pso = 0;"), bind.index("if (pso->IsReady())"))
+        self.assertLess(bind.index("if (result.PipelineState)"), bind.index("cmd.pso = result.PipelineState;"))
         self.assertIn("[pso, slot = &cmd, resolve]", bind)
         self.assertIn("resolve(pso.ptr(), *slot)", bind)
-        # Patch sizes are needed during encoding, before the pass is flushed.
-        tess = CTX.split("render_encoder->use_tessellation = 1;", 1)[1]
-        self.assertLess(tess.index("GetPipeline("), tess.index("enc.tess_threads_per_patch"))
+        # Patch sizes come from reflection, so both PSOs can wait until flush.
+        tess = CTX.split("FinalizeTessellationRenderPipeline() {", 1)[1].split("\n  }", 1)[0]
+        self.assertIn("threads = reflection.ThreadsPerPatch", tess)
+        self.assertLess(tess.index("enc.tess_threads_per_patch"), tess.index("GetPipeline("))
+        self.assertIn("render_encoder->pending_pipelines.emplace_back", tess)
+        self.assertIn("result.MeshPipelineState && result.RasterizationPipelineState", tess)
+
+    def test_failed_pipeline_skips_only_draws(self):
+        self.assertIn("mesh.pso = raster.pso = 0;", CTX)
+        native = read("winemetal/unix/winemetal_unix.c")
+        encoder = native.split("_MTLRenderCommandEncoder_encodeCommands(void *obj)", 1)[1].split("return STATUS_SUCCESS;", 1)[0]
+        self.assertIn("pipelineFailed = !body->pso;", encoder)
+        self.assertIn("if (!pipelineFailed)\n        [encoder setRenderPipelineState:", encoder)
+        cases = encoder.split("case WMTRenderCommand")[1:]
+        self.assertGreaterEqual(sum("[encoder draw" in case for case in cases), 13)
+        for case in cases:
+            self.assertEqual("[encoder draw" in case, "if (pipelineFailed)\n        break;" in case)
 
     def test_merge_and_flush_order(self):
         self.assertIn("r1->pending_pipelines.splice(r1->pending_pipelines.begin(), r0->pending_pipelines)", ENC)
@@ -57,6 +72,35 @@ class CompileChecks(unittest.TestCase):
                     slot[0] = i
             for i, state in enumerate(states):
                 self.assertEqual(commands[2*i:2*i+2], [[None if state == "error" else i], ("draw", i)])
+
+    def test_shared_tessellation_mesh(self):
+        tess = read("d3d11/d3d11_pipeline_tess.cpp")
+        key, rest = tess.split("meshes.try_emplace(vertex.ptr())", 1)
+        for field in ("VertexShader", "InputLayout", "HullShader", "IndexBufferFormat"):
+            self.assertIn("pDesc->" + field, key.split("auto vertex = ", 1)[1])
+        create, reuse = rest.split("mesh_ = it->second;", 1)
+        self.assertLess(create.index("if (inserted)"), create.index("it->second->SubmitWork()"))
+        self.assertEqual(tess.count("it->second->SubmitWork()"), 1)
+        self.assertLess(reuse.index("state_rasterization_ = device_->NewRenderState"),
+                        reuse.index("if (!mesh_->IsReady())"))
+        self.assertIn("return mesh_.ptr();", reuse)
+        self.assertIn("if (state_rasterization_)\n      return this;", reuse)
+
+    def test_empty_draws(self):
+        for name, guard in (("Draw", "!VertexCount"), ("DrawIndexed", "!IndexCount"),
+                            ("DrawInstanced", "!VertexCountPerInstance || !InstanceCount"),
+                            ("DrawIndexedInstanced", "!IndexCountPerInstance || !InstanceCount")):
+            draw = CTX.split("\n  " + name + "(", 1)[1].split("PreDraw<", 1)[0]
+            self.assertIn("if (" + guard + ")\n      return;", draw)
+        self.assertIn("!reflection.ThreadsPerPatch || reflection.ThreadsPerPatch > 32", CTX)
+        for count in ("VertexCountPerInstance", "IndexCountPerInstance"):
+            self.assertIn("!NumControlPoint || " + count + " < NumControlPoint || !InstanceCount", CTX)
+        metal = read("dxmt/dxmt_command.metal")
+        self.assertIn("count ? (count - 1) / task.vertex_count_per_warp + 1 : 0", metal)
+        for width in (30, 31, 32):
+            for count in (0, 1, width - 1, width, width + 1, 2**32 - 1):
+                groups = (count - 1) // width + 1 if count else 0
+                self.assertEqual(groups, (count + width - 1) // width)
 
     def test_worker_handoff(self):
         worker = TASKS.split("task_scheduler<Task>::worker_func()", 1)[1]

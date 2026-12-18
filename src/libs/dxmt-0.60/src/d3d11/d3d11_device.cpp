@@ -1,3 +1,6 @@
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+# include <Availability.h>
+#endif
 #include "com/com_guid.hpp"
 #include "d3d11_fence.hpp"
 #include "d3d11_input_layout.hpp"
@@ -47,6 +50,24 @@ MTLD3D11Device::NewRenderState(const WMTRenderPipelineInfo &info, WMT::Error &er
       TRACE("DXMT render pipeline archive hit");
     } else {
       TRACE("DXMT render pipeline archive miss");
+    }
+    return WMT::Reference<WMT::RenderPipelineState>(state);
+  }
+#endif
+  return device.newRenderPipelineState(info, error);
+}
+
+WMT::Reference<WMT::RenderPipelineState>
+MTLD3D11Device::NewMeshState(const WMTMeshRenderPipelineInfo &info, WMT::Error &error) {
+  auto device = GetMTLDevice();
+#if defined(__APPLE__) && defined(DXMT_NATIVE) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+  if (auto archive = GetMetallibCache().pipelineArchive(device)) {
+    int hit = 0;
+    auto state = VBoxDxmtNewMeshState(archive, device.handle, &info, &error.handle, &hit);
+    if (hit) {
+      TRACE("DXMT mesh pipeline archive hit");
+    } else {
+      TRACE("DXMT mesh pipeline archive miss");
     }
     return WMT::Reference<WMT::RenderPipelineState>(state);
   }
