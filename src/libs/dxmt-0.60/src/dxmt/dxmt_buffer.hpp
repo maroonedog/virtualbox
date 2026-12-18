@@ -34,7 +34,7 @@ struct BufferView {
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpu_resource_id;
   uint64_t suballocation_texel;
-  DXMT_RESOURCE_RESIDENCY_STATE residency{};
+  mutable DXMT_RESOURCE_RESIDENCY_STATE residency{};
 
   BufferView(WMT::Reference<WMT::Texture> &&texture, uint64_t gpu_resource_id, uint64_t suballocation_texel) :
       texture(std::move(texture)),
@@ -146,7 +146,7 @@ public:
   };
 
 private:
-  void prepareAllocationViews(BufferAllocation *allocation);
+  void prepareAllocationViewsLocked(BufferAllocation *allocation);
 
   uint64_t length_;
 

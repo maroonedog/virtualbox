@@ -84,13 +84,18 @@ public:
     struct {uint64_t Data; uint64_t Size;} bitcode;
     SM50GetCompiledBitcode(compile_result, (MTL_SHADER_BITCODE*)&bitcode);
     WMT::Reference<WMT::Error> err;
-    auto library = device.newLibraryFromNativeBuffer(bitcode.Data, bitcode.Size, err);
-    if (!err && library)
-      function_ = library.newFunction(func_name.c_str());
+    try {
+      auto library = device.newLibraryFromNativeBuffer(bitcode.Data, bitcode.Size, err);
+      if (!err && library)
+        function_ = library.newFunction(func_name.c_str());
 #if defined(__APPLE__) && defined(DXMT_NATIVE)
-    if (cacheable && function_ && cache->enqueue(key, compile_result, bitcode.Size))
-      return this; // The writer owns compile_result.
+      if (cacheable && function_ && cache->enqueue(key, compile_result, bitcode.Size))
+        return this; // The writer owns compile_result.
 #endif
+    } catch (...) {
+      SM50DestroyBitcode(compile_result);
+      throw;
+    }
     SM50DestroyBitcode(compile_result);
 
     if (err) {

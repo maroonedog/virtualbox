@@ -111,10 +111,12 @@ HRESULT STDMETHODCALLTYPE TDynamicTexture<tag_texture_2d>::CreateShaderResourceV
   auto view_key = texture_->createView(
       {.format = format.PixelFormat,
        .type = WMTTextureType2D,
+       .usage = WMTTextureUsageShaderRead,
        .firstMiplevel = 0,
        .miplevelCount = 1,
        .firstArraySlice = 0,
-       .arraySize = 1}
+       .arraySize = 1,
+       .opaque_alpha = IsOpaqueX8Format(finalDesc.Format)}
   );
 
   auto srv = ref(new SRV(&finalDesc, this, this->m_parent, view_key));
@@ -129,7 +131,7 @@ HRESULT STDMETHODCALLTYPE TDynamicTexture<tag_texture_1d>::CreateShaderResourceV
   if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc, &finalDesc))) {
     return E_INVALIDARG;
   }
-  if (finalDesc.ViewDimension != D3D10_SRV_DIMENSION_TEXTURE2D) {
+  if (finalDesc.ViewDimension != D3D_SRV_DIMENSION_TEXTURE1D) {
     ERR("Only 1d texture SRV can be created on dynamic texture");
     return E_FAIL;
   }
@@ -150,10 +152,12 @@ HRESULT STDMETHODCALLTYPE TDynamicTexture<tag_texture_1d>::CreateShaderResourceV
   auto view_key = texture_->createView(
       {.format = format.PixelFormat,
        .type = WMTTextureType2D, // since all 1d texture is implemented as 1-row 2d texture
+       .usage = WMTTextureUsageShaderRead,
        .firstMiplevel = 0,
        .miplevelCount = 1,
        .firstArraySlice = 0,
-       .arraySize = 1}
+       .arraySize = 1,
+       .opaque_alpha = IsOpaqueX8Format(finalDesc.Format)}
   );
 
   auto srv = ref(new SRV(&finalDesc, this, this->m_parent, view_key));

@@ -4735,9 +4735,9 @@ protected:
   ContextInternalState &ctx_state;
   ContextInternalState::device_mutex_t &mutex;
 
-  IMTLD3D11RasterizerState *default_rasterizer_state;
-  IMTLD3D11DepthStencilState *default_depth_stencil_state;
-  IMTLD3D11BlendState *default_blend_state;
+  IMTLD3D11RasterizerState *default_rasterizer_state = nullptr;
+  IMTLD3D11DepthStencilState *default_depth_stencil_state = nullptr;
+  IMTLD3D11BlendState *default_blend_state = nullptr;
 
 public:
   enum class DirtyState {
@@ -4766,14 +4766,19 @@ public:
       state_(),
       annotation_(this),
       ext_(this) {
-    pDevice->CreateRasterizerState2(&kDefaultRasterizerDesc, (ID3D11RasterizerState2 **)&default_rasterizer_state);
-    pDevice->CreateBlendState1(&kDefaultBlendDesc, (ID3D11BlendState1 **)&default_blend_state);
-    pDevice->CreateDepthStencilState(
-        &kDefaultDepthStencilDesc, (ID3D11DepthStencilState **)&default_depth_stencil_state
-    );
-    /* we don't need the extra reference as they are always valid */
+    // The device caches the defaults. Drop each extra reference before
+    // attempting the next creation, including on partially failed startup.
+    if (FAILED(pDevice->CreateRasterizerState2(
+            &kDefaultRasterizerDesc, (ID3D11RasterizerState2 **)&default_rasterizer_state)) || !default_rasterizer_state)
+      throw MTLD3DError("Failed to create the default rasterizer state");
     default_rasterizer_state->Release();
+    if (FAILED(pDevice->CreateBlendState1(
+            &kDefaultBlendDesc, (ID3D11BlendState1 **)&default_blend_state)) || !default_blend_state)
+      throw MTLD3DError("Failed to create the default blend state");
     default_blend_state->Release();
+    if (FAILED(pDevice->CreateDepthStencilState(
+            &kDefaultDepthStencilDesc, (ID3D11DepthStencilState **)&default_depth_stencil_state)) || !default_depth_stencil_state)
+      throw MTLD3DError("Failed to create the default depth/stencil state");
     default_depth_stencil_state->Release();
   }
 };

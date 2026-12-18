@@ -20,6 +20,102 @@ def body(source, name):
 
 
 class DxmtTransfers(unittest.TestCase):
+    def test_x8_and_alpha_views(self):
+        srv = body(DX, "dxShaderResourceViewCreate")
+        self.assertIn("pEntry->format == SVGA3D_X8R8G8B8", srv)
+        for suffix in ("UNORM", "UNORM_SRGB"):
+            self.assertIn("desc.Format = DXGI_FORMAT_B8G8R8X8_" + suffix + ";", srv)
+        formats = read("d3d11/mtld11_resource.hpp").split("IsOpaqueX8Format(", 1)[1].split("}", 1)[0]
+        opaque = set(re.findall(r"format == DXGI_FORMAT_(\w+)", formats))
+        self.assertEqual(opaque, {"B8G8R8X8_UNORM", "B8G8R8X8_UNORM_SRGB"})
+        helper = read("d3d11/mtld11_resource_view_helper.cpp")
+        self.assertEqual(helper.count("Descriptor.opaque_alpha = IsOpaqueX8Format(ViewDesc.Format)"), 1)
+        dynamic = read("d3d11/mtld11_resource_dynamic.cpp")
+        self.assertEqual(dynamic.count(".opaque_alpha = IsOpaqueX8Format(finalDesc.Format)"), 2)
+        self.assertIn("finalDesc.ViewDimension != D3D_SRV_DIMENSION_TEXTURE1D", dynamic)
+        texture = read("dxmt/dxmt_texture.cpp")
+        self.assertIn("viewDescriptors_[i].opaque_alpha != descriptor.opaque_alpha", texture)
+        self.assertIn("view.opaque_alpha ? WMTTextureSwizzleOne : WMTTextureSwizzleAlpha", texture)
+        # Alternate views on the same BGRA backing, including a partially transparent texel.
+        for suffix in ("UNORM", "UNORM_SRGB"):
+            for alpha in (0, 64, 255):
+                sampled = [255 if f"B8G8R8{channel}8_{suffix}" in opaque else alpha for channel in "AXA"]
+                self.assertEqual(sampled, [alpha, 255, alpha])
+
+    def test_transparent_border_and_blend_readback(self):
+        state = read("d3d11/d3d11_state_object.cpp")
+        self.assertRegex(state, r"if \(desc.BorderColor\[3\] == 0.0f\) \{\s*"
+                                r"info.border_color = WMTSamplerBorderColorTransparentBlack;")
+        for field in ("SrcBlend", "DestBlend", "SrcBlendAlpha", "DestBlendAlpha", "BlendOp", "BlendOpAlpha"):
+            self.assertIn(f"pDesc->RenderTarget[i].{field} = renderTarget.{field};", state)
+        blend = body(DX, "dxUpdateBlendState")
+        self.assertLess(blend.index("renderState.sampleMask"), blend.index("if (blendId"))
+        self.assertIn("OMSetBlendState(NULL, blendFactor, sampleMask)", DX)
+        device = read("d3d11/d3d11_device.cpp")
+        self.assertRegex(device, r"InitReturnPtr\(ppBlendState\);\s*if \(!pBlendStateDesc\)")
+        self.assertIn("CreateBlendState1(&desc, ppBlendState ? &pBlendState1 : nullptr)", device)
+
+    def test_view_cache_synchronization(self):
+        header = read("dxmt/dxmt_texture.hpp")
+        self.assertRegex(header, r"TextureViewDescriptor viewDescriptor\([^)]*\) const \{\s*"
+                                 r"std::unique_lock<dxmt::mutex> lock\(mutex_\);\s*return viewDescriptors_\[key\];")
+        self.assertNotIn("viewDescriptors_[view]", header)
+        self.assertEqual(read("dxmt/dxmt_texture.cpp").count("const auto view = viewDescriptor(key);"), 2)
+        for kind in ("Buffer", "Texture"):
+            source = read(f"dxmt/dxmt_{kind.lower()}.cpp")
+            lookup = source.split(f"{kind}::view_(", 2)[2].split("\n}", 1)[0]
+            self.assertLess(lookup.index("lock(mutex_)"), lookup.index("allocation->version_"))
+            self.assertLess(lookup.index("prepareAllocationViewsLocked("), lookup.index("cached_view_[key]"))
+            self.assertNotIn("lock(mutex_)", body(source, "prepareAllocationViewsLocked"))
+            self.assertIn("return view_(key, allocation).residency;", source)
+        self.assertEqual(read("dxmt/dxmt_context.hpp").count("view.texture && CheckResourceResidency("), 2)
+
+    def test_srv_bounds(self):
+        helper = read("d3d11/mtld11_resource_view_helper.cpp")
+        self.assertIn("firstFace >= ArraySize || firstFace % 6 || ArraySize % 6", helper)
+        self.assertLess(helper.index("NumCubes > availableCubes"), helper.index("NumCubes * 6"))
+        create = read("d3d11/mtld11_resource_device.cpp").split("CreateShaderResourceView(", 1)[1]
+        checks = create.split("if (!ppView)", 1)[0]
+        for count, first, size in (("miplevelCount", "firstMiplevel", "this->desc.MipLevels"),
+                                   ("arraySize", "firstArraySlice", "arraySize")):
+            self.assertIn(f"!descriptor.{count} || descriptor.{first} >= {size}", checks)
+            self.assertIn(f"descriptor.{count} > {size} - descriptor.{first}", checks)
+
+    def test_state_table_bounds_and_failures(self):
+        state = read("d3d11/d3d11_state_object.cpp")
+        for table in ("ColorWriteMask", "BlendFactor", "BlendOp", "LogicOp", "CompareFunction",
+                      "StencilOperation", "AddressMode"):
+            self.assertIn(f"std::size(k{table}Map)", state)
+        for factor in ("SrcBlend", "DestBlend", "SrcBlendAlpha", "DestBlendAlpha"):
+            self.assertIn(f"validFactor(blend_target.{factor})", state)
+        for variable in ("mtl_sampler", "state_default", "stencil_effective_disabled",
+                         "depthstencil_effective_disabled", "depth_effective_disabled"):
+            self.assertRegex(state, rf"if \(!{variable}\) \{{\s*cache.erase\(it\);\s*return E_FAIL;")
+
+    def test_shader_worker_failure_completion(self):
+        device = read("d3d11/d3d11_device.cpp")
+        self.assertRegex(device, r"return task->RunThreadpoolWork\(\);\s*} catch \(const std::exception &error\)"
+                                 r"[^}]*return task;")
+        tasks = read("dxmt/dxmt_tasks.hpp")
+        self.assertRegex(tasks, r"if \(continuation == task\)[\s\S]*?task_trait.set_done\(continuation\);")
+        cache = read("d3d11/d3d11_metallib_cache.hpp")
+        self.assertRegex(cache, r"bytes.resize\([^;]+;\s*} catch \(const std::bad_alloc &\) \{\s*close\(fd\);")
+        self.assertRegex(cache, r"pending_.push_back\([^;]+;\s*} catch \(const std::bad_alloc &\) \{\s*return false;")
+        shader = read("d3d11/d3d11_shader.cpp")
+        self.assertRegex(shader, r"catch \(\.\.\.\) \{\s*SM50DestroyBitcode\(compile_result\);\s*throw;")
+
+    def test_default_state_creation_failure(self):
+        impl = read("d3d11/d3d11_context_impl.cpp")
+        for name in ("rasterizer", "blend", "depth_stencil"):
+            field = f"default_{name}_state"
+            self.assertRegex(impl, rf"\|\| !{field}\)\s*throw MTLD3DError\([^;]+;\s*{field}->Release\(\);")
+        self.assertIn("catch (const MTLD3DError &", read("d3d11/d3d11.cpp"))
+        device = read("d3d11/d3d11_device.cpp")
+        self.assertEqual(device.count("if (!ppDeferredContext)"), 4)
+        self.assertRegex(device, r"\*ppDeferredContext = nullptr;\s*try \{\s*\*ppDeferredContext = "
+                                 r"std::move\(dxmt::CreateDeferredContext[^}]+} catch \(const MTLD3DError &err\)"
+                                 r"[^}]+return E_FAIL;")
+
     def test_staging_pool_and_map(self):
         stage = read("dxmt/dxmt_staging.hpp")
         lookup = stage.split("WMT::Buffer currentBuffer()", 1)[1].split("};", 1)[0]

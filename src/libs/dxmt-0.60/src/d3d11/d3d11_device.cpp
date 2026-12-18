@@ -1,6 +1,8 @@
 #if defined(__APPLE__) && defined(DXMT_NATIVE)
 # include <Availability.h>
 #endif
+#include <cstdio>
+#include <exception>
 #include "com/com_guid.hpp"
 #include "d3d11_fence.hpp"
 #include "d3d11_input_layout.hpp"
@@ -96,11 +98,18 @@ MTLD3D11Device::NewComputeState(const WMT::Function &function, WMT::Error &error
 template<>
 struct task_trait<IMTLThreadpoolWork*> {
   IMTLThreadpoolWork* run_task(IMTLThreadpoolWork* task) {
+    try {
 #if defined(__APPLE__) && defined(DXMT_NATIVE)
-    // Shader and PSO tasks run on long-lived workers without a Cocoa event loop.
-    auto pool = WMT::MakeAutoreleasePool();
+      // Shader and PSO tasks run on long-lived workers without a Cocoa event loop.
+      auto pool = WMT::MakeAutoreleasePool();
 #endif
-    return task->RunThreadpoolWork();
+      return task->RunThreadpoolWork();
+    } catch (const std::exception &error) {
+      // Use the scheduler's normal completion path even on failure. This
+      // publishes the empty result and wakes both PSO waiters and dependents.
+      std::fprintf(stderr, "DXMT: shader or pipeline task failed: %s\n", error.what());
+      return task;
+    }
   }
   bool get_done(IMTLThreadpoolWork* task) {
     return task->GetIsDone();
@@ -436,8 +445,11 @@ public:
   HRESULT STDMETHODCALLTYPE
   CreateBlendState(const D3D11_BLEND_DESC *pBlendStateDesc,
                    ID3D11BlendState **ppBlendState) override {
-    ID3D11BlendState1 *pBlendState1;
-    D3D11_BLEND_DESC1 desc;
+    InitReturnPtr(ppBlendState);
+    if (!pBlendStateDesc)
+      return E_INVALIDARG;
+    ID3D11BlendState1 *pBlendState1 = nullptr;
+    D3D11_BLEND_DESC1 desc{};
     desc.AlphaToCoverageEnable = pBlendStateDesc->AlphaToCoverageEnable;
     desc.IndependentBlendEnable = pBlendStateDesc->IndependentBlendEnable;
 
@@ -459,8 +471,9 @@ public:
       desc.RenderTarget[i].RenderTargetWriteMask =
           pBlendStateDesc->RenderTarget[i].RenderTargetWriteMask;
     }
-    auto hr = CreateBlendState1(&desc, &pBlendState1);
-    *ppBlendState = pBlendState1;
+    auto hr = CreateBlendState1(&desc, ppBlendState ? &pBlendState1 : nullptr);
+    if (ppBlendState)
+      *ppBlendState = pBlendState1;
     return hr;
   }
 
@@ -573,7 +586,9 @@ public:
   HRESULT STDMETHODCALLTYPE CreateDeferredContext(
       UINT ContextFlags,
       ID3D11DeviceContext **ppDeferredContext) override{
-    ID3D11DeviceContext3 *ppDeferredContext3;
+    if (!ppDeferredContext)
+      return E_INVALIDARG;
+    ID3D11DeviceContext3 *ppDeferredContext3 = nullptr;
     HRESULT hr = CreateDeferredContext3(ContextFlags, &ppDeferredContext3);
     *ppDeferredContext = static_cast<ID3D11DeviceContext *>(ppDeferredContext3);
     return hr;
@@ -843,7 +858,9 @@ public:
   HRESULT STDMETHODCALLTYPE CreateDeferredContext1(
       UINT ContextFlags,
       ID3D11DeviceContext1 **ppDeferredContext) override{
-    ID3D11DeviceContext3 *ppDeferredContext3;
+    if (!ppDeferredContext)
+      return E_INVALIDARG;
+    ID3D11DeviceContext3 *ppDeferredContext3 = nullptr;
     HRESULT hr = CreateDeferredContext3(ContextFlags, &ppDeferredContext3);
     *ppDeferredContext = static_cast<ID3D11DeviceContext1 *>(ppDeferredContext3);
     return hr;
@@ -913,7 +930,9 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateDeferredContext2(UINT ContextFlags, ID3D11DeviceContext2 **ppDeferredContext) override {
-    ID3D11DeviceContext3 *ppDeferredContext3;
+    if (!ppDeferredContext)
+      return E_INVALIDARG;
+    ID3D11DeviceContext3 *ppDeferredContext3 = nullptr;
     HRESULT hr = CreateDeferredContext3(ContextFlags, &ppDeferredContext3);
     *ppDeferredContext = static_cast<ID3D11DeviceContext2 *>(ppDeferredContext3);
     return hr;
@@ -1076,8 +1095,18 @@ public:
 
   HRESULT STDMETHODCALLTYPE CreateDeferredContext3(
     UINT ContextFlags, ID3D11DeviceContext3 **ppDeferredContext) override {
-    *ppDeferredContext = std::move(dxmt::CreateDeferredContext(this, ContextFlags));
-    return S_OK;
+    if (!ppDeferredContext)
+      return E_INVALIDARG;
+    *ppDeferredContext = nullptr;
+    try {
+      *ppDeferredContext = std::move(dxmt::CreateDeferredContext(this, ContextFlags));
+      return S_OK;
+    } catch (const MTLD3DError &err) {
+      ERR("CreateDeferredContext3: ", err.what());
+      return E_FAIL;
+    } catch (const std::bad_alloc &) {
+      return E_OUTOFMEMORY;
+    }
   }
 
   void STDMETHODCALLTYPE WriteToSubresource(ID3D11Resource *dst_resource,

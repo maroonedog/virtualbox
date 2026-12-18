@@ -1,4 +1,5 @@
 
+#include <iterator>
 #include "Metal.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_state_object.hpp"
@@ -295,8 +296,8 @@ public:
       pDesc->RenderTarget[i].BlendOp = renderTarget.BlendOp;
       pDesc->RenderTarget[i].BlendOpAlpha = renderTarget.BlendOpAlpha;
       pDesc->RenderTarget[i].SrcBlend = renderTarget.SrcBlend;
-      pDesc->RenderTarget[i].DestBlend = renderTarget.SrcBlendAlpha;
-      pDesc->RenderTarget[i].SrcBlendAlpha = renderTarget.DestBlend;
+      pDesc->RenderTarget[i].DestBlend = renderTarget.DestBlend;
+      pDesc->RenderTarget[i].SrcBlendAlpha = renderTarget.SrcBlendAlpha;
       pDesc->RenderTarget[i].DestBlendAlpha = renderTarget.DestBlendAlpha;
     }
   }
@@ -341,7 +342,6 @@ public:
     if (!desc_.IndependentBlendEnable && desc_.RenderTarget[0].LogicOpEnable) {
 #ifdef DXMT_NO_PRIVATE_API
       ERR("OutputMerger LogicOp is not supported");
-      continue;
 #else
       info->logic_operation_enabled = true;
       info->logic_operation = kLogicOpMap[desc_.RenderTarget[0].LogicOp];
@@ -558,8 +558,17 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   std::lock_guard<dxmt::mutex> lock(mutex_cache);
   InitReturnPtr(ppDepthStencilState);
 
-  // TODO: validation
   if (!pDesc)
+    return E_INVALIDARG;
+
+  auto validFace = [](const D3D11_DEPTH_STENCILOP_DESC &face) {
+    auto validOp = [](unsigned op) { return op && op < std::size(kStencilOperationMap); };
+    return validOp(face.StencilFailOp) && validOp(face.StencilDepthFailOp) && validOp(face.StencilPassOp) &&
+           face.StencilFunc > 0 && unsigned(face.StencilFunc) < std::size(kCompareFunctionMap);
+  };
+  if (pDesc->DepthEnable && (!pDesc->DepthFunc || unsigned(pDesc->DepthFunc) >= std::size(kCompareFunctionMap)))
+    return E_INVALIDARG;
+  if (pDesc->StencilEnable && (!validFace(pDesc->FrontFace) || !validFace(pDesc->BackFace)))
     return E_INVALIDARG;
 
   if (!ppDepthStencilState)
@@ -571,7 +580,7 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
     return S_OK;
   }
 
-  WMTDepthStencilInfo info;
+  WMTDepthStencilInfo info{};
   info.depth_compare_function = WMTCompareFunctionAlways;
   info.depth_write_enabled = false;
   info.front_stencil.enabled = false;
@@ -611,15 +620,27 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   }
 
   auto state_default = device->GetMTLDevice().newDepthStencilState(info);
+  if (!state_default) {
+    cache.erase(it);
+    return E_FAIL;
+  }
 
   if (pDesc->StencilEnable) {
     info.front_stencil.enabled = false;
     info.back_stencil.enabled = false;
     auto stencil_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
+    if (!stencil_effective_disabled) {
+      cache.erase(it);
+      return E_FAIL;
+    }
     if (pDesc->DepthEnable) {
       info.depth_compare_function = WMTCompareFunctionAlways;
       info.depth_write_enabled = false;
       auto depthstencil_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
+      if (!depthstencil_effective_disabled) {
+        cache.erase(it);
+        return E_FAIL;
+      }
       it->second = std::make_unique<MTLD3D11DepthStencilState>(
           device, state_default, stencil_effective_disabled, depthstencil_effective_disabled, *pDesc);
     } else {
@@ -632,6 +653,10 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
       info.depth_compare_function = WMTCompareFunctionAlways;
       info.depth_write_enabled = false;
       auto depth_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
+      if (!depth_effective_disabled) {
+        cache.erase(it);
+        return E_FAIL;
+      }
       it->second = std::make_unique<MTLD3D11DepthStencilState>(
           device, state_default, state_default, depth_effective_disabled, *pDesc);
     } else {
@@ -679,7 +704,14 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
 
   D3D11_SAMPLER_DESC desc = *pSamplerDesc;
 
-  // FIXME: validation
+  auto validAddress = [](unsigned mode) { return mode && mode <= std::size(kAddressModeMap); };
+  if (!validAddress(desc.AddressU) || !validAddress(desc.AddressV) || !validAddress(desc.AddressW))
+    return E_INVALIDARG;
+  if (D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter) &&
+      (!desc.ComparisonFunc || unsigned(desc.ComparisonFunc) >= std::size(kCompareFunctionMap)))
+    return E_INVALIDARG;
+  if (D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter) && (!desc.MaxAnisotropy || desc.MaxAnisotropy > 16))
+    return E_INVALIDARG;
 
   if (!ppSamplerState)
     return S_FALSE;
@@ -690,7 +722,7 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
     return S_OK;
   }
 
-  WMTSamplerInfo info;
+  WMTSamplerInfo info{};
 
   info.lod_average = false;
   info.mip_filter = WMTSamplerMipFilterNotMipmapped;
@@ -724,32 +756,22 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
 
   // address modes
   // U-S  V-T W-R
-  if (desc.AddressU > 0 && desc.AddressU < 6) {
-    info.s_address_mode = kAddressModeMap[desc.AddressU - 1];
-  }
-  if (desc.AddressV > 0 && desc.AddressV < 6) {
-    info.t_address_mode = kAddressModeMap[desc.AddressV - 1];
-  }
-  if (desc.AddressW > 0 && desc.AddressW < 6) {
-    info.r_address_mode = kAddressModeMap[desc.AddressW - 1];
-  }
+  info.s_address_mode = kAddressModeMap[desc.AddressU - 1];
+  info.t_address_mode = kAddressModeMap[desc.AddressV - 1];
+  info.r_address_mode = kAddressModeMap[desc.AddressW - 1];
 
   info.compare_function = WMTCompareFunctionNever;
-  if (D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter)) {
-    if (desc.ComparisonFunc < 1 || desc.ComparisonFunc > 8) {
-      WARN("CreateSamplerState: invalid ComparisonFunc");
-    } else {
-      info.compare_function = kCompareFunctionMap[desc.ComparisonFunc];
-    }
-  }
+  if (D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter))
+    info.compare_function = kCompareFunctionMap[desc.ComparisonFunc];
 
   // border color
   info.border_color = WMTSamplerBorderColorOpaqueWhite;
   if ((desc.AddressU == D3D11_TEXTURE_ADDRESS_BORDER ||
        desc.AddressV == D3D11_TEXTURE_ADDRESS_BORDER ||
        desc.AddressW == D3D11_TEXTURE_ADDRESS_BORDER)) {
-    if (desc.BorderColor[0] == 0.0f && desc.BorderColor[1] == 0.0f &&
-        desc.BorderColor[2] == 0.0f && desc.BorderColor[3] == 0.0f) {
+    // Metal only offers transparent black for zero alpha. Never turn a
+    // transparent D3D border (including transparent white) into opaque white.
+    if (desc.BorderColor[3] == 0.0f) {
       info.border_color = WMTSamplerBorderColorTransparentBlack;
     } else if (desc.BorderColor[0] == 0.0f && desc.BorderColor[1] == 0.0f &&
                desc.BorderColor[2] == 0.0f && desc.BorderColor[3] == 1.0f) {
@@ -768,6 +790,10 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
   info.normalized_coords = true;
 
   auto mtl_sampler = device->GetMTLDevice().newSamplerState(info);
+  if (!mtl_sampler) {
+    cache.erase(it);
+    return E_FAIL;
+  }
 
   it->second = std::make_unique<MTLD3D11SamplerState>(device, info, std::move(mtl_sampler), desc, desc.MipLODBias);
   it->second->QueryInterface(IID_PPV_ARGS(ppSamplerState));
@@ -786,12 +812,24 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
   if (!pBlendStateDesc)
     return E_INVALIDARG;
 
+  auto validFactor = [](unsigned factor) {
+    return (factor >= D3D11_BLEND_ZERO && factor <= D3D11_BLEND_SRC_ALPHA_SAT) ||
+           (factor >= D3D11_BLEND_BLEND_FACTOR && factor < std::size(kBlendFactorMap));
+  };
+  static_assert(std::size(kBlendFactorMap) == std::size(kBlendAlphaFactorMap));
+  auto validOp = [](unsigned op) { return op && op < std::size(kBlendOpMap); };
   unsigned num_blend_target = pBlendStateDesc->IndependentBlendEnable ? 8 : 1;
   for (unsigned i = 0; i < num_blend_target; i++) {
     auto &blend_target = pBlendStateDesc->RenderTarget[i];
-    if (blend_target.BlendEnable && blend_target.LogicOpEnable) {
+    if (blend_target.RenderTargetWriteMask >= std::size(kColorWriteMaskMap))
       return E_INVALIDARG;
-    }
+    if (blend_target.LogicOpEnable && (blend_target.BlendEnable || unsigned(blend_target.LogicOp) >= std::size(kLogicOpMap)))
+      return E_INVALIDARG;
+    if (blend_target.BlendEnable &&
+        (!validOp(blend_target.BlendOp) || !validOp(blend_target.BlendOpAlpha) ||
+         !validFactor(blend_target.SrcBlend) || !validFactor(blend_target.DestBlend) ||
+         !validFactor(blend_target.SrcBlendAlpha) || !validFactor(blend_target.DestBlendAlpha)))
+      return E_INVALIDARG;
   }
 
   if (!ppBlendState)

@@ -39,8 +39,7 @@ TextureAllocation::~TextureAllocation(){
 };
 
 void
-Texture::prepareAllocationViews(TextureAllocation *allocaiton) {
-  std::unique_lock<dxmt::mutex> lock(mutex_);
+Texture::prepareAllocationViewsLocked(TextureAllocation *allocaiton) {
   if (allocaiton->version_ < 1) {
     allocaiton->cached_view_.push_back(std::make_unique<TextureView>(allocaiton->obj_, allocaiton->gpuResourceID));
     allocaiton->version_ = 1;
@@ -50,7 +49,7 @@ Texture::prepareAllocationViews(TextureAllocation *allocaiton) {
     auto &view = viewDescriptors_[version];
 
     WMT::Reference<WMT::Texture> ref;
-    uint64_t gpu_resource_id;
+    uint64_t gpu_resource_id = 0;
 
     if ((view.usage & WMTTextureUsageRenderTarget) == 0) {
       switch (view.format) {
@@ -79,7 +78,8 @@ Texture::prepareAllocationViews(TextureAllocation *allocaiton) {
     }
     ref = texture.newTextureView(
         view.format, view.type, view.firstMiplevel, view.miplevelCount, view.firstArraySlice, view.arraySize,
-        {WMTTextureSwizzleRed, WMTTextureSwizzleGreen, WMTTextureSwizzleBlue, WMTTextureSwizzleAlpha}, gpu_resource_id
+        {WMTTextureSwizzleRed, WMTTextureSwizzleGreen, WMTTextureSwizzleBlue,
+         view.opaque_alpha ? WMTTextureSwizzleOne : WMTTextureSwizzleAlpha}, gpu_resource_id
     );
     allocaiton->cached_view_.push_back(std::make_unique<TextureView>(std::move(ref), gpu_resource_id));
   }
@@ -92,6 +92,8 @@ Texture::createView(TextureViewDescriptor const &descriptor) {
   unsigned i = 0;
   for (; i < version_; i++) {
     if (viewDescriptors_[i].format != descriptor.format)
+      continue;
+    if (viewDescriptors_[i].opaque_alpha != descriptor.opaque_alpha)
       continue;
     if (viewDescriptors_[i].type != descriptor.type)
       continue;
@@ -231,15 +233,16 @@ Texture::view_(TextureViewKey key) {
 
 TextureView const &
 Texture::view_(TextureViewKey key, TextureAllocation* allocation) {
-  if (unlikely(allocation->version_ != version_)) {
-    prepareAllocationViews(allocation);
-  }
+  // The vector can grow, but its individually allocated views stay at stable addresses.
+  std::unique_lock<dxmt::mutex> lock(mutex_);
+  if (unlikely(key >= allocation->version_))
+    prepareAllocationViewsLocked(allocation);
   return *allocation->cached_view_[key];
 }
 
 
 TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {
-  auto &view = viewDescriptors_[key];
+  const auto view = viewDescriptor(key);
   static constexpr uint32_t ARRAY_TYPE_MASK = 0b0101001010;
   if (unlikely(bool((1 << uint32_t(view.type)) & ARRAY_TYPE_MASK) != isArray)) {
     // TODO: this process can be cached
@@ -286,7 +289,7 @@ TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {
 }
 
 TextureViewKey Texture::checkViewUseFormat(TextureViewKey key, WMTPixelFormat format) {
-  auto &view = viewDescriptors_[key];
+  const auto view = viewDescriptor(key);
   if (unlikely(view.format != format)) {
     auto new_view_desc = view;
     new_view_desc.format = format;
@@ -302,10 +305,7 @@ Texture::residency(TextureViewKey key) {
 
 DXMT_RESOURCE_RESIDENCY_STATE &
 Texture::residency(TextureViewKey key, TextureAllocation *allocation) {
-  if (unlikely(allocation->version_ != version_)) {
-    prepareAllocationViews(allocation);
-  }
-  return allocation->cached_view_[key]->residency;
+  return view_(key, allocation).residency;
 }
 
 Rc<TextureAllocation>

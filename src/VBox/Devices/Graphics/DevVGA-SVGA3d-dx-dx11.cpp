@@ -2220,9 +2220,7 @@ static HRESULT dxBlendStateCreate(DXDEVICE *pDevice, SVGACOTableDXBlendStateEntr
         BlendDesc.RenderTarget[i].RenderTargetWriteMask = pEntry->perRT[i].renderTargetWriteMask;
     }
 
-    HRESULT hr = pDevice->pDevice->CreateBlendState1(&BlendDesc, pp);
-    Assert(SUCCEEDED(hr));
-    return hr;
+    return pDevice->pDevice->CreateBlendState1(&BlendDesc, pp);
 }
 
 
@@ -2245,9 +2243,7 @@ static HRESULT dxDepthStencilStateCreate(DXDEVICE *pDevice, SVGACOTableDXDepthSt
     desc.BackFace.StencilFunc         = (D3D11_COMPARISON_FUNC)pEntry->backStencilFunc;
     /** @todo frontEnable, backEnable */
 
-    HRESULT hr = pDevice->pDevice->CreateDepthStencilState(&desc, pp);
-    Assert(SUCCEEDED(hr));
-    return hr;
+    return pDevice->pDevice->CreateDepthStencilState(&desc, pp);
 }
 
 
@@ -2274,9 +2270,7 @@ static HRESULT dxSamplerStateCreate(DXDEVICE *pDevice, SVGACOTableDXSamplerEntry
     desc.MinLOD         = pEntry->minLOD;
     desc.MaxLOD         = pEntry->maxLOD;
 
-    HRESULT hr = pDevice->pDevice->CreateSamplerState(&desc, pp);
-    Assert(SUCCEEDED(hr));
-    return hr;
+    return pDevice->pDevice->CreateSamplerState(&desc, pp);
 }
 
 
@@ -2403,6 +2397,13 @@ static HRESULT dxShaderResourceViewCreate(PVGASTATECC pThisCC, SVGACOTableDXSRVi
     D3D11_SHADER_RESOURCE_VIEW_DESC desc;
     RT_ZERO(desc);
     desc.Format = vmsvgaDXSurfaceFormat2Dxgi(pEntry->format);
+#ifdef VBOX_WITH_DXMT
+    /* Keep the A8 backing store workaround, but let DXMT distinguish X8 reads from real alpha. */
+    if (pEntry->format == SVGA3D_X8R8G8B8 || pEntry->format == SVGA3D_B8G8R8X8_UNORM)
+        desc.Format = DXGI_FORMAT_B8G8R8X8_UNORM;
+    else if (pEntry->format == SVGA3D_B8G8R8X8_UNORM_SRGB)
+        desc.Format = DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+#endif
     AssertReturn(desc.Format != DXGI_FORMAT_UNKNOWN || pEntry->format == SVGA3D_BUFFER, E_FAIL);
 
     switch (pEntry->resourceDimension)
@@ -2480,9 +2481,7 @@ static HRESULT dxShaderResourceViewCreate(PVGASTATECC pThisCC, SVGACOTableDXSRVi
             ASSERT_GUEST_FAILED_RETURN(E_INVALIDARG);
     }
 
-    HRESULT hr = pDevice->pDevice->CreateShaderResourceView(pResource, &desc, pp);
-    Assert(SUCCEEDED(hr));
-    return hr;
+    return pDevice->pDevice->CreateShaderResourceView(pResource, &desc, pp);
 }
 
 
@@ -8523,8 +8522,9 @@ static void dxUpdateTopology(DXDEVICE *pDXDevice, PVMSVGA3DDXCONTEXT pDXContext)
 static void dxUpdateBlendState(DXDEVICE *pDXDevice, PVMSVGA3DDXCONTEXT pDXContext)
 {
     ID3D11BlendState *pBlendState = NULL;
-    const FLOAT *BlendFactor = NULL;
-    UINT SampleMask = 0;
+    /* The blend factor and sample mask also apply when selecting the default blend state. */
+    const FLOAT *BlendFactor = (const FLOAT *)&pDXContext->svgaDXContext.renderState.blendFactor[0];
+    UINT const SampleMask = pDXContext->svgaDXContext.renderState.sampleMask;
 
     SVGA3dBlendStateId blendId = dxBlendId(pDXContext, pDXContext->svgaDXContext.renderState.blendStateId);
     blendId = svgaBlendId(pDXContext, blendId);
@@ -8537,12 +8537,7 @@ static void dxUpdateBlendState(DXDEVICE *pDXDevice, PVMSVGA3DDXCONTEXT pDXContex
             dxBlendStateCreate(pDXDevice, pEntry, ppBlendState);
         }
 
-        if (*ppBlendState)
-        {
-            pBlendState = *ppBlendState;
-            BlendFactor = (float *)&pDXContext->svgaDXContext.renderState.blendFactor[0];
-            SampleMask = pDXContext->svgaDXContext.renderState.sampleMask;
-        }
+        pBlendState = *ppBlendState;
     }
 
     pDXDevice->pImmediateContext->OMSetBlendState(pBlendState, BlendFactor, SampleMask);
@@ -10125,7 +10120,7 @@ static DECLCALLBACK(int) vmsvga3dBackDXSetBlendState(PVGASTATECC pThisCC, PVMSVG
         pDevice->pImmediateContext->OMSetBlendState(pBlendState, blendFactor, sampleMask);
     }
     else
-        pDevice->pImmediateContext->OMSetBlendState(NULL, NULL, 0);
+        pDevice->pImmediateContext->OMSetBlendState(NULL, blendFactor, sampleMask);
 #else
     RT_NOREF(pThisCC, pDXContext, blendId, blendFactor, sampleMask);
 #endif

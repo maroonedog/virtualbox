@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <mach-o/loader.h>
 #include <mutex>
+#include <new>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -145,7 +146,12 @@ public:
         st.st_nlink == 1 && !(st.st_mode & 0077) &&
         st.st_size > static_cast<off_t>(sizeof(header)) && st.st_size <= static_cast<off_t>(max_file_size) &&
         read(fd, &header, sizeof(header)) == static_cast<ssize_t>(sizeof(header)) && header.key == key) {
-      bytes.resize(st.st_size - sizeof(header));
+      try {
+        bytes.resize(st.st_size - sizeof(header));
+      } catch (const std::bad_alloc &) {
+        close(fd);
+        return {}; // Cache miss. The shader can still compile.
+      }
       if (read(fd, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) ||
           digest(bytes.data(), static_cast<uint32_t>(bytes.size())) != header.checksum)
         bytes.clear();
@@ -168,7 +174,11 @@ public:
           return false;
         writer_started_ = true;
       }
-      pending_.push_back({key, bitcode});
+      try {
+        pending_.push_back({key, bitcode});
+      } catch (const std::bad_alloc &) {
+        return false; // The caller still owns the bitcode.
+      }
     }
     available_.notify_one();
     return true;
