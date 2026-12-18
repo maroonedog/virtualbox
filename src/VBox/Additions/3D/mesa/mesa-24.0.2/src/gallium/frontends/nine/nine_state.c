@@ -469,7 +469,7 @@ prepare_vs_constants_userbuf_swvp(struct NineDevice9 *device)
     context->commit |= NINE_STATE_COMMIT_CONST_VS;
 }
 
-static void
+static bool
 prepare_vs_constants_userbuf(struct NineDevice9 *device)
 {
     struct nine_context *context = &device->context;
@@ -482,7 +482,7 @@ prepare_vs_constants_userbuf(struct NineDevice9 *device)
 
     if (context->swvp) {
         prepare_vs_constants_userbuf_swvp(device);
-        return;
+        return true;
     }
 
     if (device->driver_caps.emulate_ucp) {
@@ -510,7 +510,7 @@ prepare_vs_constants_userbuf(struct NineDevice9 *device)
     }
 
     if (!cb.buffer_size)
-        return;
+        return true;
 
     if (context->vs->lconstf.ranges) {
         /* TODO: Can we make it so that we don't have to copy everything ? */
@@ -544,7 +544,10 @@ prepare_vs_constants_userbuf(struct NineDevice9 *device)
                   &(cb.buffer),
                   (void**)&upload_ptr);
 
-    assert(cb.buffer && upload_ptr);
+    if (unlikely(!cb.buffer || !upload_ptr)) {
+        pipe_resource_reference(&cb.buffer, NULL);
+        return false;
+    }
 
     if (!context->cso_shader.vs_const_ranges) {
         memcpy(upload_ptr, cb.user_buffer, cb.buffer_size);
@@ -571,9 +574,10 @@ prepare_vs_constants_userbuf(struct NineDevice9 *device)
 
     context->changed.group &= ~NINE_STATE_VS_CONST;
     context->commit |= NINE_STATE_COMMIT_CONST_VS;
+    return true;
 }
 
-static void
+static bool
 prepare_ps_constants_userbuf(struct NineDevice9 *device)
 {
     struct nine_context *context = &device->context;
@@ -616,7 +620,7 @@ prepare_ps_constants_userbuf(struct NineDevice9 *device)
     context->ps_const_f[4 * (NINE_MAX_CONST_PS_SPE_OFFSET + 14)] = context->rs[D3DRS_ALPHAREF] / 255.f;
 
     if (!cb.buffer_size)
-        return;
+        return true;
 
     u_upload_alloc(context->pipe->const_uploader,
                   0,
@@ -626,7 +630,10 @@ prepare_ps_constants_userbuf(struct NineDevice9 *device)
                   &(cb.buffer),
                   (void**)&upload_ptr);
 
-    assert(cb.buffer && upload_ptr);
+    if (unlikely(!cb.buffer || !upload_ptr)) {
+        pipe_resource_reference(&cb.buffer, NULL);
+        return false;
+    }
 
     if (!context->cso_shader.ps_const_ranges) {
         memcpy(upload_ptr, cb.user_buffer, cb.buffer_size);
@@ -653,6 +660,7 @@ prepare_ps_constants_userbuf(struct NineDevice9 *device)
 
     context->changed.group &= ~NINE_STATE_PS_CONST;
     context->commit |= NINE_STATE_COMMIT_CONST_PS;
+    return true;
 }
 
 static inline uint32_t
@@ -694,6 +702,9 @@ prepare_vs(struct NineDevice9 *device, uint8_t shader_changed)
         /* Bound dummy sampler. */
         changed_group |= NINE_STATE_SAMPLER;
 
+    /* A new variant may use a different packed constant layout. */
+    if (has_key_changed)
+        changed_group |= NINE_STATE_VS_CONST;
     context->commit |= NINE_STATE_COMMIT_VS;
     return changed_group;
 }
@@ -725,6 +736,9 @@ prepare_ps(struct NineDevice9 *device, uint8_t shader_changed)
         /* Bound dummy sampler. */
         changed_group |= NINE_STATE_SAMPLER;
 
+    /* A new variant may use a different packed constant layout. */
+    if (has_key_changed)
+        changed_group |= NINE_STATE_PS_CONST;
     context->commit |= NINE_STATE_COMMIT_PS;
     return changed_group;
 }
@@ -1270,12 +1284,20 @@ nine_update_state(struct NineDevice9 *device)
     if (unlikely(!context->programmable_vs || !context->ps) && !nine_ff_update(device))
         return false;
     group = context->changed.group;
+    /* Only PS 1.1-1.3 derive projected coordinates from the declaration. */
+    if ((group & (NINE_STATE_VDECL | NINE_STATE_VS)) &&
+        context->ps && context->ps->byte_code.version < 0x14)
+        group |= NINE_STATE_PS_PARAMS_MISC;
 
     if (group & (NINE_STATE_SHADER_CHANGE_VS | NINE_STATE_SHADER_CHANGE_PS)) {
         if (group & NINE_STATE_SHADER_CHANGE_VS)
-            group |= prepare_vs(device, (group & NINE_STATE_VS) != 0); /* may set NINE_STATE_RASTERIZER and NINE_STATE_SAMPLER*/
+            group |= prepare_vs(device, (group & NINE_STATE_VS) != 0);
+        if (unlikely(!context->cso_shader.vs))
+            goto retry_draw;
         if (group & NINE_STATE_SHADER_CHANGE_PS)
             group |= prepare_ps(device, (group & NINE_STATE_PS) != 0);
+        if (unlikely(!context->cso_shader.ps))
+            goto retry_draw;
     }
 
     if (group & (NINE_STATE_COMMON | NINE_STATE_VS)) {
@@ -1298,10 +1320,12 @@ nine_update_state(struct NineDevice9 *device)
             prepare_rasterizer(device);
         if (group & (NINE_STATE_TEXTURE | NINE_STATE_SAMPLER))
             update_textures_and_samplers(device);
-        if ((group & (NINE_STATE_VS_CONST | NINE_STATE_VS | NINE_STATE_SWVP)) && context->programmable_vs)
-            prepare_vs_constants_userbuf(device);
-        if ((group & (NINE_STATE_PS_CONST | NINE_STATE_PS)) && context->ps)
-            prepare_ps_constants_userbuf(device);
+        if ((group & (NINE_STATE_VS_CONST | NINE_STATE_VS | NINE_STATE_SWVP)) && context->programmable_vs &&
+            !prepare_vs_constants_userbuf(device))
+            goto retry_draw;
+        if ((group & (NINE_STATE_PS_CONST | NINE_STATE_PS)) && context->ps &&
+            !prepare_ps_constants_userbuf(device))
+            goto retry_draw;
     }
 
     if (context->changed.vtxbuf)
@@ -1357,6 +1381,12 @@ nine_update_state(struct NineDevice9 *device)
 
     DBG("finished\n");
     return true;
+
+retry_draw:
+    /* Keep derived state as well as explicit changes. A later draw may
+     * restore the previous shader key after a failed variant switch. */
+    context->changed.group |= group | NINE_STATE_VS | NINE_STATE_PS;
+    return false;
 }
 
 #define RESZ_CODE 0x7fa05000
@@ -1483,6 +1513,7 @@ CSMT_ITEM_NO_WAIT(nine_context_set_render_state,
     if (unlikely(State == D3DRS_ALPHATESTENABLE && (context->rs[NINED3DRS_ALPHACOVERAGE] & 2))) {
         context->rs[NINED3DRS_ALPHACOVERAGE] &= 6;
         context->rs[NINED3DRS_ALPHACOVERAGE] |= (Value ? 1 : 0);
+        context->changed.group |= NINE_STATE_BLEND;
     }
 
     context->rs[State] = nine_fix_render_state_value(State, Value);
@@ -2079,6 +2110,7 @@ CSMT_ITEM_NO_WAIT(nine_context_set_texture_stage_state,
     case D3DTSS_BUMPENVLOFFSET:
         bumpmap_index = 4 * 8 + 2 * Stage + 1;
         break;
+    case D3DTSS_TEXCOORDINDEX:
     case D3DTSS_TEXTURETRANSFORMFLAGS:
         context->changed.group |= NINE_STATE_PS_PARAMS_MISC;
         break;
@@ -2091,8 +2123,12 @@ CSMT_ITEM_NO_WAIT(nine_context_set_texture_stage_state,
         context->changed.group |= NINE_STATE_PS_CONST;
     }
 
-    context->changed.group |= NINE_STATE_FF_PS_CONSTS;
-    context->ff.changed.tex_stage[Stage][Type / 32] |= 1 << (Type % 32);
+    /* Operators and selectors affect the shader key, not the constant data. */
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    if (bumpmap_index >= 0 || Type == D3DTSS_CONSTANT)
+#endif
+        context->changed.group |= NINE_STATE_FF_PS_CONSTS;
+    context->ff.changed.tex_stage[Stage][Type / 32] |= 1u << (Type % 32);
 }
 
 CSMT_ITEM_NO_WAIT(nine_context_set_clip_plane,

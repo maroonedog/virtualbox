@@ -4109,7 +4109,6 @@ nine_translate_shader(struct NineDevice9 *device, struct nine_shader_info *info,
          * we first try with swvp. */
         if (IS_PS)
             ERR("Encountered buggy shader\n");
-        ureg_destroy(tx->ureg);
         hr = D3DERR_INVALIDCALL;
         goto out;
     }
@@ -4121,12 +4120,6 @@ nine_translate_shader(struct NineDevice9 *device, struct nine_shader_info *info,
         int i, j, num_ranges, prev;
 
         DBG("Recompiling shader for constant compaction\n");
-        ureg_destroy(tx->ureg);
-
-        if (tx->num_inst_labels)
-            FREE(tx->inst_labels);
-        FREE(tx->lconstf);
-        FREE(tx->regs.r);
 
         num_ranges = 0;
         prev = -2;
@@ -4140,6 +4133,7 @@ nine_translate_shader(struct NineDevice9 *device, struct nine_shader_info *info,
         slot_map = MALLOC(NINE_MAX_CONST_ALL_VS * sizeof(unsigned));
         const_ranges = CALLOC(num_ranges + 1, 2 * sizeof(unsigned)); /* ranges stop when last is of size 0 */
         if (!slot_map || !const_ranges) {
+            FREE(slot_map);
             hr = E_OUTOFMEMORY;
             goto out;
         }
@@ -4159,14 +4153,26 @@ nine_translate_shader(struct NineDevice9 *device, struct nine_shader_info *info,
             }
         }
 
+        /* Keep the first pass intact until both allocations succeed.
+         * tx_ctor clears all fields before attempting the second pass. */
+        ureg_destroy(tx->ureg);
+
+        if (tx->num_inst_labels)
+            FREE(tx->inst_labels);
+        FREE(tx->lconstf);
+        FREE(tx->regs.r);
         if (tx_ctor(tx, screen, info) == E_OUTOFMEMORY) {
+            FREE(slot_map);
             hr = E_OUTOFMEMORY;
             goto out;
         }
         tx->always_output_pointsize = device->driver_caps.always_output_pointsize;
         tx->slot_map = slot_map;
         parse_shader(tx);
-        assert(!tx->failure);
+        if (tx->failure) {
+            hr = D3DERR_INVALIDCALL;
+            goto out;
+        }
 #if !defined(NDEBUG)
         i = 0;
         j = 0;
@@ -4190,11 +4196,11 @@ nine_translate_shader(struct NineDevice9 *device, struct nine_shader_info *info,
         data = MALLOC(tx->num_lconstf * 4 * sizeof(float));
         if (!data)
             goto out;
-        info->lconstf.data = data;
-
         indices = MALLOC(tx->num_lconstf * sizeof(indices[0]));
-        if (!indices)
+        if (!indices) {
+            FREE(data);
             goto out;
+        }
 
         /* lazy sort, num_lconstf should be small */
         for (n = 0; n < tx->num_lconstf; ++n) {
@@ -4214,8 +4220,10 @@ nine_translate_shader(struct NineDevice9 *device, struct nine_shader_info *info,
         ranges = MALLOC(n * sizeof(ranges[0]));
         if (!ranges) {
             FREE(indices);
+            FREE(data);
             goto out;
         }
+        info->lconstf.data = data;
         info->lconstf.ranges = ranges;
 
         k = 0;
@@ -4276,6 +4284,7 @@ nine_translate_shader(struct NineDevice9 *device, struct nine_shader_info *info,
         info->cso = nine_create_shader_with_so_and_destroy(tx->ureg, pipe, &(info->so));
     } else
         info->cso = nine_create_shader_with_so_and_destroy(tx->ureg, pipe, NULL);
+    tx->ureg = NULL; /* consumed by nine_create_shader_with_so_and_destroy */
     if (!info->cso) {
         hr = D3DERR_DRIVERINTERNALERROR;
         FREE(info->lconstf.data);
@@ -4287,6 +4296,8 @@ nine_translate_shader(struct NineDevice9 *device, struct nine_shader_info *info,
     const_ranges = NULL;
     info->byte_size = (tx->parse - tx->byte_code) * sizeof(DWORD);
 out:
+    if (tx->ureg)
+        ureg_destroy(tx->ureg);
     if (const_ranges)
         FREE(const_ranges);
     tx_dtor(tx);

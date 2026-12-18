@@ -277,18 +277,18 @@ need_tex_readback(struct svga_transfer *st)
 }
 
 
-static void
+static bool
 readback_texture_surface(struct svga_context *svga,
-                         struct svga_texture *tex,
                          struct svga_winsys_surface *surf)
 {
-   SVGA_RETRY(svga, SVGA3D_ReadbackGBSurface(svga->swc, surf));
-
-   /* Mark the texture surface as UPDATED */
-   tex->surface_state = SVGA_SURFACE_STATE_UPDATED;
+   enum pipe_error ret;
+   SVGA_RETRY_OOM(svga, ret, SVGA3D_ReadbackGBSurface(svga->swc, surf));
+   if (ret != PIPE_OK)
+      return false;
 
    svga->hud.num_readbacks++;
    SVGA_STATS_COUNT_INC(svga_sws(svga), SVGA_STATS_COUNT_TEXREADBACK);
+   return true;
 }
 
 /**
@@ -387,16 +387,31 @@ svga_texture_transfer_map_direct(struct svga_context *svga,
 
       if (!svga->swc->force_coherent || tex->imported) {
          /* Readback the whole surface */
-         readback_texture_surface(svga, tex, surf);
+         if (!readback_texture_surface(svga, surf))
+            return NULL;
 #ifdef VBOX_WITH_MESA3D_NINE_SVGA
          if (svga_can_reuse_readback(tex)) {
             svga_context_flush(svga, &tex->readback_fence);
+            if (!tex->readback_fence)
+               return NULL;
+            /* All direct maps check this fence before using the guest copy. */
+            tex->surface_state = SVGA_SURFACE_STATE_UPDATED;
             if (!svga_texture_readback_ready(tex, usage))
                return NULL;
          }
          else
 #endif
-            svga_context_finish(svga);
+         {
+            struct pipe_screen *screen = texture->screen;
+            struct pipe_fence_handle *fence = NULL;
+            svga_context_flush(svga, &fence);
+            if (!fence)
+               return NULL;
+            bool ready = screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
+            screen->fence_reference(screen, &fence, NULL);
+            if (!ready)
+               return NULL;
+         }
       }
       /*
        * Note: if PIPE_MAP_DISCARD_WHOLE_RESOURCE were specified

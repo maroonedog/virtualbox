@@ -1488,8 +1488,9 @@ nine_ff_build_ps(struct NineDevice9 *device, struct nine_ff_ps_key *key)
                 else {
                     struct ureg_dst tmp = ureg_DECL_temporary(ureg);
                     ureg_RCP(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_X), ureg_scalar(texture_coord, dim-1));
-                    ureg_MUL(ureg, ps.rTmp, _X(tmp), texture_coord);
-                    ureg_TEX(ureg, ps.rTex, target, ps.rTmpSrc, ps.s[s]);
+                    /* rTmp is D3DTA_TEMP and may still carry a previous stage's alpha. */
+                    ureg_MUL(ureg, tmp, _X(tmp), texture_coord);
+                    ureg_TEX(ureg, ps.rTex, target, ureg_src(tmp), ps.s[s]);
                     ureg_release_temporary(ureg, tmp);
                 }
             } else {
@@ -1737,6 +1738,11 @@ nine_ff_get_vs(struct NineDevice9 *device)
         key.tc_dim_output |= dim << (s * 3);
     }
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* The last selection is owned by the table. Compare the complete key. */
+    if (device->ff.vs && !memcmp(device->ff.vs->ff_key, &key, sizeof(key)))
+        return device->ff.vs;
+#endif
     DBG("VS ff key hash: %x\n", nine_ff_vs_key_hash(&key));
     vs = util_hash_table_get(device->ff.ht_vs, &key);
     if (vs)
@@ -1867,6 +1873,17 @@ nine_ff_get_ps(struct NineDevice9 *device)
         key.ts[s-1].resultarg = 0;
 
     key.projected = nine_ff_get_projected_key_ff(context);
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* Ignore texture changes on stages which emit no sampling instruction. */
+    for (unsigned i = 0; i < s; ++i) {
+        if (!nine_ff_stage_uses_texture(&key, i)) {
+            key.ts[i].textarget = 0;
+            key.projected &= ~(3u << (2 * i));
+        }
+    }
+    /* Discard projection bits for disabled stages as well. */
+    key.projected &= (1u << (2 * s)) - 1;
+#endif
     key.specular = !!context->rs[D3DRS_SPECULARENABLE];
     key.flatshade = context->rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT;
 
@@ -1879,6 +1896,11 @@ nine_ff_get_ps(struct NineDevice9 *device)
         key.fog_source = !context->zfog;
     key.alpha_test_emulation = context->rs[NINED3DRS_EMULATED_ALPHATEST] & 0x7;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* The last selection is owned by the table. Compare the complete key. */
+    if (device->ff.ps && !memcmp(device->ff.ps->ff_key, &key, sizeof(key)))
+        return device->ff.ps;
+#endif
     DBG("PS ff key hash: %x\n", nine_ff_ps_key_hash(&key));
     ps = util_hash_table_get(device->ff.ht_ps, &key);
     if (ps)
@@ -2221,6 +2243,7 @@ nine_ff_prune_vs(struct NineDevice9 *device)
     if (device->ff.num_vs > 1024) {
         /* could destroy the bound one here, so unbind */
         context->pipe->bind_vs_state(context->pipe, NULL);
+        device->ff.vs = NULL;
         util_hash_table_foreach(device->ff.ht_vs, nine_ff_ht_delete_cb, NULL);
         _mesa_hash_table_clear(device->ff.ht_vs, NULL);
         device->ff.num_vs = 0;
@@ -2235,6 +2258,7 @@ nine_ff_prune_ps(struct NineDevice9 *device)
     if (device->ff.num_ps > 1024) {
         /* could destroy the bound one here, so unbind */
         context->pipe->bind_fs_state(context->pipe, NULL);
+        device->ff.ps = NULL;
         util_hash_table_foreach(device->ff.ht_ps, nine_ff_ht_delete_cb, NULL);
         _mesa_hash_table_clear(device->ff.ht_ps, NULL);
         device->ff.num_ps = 0;

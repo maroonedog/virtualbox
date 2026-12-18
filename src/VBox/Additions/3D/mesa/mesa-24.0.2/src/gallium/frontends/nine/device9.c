@@ -2748,7 +2748,7 @@ NineDevice9_GetTextureStageState( struct NineDevice9 *This,
     user_assert(!This->pure, D3DERR_INVALIDCALL);
     user_assert(pValue != NULL, D3DERR_INVALIDCALL);
     user_assert(Stage < ARRAY_SIZE(state->ff.tex_stage), D3DERR_INVALIDCALL);
-    user_assert(Type < ARRAY_SIZE(state->ff.tex_stage[0]), D3DERR_INVALIDCALL);
+    user_assert((unsigned)Type < ARRAY_SIZE(state->ff.tex_stage[0]) && Type != 0, D3DERR_INVALIDCALL);
 
     *pValue = state->ff.tex_stage[Stage][Type];
 
@@ -2767,13 +2767,17 @@ NineDevice9_SetTextureStageState( struct NineDevice9 *This,
     nine_dump_D3DTSS_value(DBG_FF, Type, Value);
 
     user_assert(Stage < ARRAY_SIZE(state->ff.tex_stage), D3DERR_INVALIDCALL);
-    user_assert(Type < ARRAY_SIZE(state->ff.tex_stage[0]), D3DERR_INVALIDCALL);
+    user_assert((unsigned)Type < ARRAY_SIZE(state->ff.tex_stage[0]) && Type != 0, D3DERR_INVALIDCALL);
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    if (!This->is_recording && state->ff.tex_stage[Stage][Type] == Value)
+        return D3D_OK;
+#endif
     state->ff.tex_stage[Stage][Type] = Value;
 
     if (unlikely(This->is_recording)) {
         state->changed.group |= NINE_STATE_FF_PS_CONSTS;
-        state->ff.changed.tex_stage[Stage][Type / 32] |= 1 << (Type % 32);
+        state->ff.changed.tex_stage[Stage][Type / 32] |= 1u << (Type % 32);
     } else
         nine_context_set_texture_stage_state(This, Stage, Type, Value);
 
@@ -2793,6 +2797,7 @@ NineDevice9_GetSamplerState( struct NineDevice9 *This,
                 (Sampler >= D3DVERTEXTEXTURESAMPLER0 &&
                  Sampler <= D3DVERTEXTEXTURESAMPLER3), D3DERR_INVALIDCALL);
 
+    user_assert((unsigned)Type < D3DSAMP_COUNT && Type != 0, D3DERR_INVALIDCALL);
     if (Sampler >= D3DDMAPSAMPLER)
         Sampler = Sampler - D3DDMAPSAMPLER + NINE_MAX_SAMPLERS_PS;
 
@@ -2816,6 +2821,7 @@ NineDevice9_SetSamplerState( struct NineDevice9 *This,
                 (Sampler >= D3DVERTEXTEXTURESAMPLER0 &&
                  Sampler <= D3DVERTEXTEXTURESAMPLER3), D3DERR_INVALIDCALL);
 
+    user_assert((unsigned)Type < D3DSAMP_COUNT && Type != 0, D3DERR_INVALIDCALL);
     if (Sampler >= D3DDMAPSAMPLER)
         Sampler = Sampler - D3DDMAPSAMPLER + NINE_MAX_SAMPLERS_PS;
 

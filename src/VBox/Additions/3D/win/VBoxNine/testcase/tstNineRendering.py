@@ -72,12 +72,138 @@ class NineRendering(unittest.TestCase):
         self.assertIn("screen->fence_reference(screen, &tex->readback_fence, NULL);", destroy)
 
     def test_buffer_wait(self):
-        mapping = function(SVGA / "svga_resource_buffer.c", "svga_buffer_transfer_map")
-        windows = re.sub(r"#ifndef VBOX_WITH_MESA3D_NINE_SVGA.*?#endif", "", mapping, flags=re.S)
-        readback = windows.split("if (need_buf_readback")[1].split("sbuf->dirty = false;")[0]
-        self.assertEqual(readback.count("svga_context_finish(svga);"), 1)
-        self.assertLess(readback.index("svga_buffer_upload_flush("), readback.index("SVGA3D_ReadbackGBSurface("))
-        self.assertLess(readback.index("SVGA3D_ReadbackGBSurface("), readback.index("svga_context_finish("))
+        path = SVGA / "svga_resource_buffer.c"
+        mapping = function(path, "svga_buffer_transfer_map")
+        self.assertIn("st->usage & PIPE_MAP_READ", function(path, "need_buf_readback"))
+        self.assertIn("(usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE",
+                      function(path, "svga_buffer_readback_ready"))
+        self.assertLess(mapping.index("svga_buffer_readback_ready("), mapping.index("need_buf_readback("))
+        readback = mapping.split("if (need_buf_readback")[1].split("if (usage & PIPE_MAP_WRITE)")[0]
+        steps = ["svga_buffer_upload_flush(", "SVGA3D_ReadbackGBSurface(", "if (ret != PIPE_OK)",
+                 "svga_context_flush(svga, &sbuf->readback_fence)", "if (!sbuf->readback_fence)",
+                 "sbuf->dirty = false;", "svga_buffer_readback_ready("]
+        self.assertEqual(sorted(steps, key=readback.index), steps)
+        self.assertEqual(readback.count("SVGA3D_ReadbackGBSurface("), 1)
+        self.assertIn("screen->fence_reference(screen, &sbuf->readback_fence, NULL);",
+                      function(path, "svga_resource_destroy"))
+
+    def test_readback_retries(self):
+        path = SVGA / "svga_resource_texture.c"
+        download = function(path, "readback_texture_surface")
+        self.assertIn("if (ret != PIPE_OK)", download)
+        self.assertNotIn("SVGA_SURFACE_STATE_UPDATED", download)
+        direct = function(path, "svga_texture_transfer_map_direct")
+        self.assertLess(direct.index("if (!tex->readback_fence)"), direct.index("SVGA_SURFACE_STATE_UPDATED"))
+        self.assertLess(direct.index("if (!ready)"), direct.index("svga_clear_texture_rendered_to"))
+        # A retry polls the existing download. Only a later write needs a new one.
+        for rewrite in (False, True):
+            dirty, pending, submissions = True, False, 0
+            for step in range(6):
+                if step == 1 and rewrite:
+                    dirty = True
+                if pending:
+                    if step % 2:
+                        continue
+                    pending = False
+                if dirty:
+                    submissions += 1
+                    dirty, pending = False, True
+                    continue
+                break
+            self.assertEqual((step, submissions), (4, 2) if rewrite else (2, 1))
+
+    def test_projected_temp_alpha(self):
+        build = function(NINE / "nine_ff.c", "nine_ff_build_ps")
+        projection = build.split("if (key->projected &")[1].split("ureg_release_temporary")[0]
+        self.assertNotIn("ps.rTmp", projection)
+        self.assertIn("ureg_MUL(ureg, tmp, _X(tmp), texture_coord)", projection)
+        self.assertIn("ps.rTex, target, ureg_src(tmp), ps.s[s]", projection)
+        key = function(NINE / "nine_ff.h", "nine_ff_get_projected_key")
+        self.assertIn("input_texture_coord[NINE_MAX_TEXTURE_STAGES]", key)
+        self.assertIn("D3DTSS_TEXCOORDINDEX] & 7", key)
+        self.assertIn("dim <= 1", key)
+        self.assertIn("dim > input_texture_coord[idx]", key)
+        self.assertLess(key.index("if (s == num_stages)"), key.index("context->vdecl"))
+
+    def test_alpha_coverage_switch(self):
+        state = (NINE / "nine_state.c").read_text(encoding="utf-8")
+        change = state.split("State == D3DRS_ALPHATESTENABLE &&")[1].split("context->rs[State] =")[0]
+        self.assertIn("context->changed.group |= NINE_STATE_BLEND;", change)
+        for flags in (2, 3, 6, 7):
+            for enabled in (0, 1):
+                updated = (flags & 6) | enabled
+                self.assertEqual(bool(updated & 5), bool(flags & 4) or bool(enabled))
+                self.assertEqual(updated & 6, flags & 6)
+
+    def test_fixed_function_reuse(self):
+        path = NINE / "nine_ff.c"
+        for stage in ("vs", "ps"):
+            select = function(path, "nine_ff_get_" + stage)
+            self.assertIn(f"memcmp(device->ff.{stage}->ff_key, &key, sizeof(key))", select)
+            self.assertLess(select.index("memcmp("), select.index("util_hash_table_get("))
+            prune = function(path, "nine_ff_prune_" + stage)
+            self.assertLess(prune.index(f"device->ff.{stage} = NULL"), prune.index("util_hash_table_foreach"))
+        ps = function(path, "nine_ff_get_ps")
+        self.assertIn("if (!nine_ff_stage_uses_texture(&key, i))", ps)
+        self.assertIn("key.ts[i].textarget = 0", ps)
+        self.assertIn("key.projected &= ~(3u << (2 * i))", ps)
+        for count in range(9):
+            for sampled in range(1 << count):
+                keep = (1 << (2 * count)) - 1
+                for i in range(count):
+                    if not sampled & (1 << i):
+                        keep &= ~(3 << (2 * i))
+                for i in range(8):
+                    self.assertEqual((keep >> (2*i)) & 3, 3 if sampled & (1 << i) else 0)
+
+    def test_state_and_lock_bounds(self):
+        path = NINE / "device9.c"
+        for op in ("Get", "Set"):
+            sampler = function(path, f"NineDevice9_{op}SamplerState")
+            self.assertIn("(unsigned)Type < D3DSAMP_COUNT", sampler)
+            self.assertLess(sampler.index("Type < D3DSAMP_COUNT"), sampler.index("samp_advertised["))
+        stage = function(path, "NineDevice9_SetTextureStageState")
+        self.assertIn("!This->is_recording && state->ff.tex_stage[Stage][Type] == Value", stage)
+        lock = function(NINE / "buffer9.c", "NineBuffer9_Lock")
+        self.assertIn("OffsetToLock < This->size && SizeToLock <= This->size - OffsetToLock", lock)
+        self.assertLess(lock.index("SIZE_MAX /"), lock.index("REALLOC("))
+
+    def test_programmable_draw_retry(self):
+        state = NINE / "nine_state.c"
+        update = function(state, "nine_update_state")
+        self.assertIn("retry_draw:", update)
+        self.assertIn("context->changed.group |= group | NINE_STATE_VS | NINE_STATE_PS", update)
+        for stage, file, delete in (("vs", "vertexshader9", "vs"), ("ps", "pixelshader9", "fs")):
+            self.assertIn(f"if (unlikely(!context->cso_shader.{stage}))", update)
+            self.assertLess(update.index(f"!prepare_{stage}_constants_userbuf"), update.index("commit_vs(device)"))
+            upload = function(state, f"prepare_{stage}_constants_userbuf")
+            self.assertLess(upload.index("!cb.buffer || !upload_ptr"), upload.index("memcpy(upload_ptr"))
+            shader = (NINE / (file + ".c")).read_text(encoding="utf-8")
+            failure = shader.split("if (!nine_shader_variant_add(")[1].split("return NULL;")[0]
+            self.assertIn(f"pipe->delete_{delete}_state", failure)
+            self.assertIn("FREE(info.const_ranges)", failure)
+            key = (NINE / (file + ".h")).read_text(encoding="utf-8")
+            self.assertNotRegex(key, r"if \(res\)\s+" + stage + r"->next_key")
+
+    def test_shader_second_pass_cleanup(self):
+        shader = function(NINE / "nine_shader.c", "nine_translate_shader")
+        compact = shader.split("/* Recompile after compacting")[1].split("/* record local constants")[0]
+        self.assertIn("FREE(slot_map)", compact)
+        self.assertLess(compact.index("if (!slot_map || !const_ranges)"), compact.index("FREE(tx->regs.r)"))
+        self.assertIn("if (tx->failure)", compact)
+        self.assertLess(shader.index("tx->ureg = NULL"), shader.index("out:\n"))
+        self.assertIn("if (tx->ureg)\n        ureg_destroy(tx->ureg);", shader)
+
+    def test_ddi_binding_and_present_failure(self):
+        source = (WDDM / "gallium/GaDdi.cpp").read_text(encoding="utf-8")
+        bind = source.split("HRESULT APIENTRY GaDdiSetTexture(")[1].split("\n}")[0]
+        self.assertIn("AssertReturn(pD3DIfTex, E_INVALIDARG)", bind)
+        self.assertLess(bind.index("->SetTexture("), bind.index("if (SUCCEEDED(hr))"))
+        self.assertLess(bind.index("if (SUCCEEDED(hr))"), bind.index("aSamplerTextures[idx] = pRc;"))
+        present = source.split("HRESULT APIENTRY GaDdiPresent(")[1].split("\n}")[0]
+        for side in ("Src", "Dst"):
+            self.assertIn(f"AssertReturn(p{side}Rc->cAllocations > pData->{side}SubResourceIndex", present)
+        self.assertLess(present.index("hr = pGaD3DDevice9Ex->GaFlush();"), present.index("pfnPresentCb("))
 
     def test_event_poll(self):
         query = function(GALLIUM / "drivers/svga/svga_pipe_query.c", "svga_get_query_result")

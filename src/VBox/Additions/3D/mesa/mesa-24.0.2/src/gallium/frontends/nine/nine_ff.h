@@ -69,20 +69,22 @@ nine_ff_get_projected_key(struct nine_context *context, unsigned num_stages)
 {
     unsigned s, i;
     uint16_t projected = 0;
-#ifndef VBOX_WITH_MESA3D_COMPILE
-    int8_t input_texture_coord[num_stages];
-    memset(&input_texture_coord, 0, sizeof(input_texture_coord));
-#else
-    int8_t *input_texture_coord = (int8_t *)alloca(num_stages);
-    memset(input_texture_coord, 0, num_stages);
-#endif
+    /* Most draws do not project coordinates. Skip the declaration scan. */
+    for (s = 0; s < num_stages; ++s)
+        if (context->ff.tex_stage[s][D3DTSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED)
+            break;
+    if (s == num_stages)
+        return 0;
+
+    /* A PS 1.x stage can use any of the eight input coordinate sets. */
+    int8_t input_texture_coord[NINE_MAX_TEXTURE_STAGES] = {0};
 
     if (context->vdecl) {
         for (i = 0; i < context->vdecl->nelems; i++) {
             uint16_t usage = context->vdecl->usage_map[i];
             if (usage % NINE_DECLUSAGE_COUNT == NINE_DECLUSAGE_TEXCOORD) {
                 s = usage / NINE_DECLUSAGE_COUNT;
-                if (s < num_stages)
+                if (s < NINE_MAX_TEXTURE_STAGES)
                     input_texture_coord[s] = nine_decltype_get_dim(context->vdecl->decls[i].Type);
             }
         }
@@ -93,18 +95,21 @@ nine_ff_get_projected_key(struct nine_context *context, unsigned num_stages)
         unsigned dim = context->ff.tex_stage[s][D3DTSS_TEXTURETRANSFORMFLAGS] & 0x7;
         unsigned proj = !!(context->ff.tex_stage[s][D3DTSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED);
 
-        if (!context->vs) {
+        if (!proj)
+            continue;
+        if (!context->programmable_vs) {
+            unsigned idx = context->ff.tex_stage[s][D3DTSS_TEXCOORDINDEX] & 7;
             if (dim > 4)
-                dim = input_texture_coord[s];
+                dim = input_texture_coord[idx];
 
             if (!dim && gen == NINED3DTSS_TCI_PASSTHRU)
-                dim = input_texture_coord[s];
+                dim = input_texture_coord[idx];
             else if (!dim)
                 dim = 4;
 
-            if (dim == 1) /* NV behaviour */
+            if (dim <= 1) /* NV behaviour */
                 proj = 0;
-            if (dim > input_texture_coord[s] && gen == NINED3DTSS_TCI_PASSTHRU)
+            if (dim > input_texture_coord[idx] && gen == NINED3DTSS_TCI_PASSTHRU)
                 proj = 0;
         } else {
             dim = 4;
