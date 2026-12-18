@@ -1,0 +1,46 @@
+name: VirtualBox 7.2.22 ARM64 build
+on:
+  workflow_dispatch:
+  push:
+    branches: ['build/arm64-7.2.22']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'maroonedog/virtualbox' && github.ref == 'refs/heads/build/arm64-7.2.22'
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Limit runner usage for platform-specific CI fixes. Default to both.
+        os: ${{ fromJSON(startsWith(github.event.head_commit.message, 'CI(win) ') && '["windows-2022"]' || startsWith(github.event.head_commit.message, 'CI(mac) ') && '["macos-15"]' || '["macos-15","windows-2022"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: true
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Compile macOS ARM64 host and Metal backend
+        if: runner.os == 'macOS'
+        run: bash tools/bin/ci-darwin-arm64.sh
+      - name: Cross-compile Windows ARM64 WDDM drivers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/bin/ci-windows-arm64.ps1
+      - name: Preserve verified graphics components if the full build fails
+        if: failure() && hashFiles('verified-components/*') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VirtualBox-7.2.22-${{ runner.os }}-arm64-components-only
+          path: verified-components/*
+          retention-days: 7
+          if-no-files-found: error
+      - name: Collect build output
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VirtualBox-7.2.22-${{ runner.os }}-arm64-development
+          path: build-results/*
+          retention-days: 7
+          if-no-files-found: error

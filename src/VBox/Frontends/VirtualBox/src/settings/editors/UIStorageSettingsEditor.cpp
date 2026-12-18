@@ -34,6 +34,8 @@
 #include <QCommonStyle>
 #include <QDrag>
 #include <QDragMoveEvent>
+#include <QFile>
+#include <QFileInfo>
 #include <QGridLayout>
 #include <QItemDelegate>
 #include <QLabel>

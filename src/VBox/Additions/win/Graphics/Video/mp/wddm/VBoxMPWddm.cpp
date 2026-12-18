@@ -1099,6 +1099,36 @@ NTSTATUS DxgkDdiAddDevice(
     return Status;
 }
 
+/* Shared by normal stop and the failure path before GaAdapterStart. */
+static NTSTATUS vboxWddmReleaseDisplayResources(PVBOXMP_DEVEXT pDevExt)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    VBoxWddmSlTerm(pDevExt);
+
+    vboxVideoCmTerm(&pDevExt->CmMgr);
+
+    vboxVideoCmTerm(&pDevExt->SeamlessCtxMgr);
+
+    int rc = vboxWddmFreeDisplays(pDevExt);
+#if defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86)
+    if (RT_SUCCESS(rc))
+        VBoxFreeDisplaysHGSMI(VBoxCommonFromDeviceExt(pDevExt));
+#endif
+    AssertRC(rc);
+    if (RT_SUCCESS(rc))
+    {
+        vboxWddmVGuidFree(pDevExt);
+
+        VBoxWddmVModesCleanup();
+        /* revert back to the state we were right after the DxgkDdiAddDevice */
+        vboxWddmDevExtZeroinit(pDevExt, pDevExt->pPDO);
+    }
+    else
+        Status = STATUS_UNSUCCESSFUL;
+
+    return Status;
+}
+
 NTSTATUS DxgkDdiStartDevice(
     IN CONST PVOID  MiniportDeviceContext,
     IN PDXGK_START_INFO  DxgkStartInfo,
@@ -1192,7 +1222,13 @@ NTSTATUS DxgkDdiStartDevice(
                                                                           | VBVA_SCREEN_F_BLANK
                                                                           | VBVA_SCREEN_F_BLANK2;
 
-                vboxWddmSetupDisplaysNew(pDevExt);
+                Status = vboxWddmSetupDisplaysNew(pDevExt);
+                if (!NT_SUCCESS(Status))
+                {
+                    LOGREL(("WDDM: VRAM mapping failed Status(0x%x)", Status));
+                    vboxWddmVGuidFree(pDevExt);
+                    return Status;
+                }
 #endif /* !(defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86)) */
                 {
                     LOGREL(("using HGSMI"));
@@ -1330,7 +1366,14 @@ NTSTATUS DxgkDdiStartDevice(
                         }
                     }
 
-                    VBoxWddmVModesInit(pDevExt);
+                    int const rcModes = VBoxWddmVModesInit(pDevExt);
+                    if (RT_FAILURE(rcModes))
+                    {
+                        LOGREL(("WDDM: display mode initialization failed rc=%d", rcModes));
+                        NTSTATUS const rcCleanup = vboxWddmReleaseDisplayResources(pDevExt);
+                        AssertNtStatusSuccess(rcCleanup);
+                        return rcModes == VERR_NO_MEMORY ? STATUS_NO_MEMORY : STATUS_UNSUCCESSFUL;
+                    }
 
 #ifdef VBOX_WITH_VMSVGA
                     if (pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA)
@@ -1392,7 +1435,6 @@ NTSTATUS DxgkDdiStopDevice(
     vboxVDbgBreakFv();
 
     PVBOXMP_DEVEXT pDevExt = (PVBOXMP_DEVEXT)MiniportDeviceContext;
-    NTSTATUS Status = STATUS_SUCCESS;
 
 #ifdef VBOX_WITH_VMSVGA
      if (pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA)
@@ -1401,35 +1443,7 @@ NTSTATUS DxgkDdiStopDevice(
      }
 #endif
 
-    VBoxWddmSlTerm(pDevExt);
-
-    vboxVideoCmTerm(&pDevExt->CmMgr);
-
-    vboxVideoCmTerm(&pDevExt->SeamlessCtxMgr);
-
-    /* do everything we did on DxgkDdiStartDevice in the reverse order */
-#if 0
-    vboxShRcTreeTerm(pDevExt);
-#endif
-
-    int rc = vboxWddmFreeDisplays(pDevExt);
-#if defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86)
-    if (RT_SUCCESS(rc))
-        VBoxFreeDisplaysHGSMI(VBoxCommonFromDeviceExt(pDevExt));
-#endif
-    AssertRC(rc);
-    if (RT_SUCCESS(rc))
-    {
-        vboxWddmVGuidFree(pDevExt);
-
-        VBoxWddmVModesCleanup();
-        /* revert back to the state we were right after the DxgkDdiAddDevice */
-        vboxWddmDevExtZeroinit(pDevExt, pDevExt->pPDO);
-    }
-    else
-        Status = STATUS_UNSUCCESSFUL;
-
-    return Status;
+    return vboxWddmReleaseDisplayResources(pDevExt);
 }
 
 NTSTATUS DxgkDdiRemoveDevice(
@@ -5600,7 +5614,7 @@ DriverEntry(
         g_f3DSupported = f3DSupported;
 
         g_cDisplays = VBoxGetHostGraphicsCap(VBOX_GRAPHICS_DEVCAP_NUM_DISPLAYS);
-        if (g_cDisplays == 0)
+        if (g_cDisplays <= 0 || (unsigned)g_cDisplays > VBOX_VIDEO_MAX_SCREENS)
             g_cDisplays = 1;
 #endif /* !(defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86)) */
 

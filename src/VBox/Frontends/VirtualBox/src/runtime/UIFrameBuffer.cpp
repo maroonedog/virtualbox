@@ -1266,38 +1266,68 @@ void UIFrameBufferPrivate::updateCoordinateSystem()
         m_transform = m_transform.scale(1.0 / devicePixelRatio(), 1.0 / devicePixelRatio());
 }
 
+#ifdef VBOX_WS_MAC
+/* Keep the sample origin stable across paint events. With fractional scaling,
+ * Qt's rasterizer can round to a different source pixel when a span starts
+ * at a different clip edge. Render only the touched, screen-aligned tiles.
+ * The scratch image is reused across the entire paint, not per tile. */
+static void drawScaledGuestImage(QPainter &painter, const QImage &image, const QSize &size,
+                                 const QRect &dirty, const QPoint &scroll, bool fSmooth)
+{
+    const QRect visible = dirty.translated(scroll).intersected(QRect(QPoint(), size));
+    if (visible.isEmpty())
+        return;
+
+    const int side = 256;
+    const bool fExact =    (size.width() == image.width() || size.width() == image.width() * 2)
+                        && (size.height() == image.height() || size.height() == image.height() * 2);
+    QImage tile;
+    if (!fExact)
+        tile = QImage(side, side, QImage::Format_RGB32);
+    if (tile.isNull())
+    {
+        /* Exact 1:1 or 2:1 sampling, or allocation failure. */
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, fSmooth);
+        painter.drawImage(QRectF(-scroll.x(), -scroll.y(), size.width(), size.height()), image, QRectF(image.rect()));
+        return;
+    }
+
+    QPainter raster(&tile);
+    raster.setRenderHint(QPainter::SmoothPixmapTransform, fSmooth);
+    raster.setCompositionMode(QPainter::CompositionMode_Source);
+    for (int y = visible.top() / side * side; y <= visible.bottom(); y += side)
+        for (int x = visible.left() / side * side; x <= visible.right(); x += side)
+        {
+            raster.drawImage(QRectF(-x, -y, size.width(), size.height()), image, QRectF(image.rect()));
+            /* Never copy the unused portion of an edge tile. */
+            const QRect part = visible.intersected(QRect(x, y, side, side));
+            painter.drawImage(part.topLeft() - scroll, tile, part.translated(-x, -y));
+        }
+}
+#endif /* VBOX_WS_MAC */
+
 void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
 {
     /* Make sure cached image is valid: */
     if (m_image.isNull())
         return;
 
-    /* First we take the cached image as the source: */
-    QImage *pSourceImage = &m_image;
+    QSize effectiveSize = scaledSize().isValid() ? scaledSize() : m_image.size();
+    if (!useUnscaledHiDPIOutput() && devicePixelRatio() != 1.0)
+        effectiveSize *= devicePixelRatio();
+    if (effectiveSize.isEmpty())
+        return;
 
-    /* But if we should scale image by some reason: */
-    if (   scaledSize().isValid()
-        || (!useUnscaledHiDPIOutput() && devicePixelRatio() != 1.0))
-    {
-        /* Calculate final scaled size: */
-        QSize effectiveSize = !scaledSize().isValid() ? pSourceImage->size() : scaledSize();
-        /* Take the device-pixel-ratio into account: */
-        if (!useUnscaledHiDPIOutput() && devicePixelRatio() != 1.0)
-            effectiveSize *= devicePixelRatio();
-        /* We scale the image to requested size and retain it
-         * by making heap shallow copy of that temporary object: */
-        switch (m_pMachineView->visualStateType())
-        {
-            case UIVisualStateType_Scale:
-                pSourceImage = new QImage(pSourceImage->scaled(effectiveSize, Qt::IgnoreAspectRatio,
-                                                               transformationMode(scalingOptimizationType())));
-                break;
-            default:
-                pSourceImage = new QImage(pSourceImage->scaled(effectiveSize, Qt::IgnoreAspectRatio,
-                                                               transformationMode(scalingOptimizationType(), scaleFactor())));
-                break;
-        }
-    }
+    const bool fScale = effectiveSize != m_image.size();
+    const Qt::TransformationMode enmMode = fScale
+        ? transformationMode(scalingOptimizationType(), m_pMachineView->visualStateType() == UIVisualStateType_Scale
+                                                       ? 0.0 : scaleFactor())
+        : Qt::FastTransformation;
+#ifndef VBOX_WS_MAC
+    QImage scaled;
+    if (fScale)
+        scaled = m_image.scaled(effectiveSize, Qt::IgnoreAspectRatio, enmMode);
+#endif
 
     /* Prepare the base and hidpi paint rectangles: */
     QRect paintRect = pEvent->rect();
@@ -1316,7 +1346,7 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
     paintRectHiDPI.setSize(paintRectHiDPI.size() * devicePixelRatio());
 
     /* Make sure hidpi paint rectangle is within the image boundary: */
-    paintRectHiDPI &= pSourceImage->rect();
+    paintRectHiDPI &= QRect(QPoint(0, 0), effectiveSize);
     if (paintRectHiDPI.isEmpty())
         return;
 
@@ -1331,10 +1361,13 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
         case UIVisualStateType_Scale:
         {
 #ifdef VBOX_WS_MAC
-            /* On OSX for Qt5 we need to fill the backing store first: */
-            painter.setCompositionMode(QPainter::CompositionMode_Source);
-            painter.fillRect(paintRect, QColor(Qt::black));
-            painter.setCompositionMode(QPainter::CompositionMode_SourceAtop);
+            /* The scaled path replaces every dirty pixel with opaque RGB. */
+            if (!fScale)
+            {
+                painter.setCompositionMode(QPainter::CompositionMode_Source);
+                painter.fillRect(paintRect, QColor(Qt::black));
+                painter.setCompositionMode(QPainter::CompositionMode_SourceAtop);
+            }
 #endif /* VBOX_WS_MAC */
 
             break;
@@ -1370,19 +1403,31 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
             break;
     }
 
-    /* Draw hidpi image rectangle: */
-    drawImageRect(painter, *pSourceImage, paintRectHiDPI,
-                  m_pMachineView->contentsX(), m_pMachineView->contentsY(),
-                  devicePixelRatio());
-
-    /* If we had to scale image for some reason: */
-    if (   scaledSize().isValid()
-        || (!useUnscaledHiDPIOutput() && devicePixelRatio() != 1.0))
+    /* Keep the mapping anchored to the complete screen. Scaling each dirty
+     * rectangle independently rounds fractional edges and leaves seams. */
+#ifdef VBOX_WS_MAC
+    if (fScale)
     {
-        /* Wipe out copied image: */
-        delete pSourceImage;
-        pSourceImage = 0;
+        /* The guest owns the pixels. Paint synchronously under the existing
+         * frame-buffer lock, without allocating a scaled full-screen image. */
+        const qreal dDpr = devicePixelRatio();
+        painter.save();
+        painter.setClipRegion(pEvent->region(), Qt::IntersectClip);
+        painter.scale(1.0 / dDpr, 1.0 / dDpr);
+        if (m_pMachineView->visualStateType() != UIVisualStateType_Seamless)
+            painter.setCompositionMode(QPainter::CompositionMode_Source); /* The framebuffer is opaque RGB32. */
+        drawScaledGuestImage(painter, m_image, effectiveSize, paintRectHiDPI,
+                             QPoint(m_pMachineView->contentsX(), m_pMachineView->contentsY()),
+                             enmMode == Qt::SmoothTransformation);
+        painter.restore();
     }
+    else
+        drawImageRect(painter, m_image, paintRectHiDPI,
+                      m_pMachineView->contentsX(), m_pMachineView->contentsY(), devicePixelRatio());
+#else
+    drawImageRect(painter, fScale ? scaled : m_image, paintRectHiDPI,
+                  m_pMachineView->contentsX(), m_pMachineView->contentsY(), devicePixelRatio());
+#endif
 
     /* Paint cursor if it has valid shape and position.
      * Also, please take into account, we are not currently painting

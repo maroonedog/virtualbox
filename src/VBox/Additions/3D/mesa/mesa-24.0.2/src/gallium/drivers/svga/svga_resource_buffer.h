@@ -215,6 +215,9 @@ struct svga_buffer
 
    unsigned size;  /**< Approximate size in bytes */
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+   struct pipe_fence_handle *readback_fence;
+#endif
    bool dirty;  /**< Need to do a readback before mapping? */
    bool uav;    /* Set if the buffer is bound to a uav */
 

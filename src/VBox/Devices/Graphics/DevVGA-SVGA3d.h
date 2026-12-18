@@ -153,7 +153,7 @@ int vmsvga3dScreenUpdateFromSurface(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGA
                                     uint32_t cDstClipRects, SVGASignedRect *paDstClipRect);
 int vmsvga3dScreenUpdateFromScreenTarget(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pDstScreen, SVGA3dRect const &rect,
                                          SVGA3dSurfaceImageId const &srcImage);
-void vmsvga3dProcessPendingTasks(PVGASTATE pThis, PVGASTATECC pThisCC);
+bool vmsvga3dProcessPendingTasks(PVGASTATE pThis, PVGASTATECC pThisCC);
 
 int vmsvga3dCreateOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGAOUTPUTTARGET *pOutputTarget);
 void vmsvga3dDestroyOutputTarget(PVGASTATECC pThisCC, VMSVGAOUTPUTTARGET *pOutputTarget);
@@ -431,8 +431,8 @@ typedef struct
 
     /* Optional flush method that is called before a screen update. */
     DECLCALLBACKMEMBER(void, pfnFlush,                    (PVGASTATECC pThisCC));
-    /* Optional method that is called on refresh timer and processes any pending tasks the backend might have. */
-    DECLCALLBACKMEMBER(void, pfnProcessPendingTasks,      (PVGASTATE pThis, PVGASTATECC pThisCC));
+    /* Run pending backend work. Return true to check an outstanding screen transfer again soon. */
+    DECLCALLBACKMEMBER(bool, pfnProcessPendingTasks,      (PVGASTATE pThis, PVGASTATECC pThisCC));
     /* Optional method that is called to create a new output target (3D backend specific part). */
     DECLCALLBACKMEMBER(int, pfnCreateOutputTarget,        (PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGAOUTPUTTARGET *pOutputTarget));
     /* Optional method that is called to destroy a output target (3D backend specific part). */
@@ -484,6 +484,11 @@ typedef struct
     DECLCALLBACKMEMBER(int, pfnSurfaceMap,   (PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage, SVGA3dBox const *pBox, VMSVGA3D_SURFACE_MAP enmMapType, uint32_t fMapFlags, VMSVGA3D_MAPPED_SURFACE *pMap));
     DECLCALLBACKMEMBER(int, pfnSurfaceUnmap, (PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage, VMSVGA3D_MAPPED_SURFACE *pMap, bool fWritten));
     DECLCALLBACKMEMBER(int, pfnEnsureResource, (PVGASTATECC pThisCC, uint32_t sid));
+#ifdef VBOX_WITH_DXMT
+    DECLCALLBACKMEMBER(int, pfnUploadTexture2D, (PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage,
+                                                SVGA3dBox const *pBox, VMSVGA3D_MAPPED_SURFACE const *pBuffer,
+                                                uint32_t offBuffer, uint32_t cbPitch));
+#endif
 } VMSVGA3DBACKENDFUNCSMAP;
 
 typedef struct VMSVGA3DSHADER *PVMSVGA3DSHADER;

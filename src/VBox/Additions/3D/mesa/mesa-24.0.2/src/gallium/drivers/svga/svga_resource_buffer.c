@@ -86,7 +86,8 @@ need_buf_readback(struct svga_context *svga,
 {
    struct svga_buffer *sbuf = svga_buffer(st->resource);
 
-   if (st->usage != PIPE_MAP_READ)
+   /* D3D9 locks may combine READ with WRITE and/or DONTBLOCK. */
+   if (!(st->usage & PIPE_MAP_READ))
       return false;
 
    /* No buffer surface has been created */
@@ -98,6 +99,21 @@ need_buf_readback(struct svga_context *svga,
             !sbuf->key.coherent && !svga->swc->force_coherent);
 }
 
+
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+static bool
+svga_buffer_readback_ready(struct svga_buffer *sbuf, unsigned usage)
+{
+   struct pipe_screen *screen = sbuf->b.screen;
+   if (!sbuf->readback_fence)
+      return true;
+   if (!screen->fence_finish(screen, NULL, sbuf->readback_fence,
+                             (usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE))
+      return false;
+   screen->fence_reference(screen, &sbuf->readback_fence, NULL);
+   return true;
+}
+#endif
 
 /**
  * Create a buffer transfer.
@@ -132,6 +148,12 @@ svga_buffer_transfer_map(struct pipe_context *pipe,
    assert(box->height == 1);
    assert(box->depth == 1);
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+   /* A pending download also owns the backing store for write maps. */
+   if (!svga_buffer_readback_ready(sbuf, usage))
+      goto done;
+#endif
+
    transfer = MALLOC_STRUCT(pipe_transfer);
    if (!transfer) {
       goto done;
@@ -160,27 +182,48 @@ svga_buffer_transfer_map(struct pipe_context *pipe,
        */
       assert(svga_have_vgpu10(svga));
 
-      if (!sbuf->user) {
-         (void) svga_buffer_handle(svga, resource, sbuf->bind_flags);
+      if ((!sbuf->user && !svga_buffer_handle(svga, resource, sbuf->bind_flags)) ||
+          !sbuf->handle || !sbuf->bufsurf) {
+         FREE(transfer);
+         goto done;
       }
 
       if (sbuf->dma.pending) {
          svga_buffer_upload_flush(svga, sbuf);
+#ifndef VBOX_WITH_MESA3D_NINE_SVGA
          svga_context_finish(svga);
+#endif
+         /* On WDDM the update is already in this command stream. The
+          * finish following ReadbackGBSurface covers both commands. */
       }
 
-      assert(sbuf->handle);
-
-      SVGA_RETRY(svga, SVGA3D_ReadbackGBSurface(svga->swc, sbuf->handle));
+      enum pipe_error ret;
+      SVGA_RETRY_OOM(svga, ret, SVGA3D_ReadbackGBSurface(svga->swc, sbuf->handle));
+      if (ret != PIPE_OK) {
+         FREE(transfer);
+         goto done;
+      }
       svga->hud.num_readbacks++;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+      svga_context_flush(svga, &sbuf->readback_fence);
+      if (!sbuf->readback_fence) {
+         FREE(transfer);
+         goto done;
+      }
+#else
       svga_context_finish(svga);
-
+#endif
+      /* Clear only the changes covered by this submission. GPU writes
+       * after a pending poll must still trigger a fresh readback. */
       sbuf->dirty = false;
-
-      /* Mark the buffer surface state as UPDATED */
-      assert(sbuf->bufsurf);
       sbuf->bufsurf->surface_state = SVGA_SURFACE_STATE_UPDATED;
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+      if (!svga_buffer_readback_ready(sbuf, usage)) {
+         FREE(transfer);
+         goto done;
+      }
+#endif
    }
 
    if (usage & PIPE_MAP_WRITE) {
@@ -426,6 +469,10 @@ svga_resource_destroy(struct pipe_screen *screen,
 
       assert(!sbuf->dma.pending);
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+      if (sbuf->readback_fence)
+         screen->fence_reference(screen, &sbuf->readback_fence, NULL);
+#endif
       if (sbuf->handle)
          svga_buffer_destroy_host_surface(ss, sbuf);
 
@@ -452,6 +499,10 @@ svga_resource_destroy(struct pipe_screen *screen,
 
       ss->texture_timestamp++;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+      if (tex->readback_fence)
+         screen->fence_reference(screen, &tex->readback_fence, NULL);
+#endif
       svga_sampler_view_reference(&tex->cached_view, NULL);
 
       /*

@@ -83,6 +83,8 @@ public:
 
   Reference &
   operator=(const Reference &copy) {
+    if (this->handle == copy.handle)
+      return *this;
     if (this->handle != NULL_OBJECT_HANDLE)
       this->release();
     this->handle = copy.handle;
@@ -91,6 +93,8 @@ public:
   }
   Reference &
   operator=(Class non_retained) {
+    if (this->handle == non_retained.handle)
+      return *this;
     if (this->handle != NULL_OBJECT_HANDLE)
       this->release();
     this->handle = non_retained.handle;
@@ -99,6 +103,8 @@ public:
   }
   Reference &
   operator=(Reference &&move) {
+    if (this == &move)
+      return *this;
     if (this->handle != NULL_OBJECT_HANDLE)
       this->release();
     this->handle = move.handle;
@@ -153,9 +159,12 @@ public:
 
   std::string
   getUTF8String() {
-    auto len = lengthOfBytesUsingEncoding(WMTUTF8StringEncoding);
-    char str[len + 1];
-    getCString(str, len + 1, WMTUTF8StringEncoding);
+    const auto len = lengthOfBytesUsingEncoding(WMTUTF8StringEncoding);
+    if (!len)
+      return {};
+    std::string str(len, '\0');
+    if (!getCString(str.data(), str.size() + 1, WMTUTF8StringEncoding))
+      return {};
     return str;
   }
 };

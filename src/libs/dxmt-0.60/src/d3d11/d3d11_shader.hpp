@@ -7,6 +7,8 @@
 #include "d3d11_input_layout.hpp"
 #include "sha1/sha1_util.hpp"
 #include "log/log.hpp"
+#include "util_hash.hpp"
+#include <array>
 #include <variant>
 
 struct MTL_COMPILED_SHADER {
@@ -18,6 +20,7 @@ struct MTL_COMPILED_SHADER {
 
 namespace dxmt {
 class Shader;
+class MetallibCache;
 };
 typedef dxmt::Shader *ManagedShader;
 
@@ -115,7 +118,7 @@ struct ShaderVariantPixel {
 struct ShaderVariantTessellationVertex {
   using this_type = ShaderVariantTessellationVertex;
   uint64_t input_layout_handle;
-  uint64_t hull_shader_handle;
+  ManagedShader hull_shader_handle;
   SM50_INDEX_BUFFER_FORAMT index_buffer_format;
   bool operator==(const this_type &rhs) const {
     return input_layout_handle == rhs.input_layout_handle &&
@@ -126,7 +129,7 @@ struct ShaderVariantTessellationVertex {
 
 struct ShaderVariantTessellationHull {
   using this_type = ShaderVariantTessellationHull;
-  uint64_t vertex_shader_handle;
+  ManagedShader vertex_shader_handle;
   bool operator==(const this_type &rhs) const {
     return vertex_shader_handle == rhs.vertex_shader_handle;
   }
@@ -134,7 +137,7 @@ struct ShaderVariantTessellationHull {
 
 struct ShaderVariantTessellationDomain {
   using this_type = ShaderVariantTessellationDomain;
-  uint64_t hull_shader_handle;
+  ManagedShader hull_shader_handle;
   uint32_t gs_passthrough;
   bool rasterization_disabled;
   bool operator==(const this_type &rhs) const {
@@ -147,7 +150,7 @@ struct ShaderVariantTessellationDomain {
 struct ShaderVariantGeometryVertex {
   using this_type = ShaderVariantGeometryVertex;
   uint64_t input_layout_handle;
-  uint64_t geometry_shader_handle;
+  ManagedShader geometry_shader_handle;
   SM50_INDEX_BUFFER_FORAMT index_buffer_format;
   bool strip_topology;
   bool operator==(const this_type &rhs) const {
@@ -160,7 +163,7 @@ struct ShaderVariantGeometryVertex {
 
 struct ShaderVariantGeometry {
   using this_type = ShaderVariantGeometry;
-  uint64_t vertex_shader_handle;
+  ManagedShader vertex_shader_handle;
   bool strip_topology;
   bool operator==(const this_type &rhs) const {
     return vertex_shader_handle == rhs.vertex_shader_handle &&
@@ -200,6 +203,10 @@ public:
 
 class Shader {
 public:
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  MetallibCache *library_cache = nullptr;
+  std::array<uint8_t, 32> bytecode_digest{};
+#endif
   virtual ~Shader() {};
   /* FIXME: exposed implementation detail */
   virtual sm50_shader_t handle() = 0;
@@ -221,7 +228,37 @@ CreateVariantShader(MTLD3D11Device *, ManagedShader, Variant);
 namespace std {
 template <> struct hash<dxmt::ShaderVariant> {
   size_t operator()(const dxmt::ShaderVariant &v) const noexcept {
-    return v.index(); // FIXME:
+    // Hash the same fields as the variant equality operators. In particular,
+    // layouts, sample masks and output formats vary within a single stage.
+    dxmt::HashState state;
+    state.add(v.index());
+    std::visit([&state](const auto &key) {
+      if constexpr (requires { key.input_layout_handle; })
+        state.add(key.input_layout_handle);
+      if constexpr (requires { key.gs_passthrough; }) {
+        state.add(key.gs_passthrough);
+        state.add(key.rasterization_disabled);
+      }
+      if constexpr (requires { key.sample_mask; }) {
+        state.add(key.sample_mask);
+        state.add(key.dual_source_blending);
+        state.add(key.disable_depth_output);
+        state.add(key.unorm_output_reg_mask);
+      }
+      if constexpr (requires { key.hull_shader_handle; })
+        state.add(reinterpret_cast<size_t>(key.hull_shader_handle));
+      if constexpr (requires { key.vertex_shader_handle; })
+        state.add(reinterpret_cast<size_t>(key.vertex_shader_handle));
+      if constexpr (requires { key.geometry_shader_handle; })
+        state.add(reinterpret_cast<size_t>(key.geometry_shader_handle));
+      if constexpr (requires { key.index_buffer_format; })
+        state.add(static_cast<size_t>(key.index_buffer_format));
+      if constexpr (requires { key.strip_topology; })
+        state.add(key.strip_topology);
+      if constexpr (requires { key.stream_output_layout_handle; })
+        state.add(key.stream_output_layout_handle);
+    }, v);
+    return state;
   };
 };
 } // namespace std

@@ -547,6 +547,24 @@ NineSurface9_LockRect( struct NineSurface9 *This,
         pLockedRect->Pitch = This->transfer->stride;
     }
 
+    /* Keep dirty tracking independent of the actual write. NO_DIRTY_UPDATE
+     * still modifies storage. Preserve full conversion for block formats. */
+    if (This->data_internal) {
+        if (Flags & D3DLOCK_READONLY)
+            This->write_box.width = 0;
+        else if (box.x < 0 || box.y < 0 || box.width <= 0 || box.height <= 0 ||
+                 (unsigned)box.x + box.width > This->desc.Width ||
+                 (unsigned)box.y + box.height > This->desc.Height ||
+                 util_format_get_blockwidth(This->format_internal) != 1 ||
+                 util_format_get_blockheight(This->format_internal) != 1 ||
+                 util_format_get_blockwidth(This->base.info.format) != 1 ||
+                 util_format_get_blockheight(This->base.info.format) != 1)
+            u_box_2d_zslice(0, 0, This->layer, This->desc.Width, This->desc.Height,
+                            &This->write_box);
+        else
+            This->write_box = box;
+    }
+
     if (!(Flags & (D3DLOCK_NO_DIRTY_UPDATE | D3DLOCK_READONLY))) {
         NineSurface9_MarkContainerDirty(This);
         NineSurface9_AddDirtyRect(This, &box);
@@ -559,7 +577,6 @@ NineSurface9_LockRect( struct NineSurface9 *This,
 HRESULT NINE_WINAPI
 NineSurface9_UnlockRect( struct NineSurface9 *This )
 {
-    struct pipe_box dst_box, src_box;
     struct pipe_context *pipe;
     DBG("This=%p lock_count=%u\n", This, This->lock_count);
     user_assert(This->lock_count, D3DERR_INVALIDCALL);
@@ -572,31 +589,32 @@ NineSurface9_UnlockRect( struct NineSurface9 *This )
     --This->lock_count;
 
     if (This->data_internal) {
+        const struct pipe_box *box = &This->write_box;
         nine_pointer_weakrelease(This->base.base.device->allocator, This->data_internal);
+        if (!box->width)
+            return D3D_OK;
         if (This->data) {
             (void) util_format_translate(This->base.info.format,
                                          nine_get_pointer(This->base.base.device->allocator, This->data),
                                          This->stride,
-                                         0, 0,
+                                         box->x, box->y,
                                          This->format_internal,
                                          nine_get_pointer(This->base.base.device->allocator, This->data_internal),
                                          This->stride_internal,
-                                         0, 0,
-                                         This->desc.Width, This->desc.Height);
+                                         box->x, box->y,
+                                         box->width, box->height);
             nine_pointer_weakrelease(This->base.base.device->allocator, This->data);
             nine_pointer_strongrelease(This->base.base.device->allocator, This->data_internal);
         } else {
-            u_box_2d_zslice(0, 0, This->layer,
-                            This->desc.Width, This->desc.Height, &dst_box);
-            u_box_2d_zslice(0, 0, 0,
-                            This->desc.Width, This->desc.Height, &src_box);
+            struct pipe_box src_box = *box;
+            src_box.z = 0; /* Each cube face has its own CPU allocation. */
 
             nine_context_box_upload(This->base.base.device,
                                     &This->pending_uploads_counter,
                                     (struct NineUnknown *)This,
                                     This->base.resource,
                                     This->level,
-                                    &dst_box,
+                                    box,
                                     This->format_internal,
                                     nine_get_pointer(This->base.base.device->allocator, This->data_internal),
                                     This->stride_internal,

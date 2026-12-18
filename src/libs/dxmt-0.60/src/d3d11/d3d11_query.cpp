@@ -8,7 +8,7 @@ class OcculusionQuery : public MTLD3DQueryBase<IMTLD3DOcclusionQuery> {
 
   QueryState state = QueryState::Signaled;
 
-  Rc<VisibilityResultQuery> query = new VisibilityResultQuery();
+  Rc<VisibilityResultQuery> query;
   uint64_t accumulated_value = 0;
 
   virtual UINT STDMETHODCALLTYPE
@@ -21,13 +21,15 @@ class OcculusionQuery : public MTLD3DQueryBase<IMTLD3DOcclusionQuery> {
     if (state == QueryState::Building) {
       return DXGI_ERROR_INVALID_CALL;
     }
-    if (state == QueryState::Signaled || query->getValue(&accumulated_value)) {
+    bool failed = false;
+    if (state == QueryState::Signaled || query->getValue(&accumulated_value, failed)) {
+      if (failed)
+        return E_FAIL;
       if (desc_.Query == D3D11_QUERY_OCCLUSION_PREDICATE) {
         *((BOOL *)data) = accumulated_value != 0;
       } else {
         *((uint64_t *)data) = accumulated_value;
       }
-      query = new VisibilityResultQuery();
       state = QueryState::Signaled;
       return S_OK;
     }
@@ -37,6 +39,7 @@ class OcculusionQuery : public MTLD3DQueryBase<IMTLD3DOcclusionQuery> {
   virtual bool
   Begin() override {
     if (state == QueryState::Signaled) {
+      query = new VisibilityResultQuery();
       state = QueryState::Building;
       return true;
     }

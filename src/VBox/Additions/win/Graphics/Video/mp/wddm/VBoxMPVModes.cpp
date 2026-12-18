@@ -37,13 +37,13 @@
 
 int VBoxVModesInit(VBOX_VMODES *pModes, uint32_t cTargets)
 {
-    if (cTargets >= VBOX_VIDEO_MAX_SCREENS)
+    if (!cTargets || cTargets > VBOX_VIDEO_MAX_SCREENS)
     {
         WARN(("invalid target"));
         return VERR_INVALID_PARAMETER;
     }
 
-    pModes->cTargets = cTargets;
+    pModes->cTargets = 0;
     for (uint32_t i = 0; i < cTargets; ++i)
     {
         int rc = CrSaInit(&pModes->aTargets[i], 16);
@@ -59,6 +59,7 @@ int VBoxVModesInit(VBOX_VMODES *pModes, uint32_t cTargets)
         }
     }
 
+    pModes->cTargets = cTargets;
     return VINF_SUCCESS;
 }
 
@@ -68,6 +69,7 @@ void VBoxVModesCleanup(VBOX_VMODES *pModes)
     {
         CrSaCleanup(&pModes->aTargets[i]);
     }
+    pModes->cTargets = 0;
 }
 
 int VBoxVModesAdd(VBOX_VMODES *pModes, uint32_t u32Target, uint64_t u64)
@@ -92,11 +94,14 @@ int VBoxVModesRemove(VBOX_VMODES *pModes, uint32_t u32Target, uint64_t u64)
     return CrSaRemove(&pModes->aTargets[u32Target], u64);
 }
 
-static void vboxWddmVModesInit(VBOXWDDM_VMODES *pModes, uint32_t cTargets)
+static int vboxWddmVModesInit(VBOXWDDM_VMODES *pModes, uint32_t cTargets)
 {
-    VBoxVModesInit(&pModes->Modes, cTargets);
+    int rc = VBoxVModesInit(&pModes->Modes, cTargets);
+    if (RT_FAILURE(rc))
+        return rc;
     memset(pModes->aTransientResolutions, 0, cTargets * sizeof (pModes->aTransientResolutions[0]));
     memset(pModes->aPendingRemoveCurResolutions, 0, cTargets * sizeof (pModes->aPendingRemoveCurResolutions[0]));
+    return VINF_SUCCESS;
 }
 
 static void vboxWddmVModesCleanup(VBOXWDDM_VMODES *pModes)
@@ -381,6 +386,9 @@ int vboxWddmAddVModesFromGuestProps(VBOXWDDM_VMODES *pModes, uint32_t u32Target)
 
 int vboxWddmVModesInitForTarget(PVBOXMP_DEVEXT pExt, VBOXWDDM_VMODES *pModes, uint32_t u32Target)
 {
+    /* A rejected built-in mode is recoverable: the current or a custom
+       mode may still be usable. Only fail if the final set is empty. */
+    const CR_SORTARRAY *pTargetModes = &pModes->Modes.aTargets[u32Target];
     for (uint32_t i = 0; i < RT_ELEMENTS(g_VBoxBuiltinResolutions); ++i)
     {
         vboxWddmVModesAdd(pExt, pModes, u32Target, &g_VBoxBuiltinResolutions[i], FALSE);
@@ -401,7 +409,7 @@ int vboxWddmVModesInitForTarget(PVBOXMP_DEVEXT pExt, VBOXWDDM_VMODES *pModes, ui
     if (vpRc != NO_ERROR)
     {
         WARN(("VBoxMPCmnRegInit failed %d, ignore", vpRc));
-        return VINF_SUCCESS;
+        return CrSaGetSize(pTargetModes) ? VINF_SUCCESS : VERR_NOT_SUPPORTED;
     }
 
     uint32_t CustomXRes = 0, CustomYRes = 0;
@@ -469,7 +477,7 @@ int vboxWddmVModesInitForTarget(PVBOXMP_DEVEXT pExt, VBOXWDDM_VMODES *pModes, ui
     vpRc = VBoxMPCmnRegFini(Registry);
     VBOXMP_WARN_VPS(vpRc);
 
-    return VINF_SUCCESS;
+    return CrSaGetSize(pTargetModes) ? VINF_SUCCESS : VERR_NOT_SUPPORTED;
 }
 
 static VBOXWDDM_VMODES g_VBoxWddmVModes;
@@ -548,7 +556,9 @@ int VBoxWddmVModesInit(PVBOXMP_DEVEXT pExt)
     VBOXWDDM_VMODES *pModes = &g_VBoxWddmVModes;
     int rc;
 
-    vboxWddmVModesInit(pModes, VBoxCommonFromDeviceExt(pExt)->cDisplays);
+    rc = vboxWddmVModesInit(pModes, VBoxCommonFromDeviceExt(pExt)->cDisplays);
+    if (RT_FAILURE(rc))
+        return rc;
 
 #ifndef VBOXWDDM_NEW_VIDPN
     for (int i = 0; i < VBoxCommonFromDeviceExt(pExt)->cDisplays; ++i)

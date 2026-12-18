@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Metal.hpp"
 #include "com/com_guid.hpp"
 #include "com/com_pointer.hpp"
 #include "d3d11_3.h"
@@ -34,6 +35,8 @@ DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
 
 namespace dxmt {
 
+class MetallibCache;
+
 class MTLD3D11Device : public ID3D11Device5 {
 public:
 
@@ -41,6 +44,16 @@ public:
   virtual void ReleasePrivate() = 0;
 
   virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  virtual MetallibCache &GetMetallibCache() = 0;
+#endif
+  WMT::Reference<WMT::RenderPipelineState>
+  NewRenderState(const WMTRenderPipelineInfo &info, WMT::Error &error);
+  WMT::Reference<WMT::RenderPipelineState>
+  NewMeshState(const WMTMeshRenderPipelineInfo &info, WMT::Error &error);
+  WMT::Reference<WMT::ComputePipelineState>
+  NewComputeState(const WMT::Function &function, WMT::Error &error);
+
   /**
   TODO: should ensure pWork is not released before executed
   or support cancellation.

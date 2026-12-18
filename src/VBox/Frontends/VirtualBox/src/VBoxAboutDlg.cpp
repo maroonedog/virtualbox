@@ -28,6 +28,7 @@
 /* Qt includes: */
 #include <QGuiApplication>
 #include <QEvent>
+#include <QFile>
 #include <QLabel>
 #include <QPainter>
 #include <QPushButton>

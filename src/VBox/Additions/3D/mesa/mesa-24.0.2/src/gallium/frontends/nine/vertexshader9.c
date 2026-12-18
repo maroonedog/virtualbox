@@ -238,8 +238,16 @@ NineVertexShader9_GetVariant( struct NineVertexShader9 *This,
         hr = nine_translate_shader(This->base.device, &info, pipe);
         if (FAILED(hr))
             return NULL;
-        nine_shader_variant_add(&This->variant, key, info.cso,
-                                info.const_ranges, info.const_used_size);
+        /* Local constants belong to the original shader; the variant
+         * cache only owns the compiled state and its packed ranges. */
+        FREE(info.lconstf.data);
+        FREE(info.lconstf.ranges);
+        if (!nine_shader_variant_add(&This->variant, key, info.cso,
+                                     info.const_ranges, info.const_used_size)) {
+            pipe->delete_vs_state(pipe, info.cso);
+            FREE(info.const_ranges);
+            return NULL;
+        }
         cso = info.cso;
         *const_ranges = info.const_ranges;
         *const_used_size = info.const_used_size;

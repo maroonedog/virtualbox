@@ -290,8 +290,6 @@ static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
     {
         rc = pThis->pIAboveNet->pfnReceive(pThis->pIAboveNet, pBuf, cb);
         AssertRC(rc);
-        RTMemFree(pBuf);
-        pBuf = NULL;
     }
     else if (   rc != VERR_TIMEOUT
              && rc != VERR_INTERRUPTED)
@@ -299,6 +297,7 @@ static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
         AssertRC(rc);
     }
 
+    RTMemFree(pBuf); /* Also release a queued frame when suspend interrupts the wait. */
     rc = RTCritSectLeave(&pThis->DevAccessLock);
     AssertRC(rc);
     ASMAtomicDecU32(&pThis->cPkts);

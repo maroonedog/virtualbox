@@ -95,63 +95,57 @@ public:
     accumulated_value_ = 0;
     seq_id_begin = seqId;
     occlusion_counter_begin = offset;
-    seq_id_end = ~0uLL;
     occlusion_counter_end = ~0uLL;
+    failed_ = false;
+    ready_.store(false, std::memory_order_relaxed);
+    seq_id_end.store(~0uLL, std::memory_order_relaxed);
   }
 
   void
   end(uint64_t seqId, unsigned offset) {
-    seq_id_end = seqId;
     occlusion_counter_end = offset;
-    if (seq_id_begin == seq_id_end && occlusion_counter_begin == occlusion_counter_end) {
-      seq_id_issued = seq_id_end;
-    }
+    seq_id_end.store(seqId, std::memory_order_release);
   }
 
-  uint64_t queryEndAt() {
-    return seq_id_end;
-  };
+  uint64_t queryEndAt() const {
+    return seq_id_end.load(std::memory_order_acquire);
+  }
 
+  // Only the finish thread accumulates results. The encoding thread can
+  // still be recording End in a later chunk while this chunk completes.
   void
-  issue(uint64_t seqId, uint64_t const *readbackBuffer, unsigned numResults) {
-    assert(seqId >= seq_id_begin);
-    assert(seqId <= seq_id_end);
-    uint64_t const *start = seqId == seq_id_begin ? readbackBuffer + occlusion_counter_begin : readbackBuffer;
-    uint64_t const *end = seqId == seq_id_end ? readbackBuffer + occlusion_counter_end : readbackBuffer + numResults;
-    assert(start <= end);
-    while (start != end) {
-      accumulated_value_ += *start;
-      start++;
+  issue(uint64_t seqId, const uint64_t *buffer, uint64_t count, bool succeeded) {
+    const uint64_t last = queryEndAt();
+    const uint64_t first_index = seqId == seq_id_begin ? occlusion_counter_begin : 0;
+    const uint64_t end_index = seqId == last ? occlusion_counter_end : count;
+    if (!succeeded || first_index > end_index || end_index > count || (count && !buffer)) {
+      failed_ = true;
+    } else if (!failed_) {
+      for (uint64_t i = first_index; i < end_index; ++i)
+        accumulated_value_ += buffer[i];
     }
-    seq_id_issued = seqId;
+    if (seqId == last)
+      ready_.store(true, std::memory_order_release);
   }
 
   bool
-  getValue(uint64_t *value) {
-    if (seq_id_end <= seq_id_issued) {
+  getValue(uint64_t *value, bool &failed) const {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    failed = failed_;
+    if (!failed)
       *value = accumulated_value_;
-      return true;
-    }
-    return false;
+    return true;
   }
-
-  void
-  reset() {
-    accumulated_value_ = 0;
-    seq_id_begin = ~0uLL;
-    occlusion_counter_begin = ~0uLL;
-    seq_id_end = ~0uLL;
-    occlusion_counter_end = ~0uLL;
-    seq_id_issued = 0;
-  };
 
 private:
   uint64_t accumulated_value_ = 0;
   uint64_t seq_id_begin = ~0uLL;
   uint64_t occlusion_counter_begin = ~0uLL;
-  uint64_t seq_id_end = ~0uLL;
+  std::atomic<uint64_t> seq_id_end{~0uLL};
   uint64_t occlusion_counter_end = ~0uLL;
-  uint64_t seq_id_issued = 0;
+  bool failed_ = false;
+  std::atomic<bool> ready_{false};
   std::atomic<uint32_t> refcount_ = {0u};
 };
 
@@ -165,16 +159,21 @@ public:
       queries(queries) {
         visibility_result_heap_info.options = WMTResourceHazardTrackingModeUntracked;
         visibility_result_heap_info.memory.set(nullptr);
+        if (!num_results)
+          return;
 #ifdef __i386__
         visibility_result_heap_info.memory.set(wsi::aligned_malloc(num_results * sizeof(uint64_t), DXMT_PAGE_SIZE));
 #endif
         visibility_result_heap_info.length = num_results * sizeof(uint64_t);
         visibility_result_heap = device.newBuffer(visibility_result_heap_info);
       }
+  void complete(bool succeeded) {
+    auto buffer = static_cast<const uint64_t *>(visibility_result_heap_info.memory.get());
+    for (const auto &query : queries)
+      query->issue(seq_id, buffer, num_results, succeeded && (!num_results || visibility_result_heap));
+  }
+
   ~VisibilityResultReadback() {
-    for (auto query : queries) {
-      query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
-    }
 #ifdef __i386__
     wsi::aligned_free(visibility_result_heap_info.memory.get());
 #endif

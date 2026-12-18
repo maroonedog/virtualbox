@@ -33,7 +33,8 @@ DLLS.amd64 += VBoxNine-x86
 
 VBoxNine_TEMPLATE = VBoxMesa3DGuestR3DllMinVista
 VBoxNine_DEFS     = \
-	VBOX_MESA_STATIC_DRIVER
+	VBOX_MESA_STATIC_DRIVER \
+	VBOX_SVN_REV=$(VBOX_SVN_REV)
 
 #  -wd4100: unreferenced formal parameter
 #  -wd4200: nonstandard extension used : zero-sized array in struct/union

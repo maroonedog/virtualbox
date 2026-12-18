@@ -98,12 +98,16 @@ public:
   STDMETHODCALLTYPE
   Map(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
       D3D11_MAPPED_SUBRESOURCE *pMappedResource) override {
+    if (!pResource || !pMappedResource)
+      return E_INVALIDARG;
+    *pMappedResource = {};
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
-      if (!pMappedResource)
+      if (Subresource != 0)
         return E_INVALIDARG;
       switch (MapType) {
+      default:
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
       case D3D11_MAP_READ_WRITE:
@@ -141,6 +145,8 @@ public:
           }
         }
         Rc<BufferAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+        if (!new_allocation || !new_allocation->buffer() || !new_allocation->mappedMemory(0))
+          return E_OUTOFMEMORY;
         uint32_t id = ctx_state.current_cmdlist->used_dynamic_buffers.size();
         // track the current allocation in case of a following NO_OVERWRITE map
         if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
@@ -179,9 +185,10 @@ public:
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, &row_pitch, &depth_pitch)) {
-      if (!pMappedResource)
+      if (Subresource != 0)
         return E_INVALIDARG;
       switch (MapType) {
+      default:
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
       case D3D11_MAP_READ_WRITE:
@@ -191,6 +198,8 @@ public:
             stage.SRVs.set_dirty();
         }
         Rc<TextureAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+        if (!new_allocation || !new_allocation->mappedMemory || !new_allocation->texture())
+          return E_OUTOFMEMORY;
         uint32_t id = ctx_state.current_cmdlist->used_dynamic_textures.size();
         // track the current allocation in case of a following NO_OVERWRITE map
         auto ret = ctx_state.current_dynamic_texture_allocations.find(dynamic.ptr());
@@ -203,7 +212,7 @@ public:
           ret->second = {new_allocation.ptr(), id};
         }
         // collect allocated buffers and recycle them when the command list is released
-        ctx_state.current_cmdlist->used_dynamic_textures.push_back({dynamic, new_allocation, false});
+        ctx_state.current_cmdlist->used_dynamic_textures.push_back({dynamic, new_allocation, true});
         EmitST([allocation = new_allocation, texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
           auto _ = texture->rename(forward_rc(allocation));
         });
@@ -233,6 +242,8 @@ public:
   void
   STDMETHODCALLTYPE
   Unmap(ID3D11Resource *pResource, UINT Subresource) override {
+    if (!pResource || Subresource != 0)
+      return;
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
@@ -247,6 +258,8 @@ public:
   void
   STDMETHODCALLTYPE
   Begin(ID3D11Asynchronous *pAsync) override {
+    if (!pAsync)
+      return;
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {
@@ -289,6 +302,8 @@ public:
   void
   STDMETHODCALLTYPE
   End(ID3D11Asynchronous *pAsync) override {
+    if (!pAsync)
+      return;
     D3D11_QUERY_DESC desc;
     ((ID3D11Query *)pAsync)->GetDesc(&desc);
     switch (desc.Query) {
@@ -347,13 +362,18 @@ public:
   FinishCommandList(BOOL RestoreDeferredContextState, ID3D11CommandList **ppCommandList) override {
     ResetEncodingContextState();
 
-    ctx_state.current_cmdlist->promote_flush = promote_flush;
-    promote_flush = false;
-
-    for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
-      End(building_query.first.ptr());
+    // End erases the entry it closes. Finish outstanding queries in
+    // place, then clear the map once traversal is complete.
+    for (auto &[_, building] : ctx_state.building_visibility_queries) {
+      EmitST([query_id = building.second](ArgumentEncodingContext &enc) {
+        enc.endVisibilityResultQuery(enc.currentDeferredVisibilityQuery(query_id));
+      });
+      ctx_state.current_cmdlist->issued_visibility_query.push_back(std::move(building));
+      promote_flush = true;
     }
     ctx_state.building_visibility_queries.clear();
+    ctx_state.current_cmdlist->promote_flush = promote_flush;
+    promote_flush = false;
     D3D11_ASSERT(
         ctx_state.current_cmdlist->visibility_query_count == ctx_state.current_cmdlist->issued_visibility_query.size()
     );

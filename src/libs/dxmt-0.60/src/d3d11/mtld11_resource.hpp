@@ -13,6 +13,7 @@
 #include "../d3d10/d3d10_buffer.hpp"
 #include "../d3d10/d3d10_texture.hpp"
 #include "../d3d10/d3d10_view.hpp"
+#include "dxmt_texture_transfer.hpp"
 #include <memory>
 #include <type_traits>
 
@@ -24,6 +25,11 @@ DEFINE_COM_INTERFACE("9a6f6549-d4b1-45ea-8794-8503d190d3d1",
 };
 
 namespace dxmt {
+
+inline bool
+IsOpaqueX8Format(DXGI_FORMAT format) {
+  return format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+}
 
 template <typename RESOURCE_DESC>
 void UpgradeResourceDescription(const RESOURCE_DESC *pSrc, RESOURCE_DESC &dst) {
@@ -560,14 +566,37 @@ HRESULT GetLinearTextureLayout(MTLD3D11Device *pDevice,
                                uint32_t &BytesPerRow, uint32_t &BytesPerImage,
                                uint32_t &BytesPerSlice, bool Aligned = true);
 
-constexpr void
+// Copy only the meaningful bytes in each row. Metal can pad rows and
+// D3D can independently pad both rows and depth slices. For BC formats
+// the tight layout counts block rows, not pixel rows.
+template <typename Desc>
+bool InitMappedTexture(MTLD3D11Device *device, const Desc &desc, uint32_t level,
+                       const D3D11_SUBRESOURCE_DATA &data, void *dst,
+                       uint32_t pitch, uint32_t image, uint32_t capacity) {
+  uint32_t row, plane, total;
+  if (FAILED(GetLinearTextureLayout(device, desc, level, row, plane, total, false)))
+    return false;
+  uint32_t w, h, depth;
+  GetMipmapSize(&desc, level, &w, &h, &depth);
+  return CopyMappedRows(dst, pitch, image, capacity, data.pSysMem, data.SysMemPitch,
+                        data.SysMemSlicePitch, row, plane, depth);
+}
+
+constexpr bool
 CalculateBufferViewOffsetAndSize(const D3D11_BUFFER_DESC &buffer_desc,
                                  uint32_t element_stride,
                                  uint32_t first_element, uint32_t num_elements,
                                  uint32_t &offset, uint32_t &size) {
+  // Check in element units before multiplying. An unsigned subtraction
+  // after computing the byte offset can wrap for an invalid view.
+  if (!element_stride || !num_elements)
+    return false;
+  const auto capacity = buffer_desc.ByteWidth / element_stride;
+  if (first_element >= capacity || num_elements > capacity - first_element)
+    return false;
   offset = first_element * element_stride;
-  size = std::min(std::max(0u, buffer_desc.ByteWidth - offset),
-                  element_stride * num_elements);
+  size = num_elements * element_stride;
+  return true;
 };
 #pragma endregion
 

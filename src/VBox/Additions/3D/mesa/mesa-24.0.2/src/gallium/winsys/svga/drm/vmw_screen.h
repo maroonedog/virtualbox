@@ -205,6 +205,12 @@ void
 vmw_ioctl_region_unmap(struct vmw_region *region);
 
 
+#ifdef RT_OS_WINDOWS
+int
+vmw_ioctl_fence_finish_timeout(struct vmw_winsys_screen *vws,
+                               uint32_t handle, uint64_t timeout_ns);
+#endif
+
 int
 vmw_ioctl_fence_finish(struct vmw_winsys_screen *vws,
                        uint32_t handle, uint32_t flags);

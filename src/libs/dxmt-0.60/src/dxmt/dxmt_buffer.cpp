@@ -54,9 +54,10 @@ Buffer::view_(BufferViewKey key) {
 
 BufferView const &
 Buffer::view_(BufferViewKey key, BufferAllocation *allocation) {
-  if (unlikely(allocation->version_ != version_)) {
-    prepareAllocationViews(allocation);
-  }
+  // The vector can grow, but its individually allocated views stay at stable addresses.
+  std::unique_lock<dxmt::mutex> lock(mutex_);
+  if (unlikely(key >= allocation->version_))
+    prepareAllocationViewsLocked(allocation);
   return *allocation->cached_view_[key];
 };
 
@@ -67,22 +68,18 @@ Buffer::residency(BufferViewKey key) {
 
 DXMT_RESOURCE_RESIDENCY_STATE &
 Buffer::residency(BufferViewKey key, BufferAllocation *allocation) {
-  if (unlikely(allocation->version_ != version_)) {
-    prepareAllocationViews(allocation);
-  }
-  return allocation->cached_view_[key]->residency;
+  return view_(key, allocation).residency;
 }
 
 void
-Buffer::prepareAllocationViews(BufferAllocation *allocation) {
-  std::unique_lock<dxmt::mutex> lock(mutex_);
+Buffer::prepareAllocationViewsLocked(BufferAllocation *allocation) {
   for (unsigned version = allocation->version_; version < version_; version++) {
     auto format = viewDescriptors_[version].format;
     auto texel_size = MTLGetTexelSize(format);
     assert(texel_size);
     assert(!(allocation->suballocation_size_ & (texel_size - 1)));
     auto total_length = allocation->suballocation_size_ * allocation->suballocation_count_;
-    WMTTextureInfo info;
+    WMTTextureInfo info{};
     info.type = WMTTextureTypeTextureBuffer;
     info.width = total_length / (uint64_t)texel_size;
     info.height = 1;

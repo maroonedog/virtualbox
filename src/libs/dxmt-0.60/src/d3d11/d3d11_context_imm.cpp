@@ -118,12 +118,18 @@ public:
 
     if (unlikely(!pResource || !pMappedResource))
       return E_INVALIDARG;
+    *pMappedResource = {};
+    if (cmd_queue.EncodingFailed())
+      return DXGI_ERROR_DEVICE_REMOVED;
     UINT buffer_length = 0, &row_pitch = buffer_length;
     UINT bind_flag = 0, &depth_pitch = bind_flag;
     auto current_seq_id = cmd_queue.CurrentSeqId();
     auto coherent_seq_id = cmd_queue.CoherentSeqId();
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
+      if (Subresource != 0)
+        return E_INVALIDARG;
       switch (MapType) {
+      default:
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
       case D3D11_MAP_READ_WRITE:
@@ -148,7 +154,10 @@ public:
             allocation->useSuballocation(next_sub);
           });
         } else {
-          dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
+          auto next = dynamic->allocate(coherent_seq_id);
+          if (!next || !next->buffer() || !next->mappedMemory(0))
+            return E_OUTOFMEMORY;
+          dynamic->updateImmediateName(current_seq_id, std::move(next), 0, false);
           EmitST([allocation = dynamic->immediateName(), buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
             allocation->useSuballocation(0);
             auto _ = buffer->rename(forward_rc(allocation));
@@ -170,7 +179,10 @@ public:
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, &row_pitch, &depth_pitch)) {
+      if (Subresource != 0)
+        return E_INVALIDARG;
       switch (MapType) {
+      default:
       case D3D11_MAP_READ:
       case D3D11_MAP_WRITE:
       case D3D11_MAP_READ_WRITE:
@@ -180,7 +192,10 @@ public:
           stage.SRVs.set_dirty();
         }
 
-        dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), false);
+        auto next = dynamic->allocate(coherent_seq_id);
+        if (!next || !next->mappedMemory || !next->texture())
+          return E_OUTOFMEMORY;
+        dynamic->updateImmediateName(current_seq_id, std::move(next), false);
         EmitST([allocation = dynamic->immediateName(),
               texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
           auto _ = texture->rename(forward_rc(allocation));
@@ -214,6 +229,8 @@ public:
         if (result == StagingMapResult::Renamable) {
           // when write to a buffer that is gpu-readonly
           auto next_name = staging->allocate(coherent_seq_id);
+          if (next_name == StagingResource::InvalidName)
+            return E_OUTOFMEMORY;
           // can't guarantee a full overwrite
           std::memcpy(staging->mappedMemory(next_name), staging->mappedImmediateMemory(), staging->length);
           staging->updateImmediateName(current_seq_id, next_name);
@@ -221,6 +238,7 @@ public:
           result = StagingMapResult::Mappable;
         }
         if (result == StagingMapResult::Mappable) {
+          staging->markMapped();
           TRACE("staging map ready");
           pMappedResource->pData = staging->mappedImmediateMemory();
           pMappedResource->RowPitch = staging->bytesPerRow;
@@ -237,7 +255,14 @@ public:
         TRACE("staging map block");
         auto& statistics = cmd_queue.CurrentFrameStatistics();
         auto t0 = clock::now();
-        cmd_queue.WaitCPUFence(coherent_seq_id + uint64_t(result));
+        // A fence for the current (unsubmitted) chunk cannot advance while
+        // this thread holds the immediate context lock.
+        const auto target = coherent_seq_id + uint64_t(result);
+        if (target >= cmd_queue.CurrentSeqId())
+          return E_FAIL;
+        cmd_queue.WaitCPUFence(target);
+        if (cmd_queue.EncodingFailed())
+          return DXGI_ERROR_DEVICE_REMOVED;
         auto t1 = clock::now();
         statistics.sync_count++;
         statistics.sync_interval += (t1 - t0);
@@ -266,6 +291,8 @@ public:
   void
   STDMETHODCALLTYPE
   Begin(ID3D11Asynchronous *pAsync) override {
+    if (!pAsync)
+      return;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     // in theory pAsync could be any of them: { Query, Predicate, Counter }.
@@ -300,6 +327,8 @@ public:
   void
   STDMETHODCALLTYPE
   End(ID3D11Asynchronous *pAsync) override {
+    if (!pAsync)
+      return;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
     D3D11_QUERY_DESC desc;
@@ -345,10 +374,16 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
     if (!pAsync || (DataSize && !pData))
       return E_INVALIDARG;
 
-    // Allow dataSize to be zero
+    if (cmd_queue.EncodingFailed())
+      return DXGI_ERROR_DEVICE_REMOVED;
+
+    // A size-zero poll must never write a result.
+    if (!DataSize)
+      pData = nullptr;
     if (DataSize && DataSize != pAsync->GetDataSize())
       return E_INVALIDARG;
 
@@ -360,7 +395,10 @@ public:
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
+      const auto failed_through = cmd_queue.FailedEventSeqId();
+      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId(), failed_through)) {
+      case EventState::Failed:
+        return E_FAIL;
       case EventState::Pending:
         break;
       case EventState::Stall:
@@ -447,16 +485,12 @@ public:
     Com<MTLD3D11CommandList> cmdlist = static_cast<MTLD3D11CommandList *>(pCommandList);
     auto seq_id = ctx_state.cmd_queue.CurrentSeqId();
 
-    promote_flush = cmdlist->promote_flush;
+    promote_flush |= cmdlist->promote_flush;
 
     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
       query_list[index] = new VisibilityResultQuery();
       query->DoDeferredQuery(query_list[index]);
-    }
-
-    for (const auto &query : cmdlist->issued_event_query) {
-      End(query.ptr());
     }
 
     for (const auto &staging : cmdlist->read_staging_resources) {
@@ -479,12 +513,16 @@ public:
       used_dynamic.texture->updateImmediateName(seq_id, Rc(used_dynamic.allocation), true);
     }
 
-    EmitOP([cmdlist = std::move(cmdlist), query_list = std::move(query_list)](ArgumentEncodingContext &enc) {
+    EmitOP([cmdlist, query_list = std::move(query_list)](ArgumentEncodingContext &enc) {
       // Finished command list should clean up the encoding context
       enc.pushDeferredVisibilityQuerys(query_list.data());
       cmdlist->Execute(enc);
       enc.popDeferredVisibilityQuerys();
     });
+
+    // Do not signal an event for work that has not even been queued yet.
+    for (const auto &query : cmdlist->issued_event_query)
+      End(query.ptr());
 
     if (RestoreContextState)
       RestoreEncodingContextState();

@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 
 #include "Metal.hpp"
 #include "dxmt_buffer.hpp"
@@ -9,9 +10,14 @@
 #include "dxmt_statistics.hpp"
 #include "dxmt_texture.hpp"
 #include "log/log.hpp"
+#include "util_likely.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include "airconv_public.h"
 #include <cassert>
+#include <functional>
+#include <list>
+#include <memory>
+#include <vector>
 
 #define DXMT_IMPLEMENT_ME __builtin_unreachable();
 #define DXMT_UNREACHABLE __builtin_unreachable();
@@ -56,8 +62,13 @@ struct ConstantBufferBinding {
 
 struct SamplerBinding {
   WMT::Reference<WMT::SamplerState> sampler;
-  uint32_t sampler_id;
-  float bias;
+  uint64_t sampler_id = 0;
+  float bias = 0;
+  WMT::Reference<WMT::SamplerState> white;
+  uint64_t white_id = 0;
+  uint64_t border_flags = 0;
+  uint64_t border_rg = 0;
+  uint64_t border_b = 0;
 };
 
 struct ResourceViewBinding {
@@ -110,6 +121,9 @@ struct GSDispatchArgumentsMarshal {
 struct RenderEncoderData : EncoderData {
   WMTRenderPassInfo info;
   std::vector<GSDispatchArgumentsMarshal> gs_arg_marshal_tasks;
+  // Only uncached PSOs need a fixup. Splice with the pass when its command
+  // chain is merged, without moving individual commands or callbacks.
+  std::list<std::function<void()>> pending_pipelines;
   wmtcmd_render_nop cmd_head;
   wmtcmd_base *cmd_tail;
   wmtcmd_render_nop pretess_cmd_head;
@@ -328,12 +342,22 @@ public:
 
   template <PipelineStage stage>
   void
-  bindSampler(unsigned slot, WMT::SamplerState sampler, uint64_t sampler_id, float bias) {
+  bindSampler(unsigned slot, WMT::SamplerState sampler, uint64_t sampler_id, float bias,
+              WMT::SamplerState white = {}, uint64_t white_id = 0, const float *border = nullptr,
+              uint64_t border_flags = 0) {
     unsigned idx = slot + 16 * unsigned(stage);
     auto &entry = sampler_[idx];
     entry.sampler = sampler;
     entry.sampler_id = sampler_id;
     entry.bias = bias;
+    entry.white = white;
+    entry.white_id = white_id;
+    entry.border_flags = border_flags;
+    entry.border_rg = entry.border_b = 0;
+    if (white && border) {
+      entry.border_rg = uint64_t(std::bit_cast<uint32_t>(border[0])) | (uint64_t(std::bit_cast<uint32_t>(border[1])) << 32);
+      entry.border_b = std::bit_cast<uint32_t>(border[2]);
+    }
   }
 
   template <PipelineStage stage>
@@ -451,23 +475,21 @@ public:
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(Buffer *buffer, unsigned viewId, bool read = true, bool write = false) {
-    auto allocation = buffer->current();
+  makeResident(const BufferView &view, bool read = true, bool write = false) {
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
-      makeResident<stage, kind>(buffer->view(viewId, allocation), requested);
-    };
+    if (view.texture && CheckResourceResidency(view.residency, encoder_id, requested)) {
+      makeResident<stage, kind>(view.texture, requested);
+    }
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(Texture *texture, unsigned viewId, bool read = true, bool write = false) {
-    auto allocation = texture->current();
+  makeResident(const TextureView &view, bool read = true, bool write = false) {
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(texture->residency(viewId, allocation), encoder_id, requested)) {
-      makeResident<stage, kind>(texture->view(viewId, allocation), requested);
-    };
+    if (view.texture && CheckResourceResidency(view.residency, encoder_id, requested)) {
+      makeResident<stage, kind>(view.texture, requested);
+    }
   }
 
   template <typename cmd_struct>
@@ -584,13 +606,13 @@ public:
 
   void *
   allocate_cpu_heap(size_t size, size_t alignment) {
-    std::size_t adjustment = align_forward_adjustment((void *)cpu_buffer_offset_, alignment);
-    auto aligned = cpu_buffer_offset_ + adjustment;
-    cpu_buffer_offset_ = aligned + size;
-    if (cpu_buffer_offset_ >= kEncodingContextCPUHeapSize) {
-      ERR(cpu_buffer_offset_, " - cpu argument heap overflow, expect error.");
-    }
-    return ptr_add(cpu_buffer_, aligned);
+    const size_t pad = align_forward_adjustment(cpu_next_, alignment);
+    if (unlikely(pad > cpu_remaining_ || size > cpu_remaining_ - pad))
+      return allocateOverflow(size, alignment);
+    auto *result = cpu_next_ + pad;
+    cpu_next_ = result + size;
+    cpu_remaining_ -= pad + size;
+    return result;
   }
 
   template <typename T, bool ComputeCommandEncoder = false>
@@ -665,7 +687,7 @@ public:
   ClearRenderTargetContext clear_rt_cmd;
 
 private:
-  DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
+  DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData *&former, EncoderData *latter);
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
   WMTColorAttachmentInfo *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
@@ -683,10 +705,10 @@ private:
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;
 
   WMT::Reference<WMT::SamplerState> dummy_sampler_;
-  WMTSamplerInfo dummy_sampler_info_;
+  WMTSamplerInfo dummy_sampler_info_{};
   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
   void *dummy_cbuffer_host_;
-  WMTBufferInfo dummy_cbuffer_info_;
+  WMTBufferInfo dummy_cbuffer_info_{};
 
   EncoderData encoder_head = {EncoderType::Null, nullptr};
   EncoderData *encoder_last = &encoder_head;
@@ -694,7 +716,11 @@ private:
   unsigned encoder_count_ = 0;
 
   void *cpu_buffer_;
-  uint64_t cpu_buffer_offset_;
+  // Commands point directly at earlier records. Never move them on growth.
+  uint8_t *cpu_next_ = nullptr;
+  size_t cpu_remaining_ = 0;
+  std::vector<std::unique_ptr<uint8_t[]>> overflow_;
+  void *allocateOverflow(size_t size, size_t alignment);
   uint64_t seq_id_;
   uint64_t frame_id_;
 
@@ -741,6 +767,8 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
 ) {
   auto &entry = cs_uav_[slot];
   entry.buffer = {};
+  entry.counter = {};
+  entry.slice = {};
   entry.texture = std::move(texture);
   entry.viewId = viewId;
 }
@@ -751,6 +779,8 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
 ) {
   auto &entry = om_uav_[slot];
   entry.buffer = {};
+  entry.counter = {};
+  entry.slice = {};
   entry.texture = std::move(texture);
   entry.viewId = viewId;
 }

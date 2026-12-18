@@ -52,6 +52,8 @@ struct NineVolume9
     unsigned layer_stride_internal;
 
     struct pipe_transfer *transfer;
+    /* Conversion storage: width zero means a read-only lock. */
+    struct pipe_box write_box;
     unsigned lock_count;
 
     unsigned pending_uploads_counter; /* pending uploads */

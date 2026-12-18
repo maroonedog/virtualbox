@@ -1,3 +1,8 @@
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+# include <Availability.h>
+#endif
+#include <cstdio>
+#include <exception>
 #include "com/com_guid.hpp"
 #include "d3d11_fence.hpp"
 #include "d3d11_input_layout.hpp"
@@ -13,6 +18,8 @@
 #include "d3d11_private.h"
 #include "d3d11_query.hpp"
 #include "d3d11_shader.hpp"
+#include "d3d11_metallib_cache.hpp"
+#include "log/log.hpp"
 #include "d3d11_swapchain.hpp"
 #include "d3d11_state_object.hpp"
 #include "dxgi_interfaces.h"
@@ -34,10 +41,75 @@
 
 namespace dxmt {
 
+WMT::Reference<WMT::RenderPipelineState>
+MTLD3D11Device::NewRenderState(const WMTRenderPipelineInfo &info, WMT::Error &error) {
+  auto device = GetMTLDevice();
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  if (auto archive = GetMetallibCache().pipelineArchive(device)) {
+    int hit = 0;
+    auto state = VBoxDxmtNewRenderState(archive, device.handle, &info, &error.handle, &hit);
+    if (hit) {
+      TRACE("DXMT render pipeline archive hit");
+    } else {
+      TRACE("DXMT render pipeline archive miss");
+    }
+    return WMT::Reference<WMT::RenderPipelineState>(state);
+  }
+#endif
+  return device.newRenderPipelineState(info, error);
+}
+
+WMT::Reference<WMT::RenderPipelineState>
+MTLD3D11Device::NewMeshState(const WMTMeshRenderPipelineInfo &info, WMT::Error &error) {
+  auto device = GetMTLDevice();
+#if defined(__APPLE__) && defined(DXMT_NATIVE) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+  if (auto archive = GetMetallibCache().pipelineArchive(device)) {
+    int hit = 0;
+    auto state = VBoxDxmtNewMeshState(archive, device.handle, &info, &error.handle, &hit);
+    if (hit) {
+      TRACE("DXMT mesh pipeline archive hit");
+    } else {
+      TRACE("DXMT mesh pipeline archive miss");
+    }
+    return WMT::Reference<WMT::RenderPipelineState>(state);
+  }
+#endif
+  return device.newRenderPipelineState(info, error);
+}
+
+WMT::Reference<WMT::ComputePipelineState>
+MTLD3D11Device::NewComputeState(const WMT::Function &function, WMT::Error &error) {
+  auto device = GetMTLDevice();
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  if (auto archive = GetMetallibCache().pipelineArchive(device)) {
+    int hit = 0;
+    auto state = VBoxDxmtNewComputeState(archive, device.handle, function.handle, &error.handle, &hit);
+    if (hit) {
+      TRACE("DXMT compute pipeline archive hit");
+    } else {
+      TRACE("DXMT compute pipeline archive miss");
+    }
+    return WMT::Reference<WMT::ComputePipelineState>(state);
+  }
+#endif
+  return device.newComputePipelineState(function, error);
+}
+
 template<>
 struct task_trait<IMTLThreadpoolWork*> {
   IMTLThreadpoolWork* run_task(IMTLThreadpoolWork* task) {
-    return task->RunThreadpoolWork();
+    try {
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+      // Shader and PSO tasks run on long-lived workers without a Cocoa event loop.
+      auto pool = WMT::MakeAutoreleasePool();
+#endif
+      return task->RunThreadpoolWork();
+    } catch (const std::exception &error) {
+      // Use the scheduler's normal completion path even on failure. This
+      // publishes the empty result and wakes both PSO waiters and dependents.
+      std::fprintf(stderr, "DXMT: shader or pipeline task failed: %s\n", error.what());
+      return task;
+    }
   }
   bool get_done(IMTLThreadpoolWork* task) {
     return task->GetIsDone();
@@ -102,8 +174,13 @@ public:
                ID3D11Buffer **ppBuffer) override {
     InitReturnPtr(ppBuffer);
 
-    if (pDesc->ByteWidth == 0 && !(pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL))
-      return E_INVALIDARG; 
+    if (!pDesc || (pInitialData && !pInitialData->pSysMem))
+      return E_INVALIDARG;
+    if (!pDesc->ByteWidth && (pDesc->Usage == D3D11_USAGE_DYNAMIC || !(pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL)))
+      return E_INVALIDARG;
+    if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) &&
+        (!pDesc->StructureByteStride || (pDesc->StructureByteStride & 3) || pDesc->ByteWidth % pDesc->StructureByteStride))
+      return E_INVALIDARG;
 
     try {
       switch (pDesc->Usage) {
@@ -114,7 +191,7 @@ public:
       case D3D11_USAGE_STAGING:
         return CreateStagingBuffer(this, pDesc, pInitialData, ppBuffer);
       default:
-        DXMT_UNREACHABLE
+        return E_INVALIDARG;
       }
     } catch (const MTLD3DError &err) {
       ERR(err.message());
@@ -371,8 +448,11 @@ public:
   HRESULT STDMETHODCALLTYPE
   CreateBlendState(const D3D11_BLEND_DESC *pBlendStateDesc,
                    ID3D11BlendState **ppBlendState) override {
-    ID3D11BlendState1 *pBlendState1;
-    D3D11_BLEND_DESC1 desc;
+    InitReturnPtr(ppBlendState);
+    if (!pBlendStateDesc)
+      return E_INVALIDARG;
+    ID3D11BlendState1 *pBlendState1 = nullptr;
+    D3D11_BLEND_DESC1 desc{};
     desc.AlphaToCoverageEnable = pBlendStateDesc->AlphaToCoverageEnable;
     desc.IndependentBlendEnable = pBlendStateDesc->IndependentBlendEnable;
 
@@ -394,8 +474,9 @@ public:
       desc.RenderTarget[i].RenderTargetWriteMask =
           pBlendStateDesc->RenderTarget[i].RenderTargetWriteMask;
     }
-    auto hr = CreateBlendState1(&desc, &pBlendState1);
-    *ppBlendState = pBlendState1;
+    auto hr = CreateBlendState1(&desc, ppBlendState ? &pBlendState1 : nullptr);
+    if (ppBlendState)
+      *ppBlendState = pBlendState1;
     return hr;
   }
 
@@ -508,7 +589,9 @@ public:
   HRESULT STDMETHODCALLTYPE CreateDeferredContext(
       UINT ContextFlags,
       ID3D11DeviceContext **ppDeferredContext) override{
-    ID3D11DeviceContext3 *ppDeferredContext3;
+    if (!ppDeferredContext)
+      return E_INVALIDARG;
+    ID3D11DeviceContext3 *ppDeferredContext3 = nullptr;
     HRESULT hr = CreateDeferredContext3(ContextFlags, &ppDeferredContext3);
     *ppDeferredContext = static_cast<ID3D11DeviceContext *>(ppDeferredContext3);
     return hr;
@@ -751,8 +834,7 @@ public:
   UINT STDMETHODCALLTYPE GetCreationFlags() override { return m_FeatureFlags & 0x7fffffff; }
 
   HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override {
-    // unless we are deal with eGPU, this method should awalys return S_OK?
-    return S_OK;
+    return device_.queue().EncodingFailed() ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
   }
 
   void STDMETHODCALLTYPE
@@ -778,7 +860,9 @@ public:
   HRESULT STDMETHODCALLTYPE CreateDeferredContext1(
       UINT ContextFlags,
       ID3D11DeviceContext1 **ppDeferredContext) override{
-    ID3D11DeviceContext3 *ppDeferredContext3;
+    if (!ppDeferredContext)
+      return E_INVALIDARG;
+    ID3D11DeviceContext3 *ppDeferredContext3 = nullptr;
     HRESULT hr = CreateDeferredContext3(ContextFlags, &ppDeferredContext3);
     *ppDeferredContext = static_cast<ID3D11DeviceContext1 *>(ppDeferredContext3);
     return hr;
@@ -848,7 +932,9 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateDeferredContext2(UINT ContextFlags, ID3D11DeviceContext2 **ppDeferredContext) override {
-    ID3D11DeviceContext3 *ppDeferredContext3;
+    if (!ppDeferredContext)
+      return E_INVALIDARG;
+    ID3D11DeviceContext3 *ppDeferredContext3 = nullptr;
     HRESULT hr = CreateDeferredContext3(ContextFlags, &ppDeferredContext3);
     *ppDeferredContext = static_cast<ID3D11DeviceContext2 *>(ppDeferredContext3);
     return hr;
@@ -1011,8 +1097,18 @@ public:
 
   HRESULT STDMETHODCALLTYPE CreateDeferredContext3(
     UINT ContextFlags, ID3D11DeviceContext3 **ppDeferredContext) override {
-    *ppDeferredContext = std::move(dxmt::CreateDeferredContext(this, ContextFlags));
-    return S_OK;
+    if (!ppDeferredContext)
+      return E_INVALIDARG;
+    *ppDeferredContext = nullptr;
+    try {
+      *ppDeferredContext = std::move(dxmt::CreateDeferredContext(this, ContextFlags));
+      return S_OK;
+    } catch (const MTLD3DError &err) {
+      ERR("CreateDeferredContext3: ", err.what());
+      return E_FAIL;
+    } catch (const std::bad_alloc &) {
+      return E_OUTOFMEMORY;
+    }
   }
 
   void STDMETHODCALLTYPE WriteToSubresource(ID3D11Resource *dst_resource,
@@ -1033,6 +1129,10 @@ public:
     return m_container->GetMTLDevice();
   }
 
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  MetallibCache &GetMetallibCache() override { return library_cache_; }
+#endif
+
   void SubmitThreadgroupWork(IMTLThreadpoolWork *pWork) override {
     scheduler_.submit(pWork);
   }
@@ -1049,17 +1149,10 @@ public:
                         IMTLCompiledComputePipeline **ppPipeline) override {
     std::lock_guard<dxmt::mutex> lock(mutex_cs_);
 
-    auto iter = pipelines_cs_.find(pDesc->ComputeShader);
-    if (iter != pipelines_cs_.end()) {
-      *ppPipeline = iter->second.ref();
-      return S_OK;
-    }
-    auto temp = dxmt::CreateComputePipeline(this, pDesc->ComputeShader);
-    if (!pipelines_cs_.insert({pDesc->ComputeShader, temp}).second) // copy
-    {
-      D3D11_ASSERT(0 && "duplicated compute pipeline");
-    }
-    *ppPipeline = std::move(temp); // move
+    auto [it, inserted] = pipelines_cs_.try_emplace(pDesc->ComputeShader);
+    if (inserted)
+      it->second = dxmt::CreateComputePipeline(this, pDesc->ComputeShader);
+    *ppPipeline = it->second.ref();
     return S_OK;
   };
 
@@ -1132,13 +1225,7 @@ private:
   MTLD3D11Inspection m_features;
   FormatCapabilityInspector format_inspector;
 
-  task_scheduler<IMTLThreadpoolWork*> scheduler_;
-
   bool is_traced_;
-
-  std::unordered_map<ManagedShader, Com<IMTLCompiledComputePipeline>>
-      pipelines_cs_;
-  dxmt::mutex mutex_cs_;
 
   StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState> sampler_states;
   StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>
@@ -1147,8 +1234,17 @@ private:
       depthstencil_states;
 
   std::unique_ptr<MTLD3D11CommandListPoolBase> commandlist_pool_;
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  MetallibCache library_cache_;
+#endif
   std::unique_ptr<MTLD3D11PipelineCacheBase> pipeline_cache_;
   Device& device_;
+  // Members are destroyed in reverse order. Join compilation workers before
+  // releasing the PSOs and the shader variants their tasks reference.
+  std::unordered_map<ManagedShader, Com<IMTLCompiledComputePipeline>>
+      pipelines_cs_;
+  dxmt::mutex mutex_cs_;
+  task_scheduler<IMTLThreadpoolWork*> scheduler_;
   /** ensure destructor called first */
   std::unique_ptr<MTLD3D11DeviceContextBase> context_;
   std::unique_ptr<MTLD3D10Device> d3d10_;

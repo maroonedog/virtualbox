@@ -29,6 +29,7 @@
 
 #include <VBox/log.h>
 
+#include <iprt/err.h>
 #include <iprt/mem.h>
 
 #ifdef RT_OS_WINDOWS
@@ -53,16 +54,17 @@ typedef struct DXOUTPUTTARGETMETHODS
     DECLR3CALLBACKMEMBER(int, pfnDXOutputTargetConvert,(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                         ID3D11DeviceContext1 *pDeviceContext,
                                                         ID3D11ShaderResourceView *pSrcSrv,
-                                                        UINT srcW, UINT srcH));
+                                                        UINT srcW, UINT srcH, SVGASignedRect const &bounds));
     DECLR3CALLBACKMEMBER(int, pfnDXOutputTargetReadback,(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                          ID3D11DeviceContext1 *pDeviceContext,
-                                                         SVGASignedRect const &updateRect));
+                                                         SVGASignedRect const *paRects, uint32_t cRects));
 } DXOUTPUTTARGETMETHODS;
 
 /* Generic OT object with target specific data and virtual methods. */
 typedef struct VMSVGAHWOUTPUTTARGET
 {
     DXOUTPUTTARGETMETHODS       methods;
+    bool                        fStagingValid;
 } VMSVGAHWOUTPUTTARGET;
 
 typedef struct DXOUTPUTTARGET_B8G8R8X8_I
@@ -134,15 +136,31 @@ static DECLCALLBACK(void) dxOutputTargetDestroy_B8G8R8X8_I(VMSVGAOUTPUTTARGET *p
 static DECLCALLBACK(int) dxOutputTargetConvert_B8G8R8X8_I(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                           ID3D11DeviceContext1 *pDeviceContext,
                                                           ID3D11ShaderResourceView *pSrcSrv,
-                                                          UINT srcW, UINT srcH)
+                                                          UINT srcW, UINT srcH, SVGASignedRect const &bounds)
 {
-    RT_NOREF(srcW, srcH);
+#ifndef VBOX_WITH_DXMT
+    RT_NOREF(srcW, srcH, bounds);
+#endif
 
     DXOUTPUTTARGET_B8G8R8X8_I *pThis = (DXOUTPUTTARGET_B8G8R8X8_I *)pOutputTarget->pHwOutputTarget;
 
     ID3D11Resource *pSrcResource = NULL;
     pSrcSrv->GetResource(&pSrcResource);
-    pDeviceContext->CopySubresourceRegion(pThis->pStagingTexture, 0, 0, 0, 0, pSrcResource, 0, NULL);
+#ifdef VBOX_WITH_DXMT
+    /* Keep source and destination coordinates identical: the CPU readback
+       maps the whole staging resource, then indexes each dirty rectangle. */
+    if (   srcW == pOutputTarget->desc.cWidth && srcH == pOutputTarget->desc.cHeight
+        && bounds.left >= 0 && bounds.top >= 0
+        && bounds.left < bounds.right && bounds.top < bounds.bottom
+        && (UINT)bounds.right <= srcW && (UINT)bounds.bottom <= srcH
+        && (bounds.left || bounds.top || (UINT)bounds.right != srcW || (UINT)bounds.bottom != srcH))
+    {
+        D3D11_BOX const box = { (UINT)bounds.left, (UINT)bounds.top, 0, (UINT)bounds.right, (UINT)bounds.bottom, 1 };
+        pDeviceContext->CopySubresourceRegion(pThis->pStagingTexture, 0, box.left, box.top, 0, pSrcResource, 0, &box);
+    }
+    else
+#endif
+        pDeviceContext->CopySubresourceRegion(pThis->pStagingTexture, 0, 0, 0, 0, pSrcResource, 0, NULL);
     D3D_RELEASE(pSrcResource);
 
     return VINF_SUCCESS;
@@ -151,7 +169,7 @@ static DECLCALLBACK(int) dxOutputTargetConvert_B8G8R8X8_I(VMSVGAOUTPUTTARGET *pO
 
 static DECLCALLBACK(int) dxOutputTargetReadback_B8G8R8X8_I(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                            ID3D11DeviceContext1 *pDeviceContext,
-                                                           SVGASignedRect const &updateRect)
+                                                           SVGASignedRect const *paRects, uint32_t cRects)
 {
     DXOUTPUTTARGET_B8G8R8X8_I *pThis = (DXOUTPUTTARGET_B8G8R8X8_I *)pOutputTarget->pHwOutputTarget;
 
@@ -159,7 +177,17 @@ static DECLCALLBACK(int) dxOutputTargetReadback_B8G8R8X8_I(VMSVGAOUTPUTTARGET *p
     D3D11_MAPPED_SUBRESOURCE map;
     RT_ZERO(map);
 
-    HRESULT hr = pDeviceContext->Map(pThis->pStagingTexture, 0, D3D11_MAP_READ, 0, &map);
+    UINT fMap = 0;
+#ifdef VBOX_WITH_DXMT
+    /* A Metal event can be signalled before the command queue marks
+       the staging resource CPU-coherent. Do not block the FIFO on it. */
+    fMap = D3D11_MAP_FLAG_DO_NOT_WAIT;
+#endif
+    HRESULT hr = pDeviceContext->Map(pThis->pStagingTexture, 0, D3D11_MAP_READ, fMap, &map);
+#ifdef VBOX_WITH_DXMT
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+        return VINF_TRY_AGAIN;
+#endif
     AssertReturn(SUCCEEDED(hr), VERR_NOT_SUPPORTED);
 
     uint32_t const cWidth  = pOutputTarget->desc.cWidth;
@@ -169,36 +197,29 @@ static DECLCALLBACK(int) dxOutputTargetReadback_B8G8R8X8_I(VMSVGAOUTPUTTARGET *p
     uint8_t *pu8Dst = (uint8_t *)pOutputTarget->desc.pvOutputBuffer;
     uint8_t const *pu8Src = (uint8_t *)map.pData;
 
-    if (   updateRect.left == 0
-        && updateRect.top == 0
-        && updateRect.right == (int32_t)cWidth
-        && updateRect.bottom == (int32_t)cHeight
-        && cWidth * cbPixel == map.RowPitch)
+    /* All rectangles refer to the same completed staging copy. Map once,
+       but never publish the gaps between disjoint dirty areas. */
+    SVGASignedRect const bounds = { 0, 0, (int32_t)cWidth, (int32_t)cHeight };
+    bool fCopied = false;
+    for (uint32_t i = 0; i < cRects; ++i)
     {
-        memcpy(pu8Dst, pu8Src, map.RowPitch * cHeight);
-    }
-    else
-    {
-        /* 'pu8Src' points to the entire mapped resource. Take the clipping box into account. */
-        uint8_t const *pu8SrcBox = pu8Src
-            + updateRect.left * cbPixel + updateRect.top * map.RowPitch;
-
-        uint8_t *pu8DstBox = pu8Dst
-            + updateRect.left * cbPixel + updateRect.top * cbPixel * cWidth;
-
-        uint32_t const cbRowWidth = cbPixel * (updateRect.right - updateRect.left);
-        for (int32_t iRow = 0; iRow < updateRect.bottom - updateRect.top; ++iRow)
-        {
-            memcpy(pu8DstBox, pu8SrcBox, cbRowWidth);
-
-            pu8SrcBox += map.RowPitch;
-            pu8DstBox += cbPixel * cWidth;
-        }
+        SVGASignedRect r = paRects[i];
+        vmsvgaR3ClipRect(&bounds, &r);
+        if (r.left >= r.right || r.top >= r.bottom)
+            continue;
+        size_t const offDst = ((size_t)r.top * cWidth + r.left) * cbPixel;
+        size_t const offSrc = (size_t)r.top * map.RowPitch + (size_t)r.left * cbPixel;
+        size_t const cbRow = (size_t)(r.right - r.left) * cbPixel;
+        if (cbRow == map.RowPitch && cbRow == (size_t)cWidth * cbPixel)
+            memcpy(pu8Dst + offDst, pu8Src + offSrc, cbRow * (r.bottom - r.top));
+        else
+            for (int32_t y = 0; y < r.bottom - r.top; ++y)
+                memcpy(pu8Dst + offDst + (size_t)y * cWidth * cbPixel, pu8Src + offSrc + (size_t)y * map.RowPitch, cbRow);
+        fCopied = true;
     }
 
     pDeviceContext->Unmap(pThis->pStagingTexture, 0);
-
-    return VINF_SUCCESS;
+    return fCopied ? VINF_SUCCESS : VINF_CALLBACK_RETURN;
 }
 
 
@@ -404,8 +425,9 @@ static DECLCALLBACK(void) dxOutputTargetDestroy_I420(VMSVGAOUTPUTTARGET *pOutput
 static DECLCALLBACK(int) dxOutputTargetConvert_I420(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                     ID3D11DeviceContext1 *pDeviceContext,
                                                     ID3D11ShaderResourceView *pSrcSrv,
-                                                    UINT srcW, UINT srcH)
+                                                    UINT srcW, UINT srcH, SVGASignedRect const &bounds)
 {
+    RT_NOREF(bounds);
     DXOUTPUTTARGET_I420 *pHwOutputTarget = (DXOUTPUTTARGET_I420 *)pOutputTarget->pHwOutputTarget;
 
     /* Save/restore pipeline state.
@@ -537,9 +559,9 @@ static int dxCopyPlane(ID3D11DeviceContext1 *pDeviceContext,
 
 static DECLCALLBACK(int) dxOutputTargetReadback_I420(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                      ID3D11DeviceContext1 *pDeviceContext,
-                                                     SVGASignedRect const &updateRect)
+                                                     SVGASignedRect const *paRects, uint32_t cRects)
 {
-    RT_NOREF(updateRect);
+    RT_NOREF(paRects, cRects);
 
     DXOUTPUTTARGET_I420 *pHwOutputTarget = (DXOUTPUTTARGET_I420 *)pOutputTarget->pHwOutputTarget;
 
@@ -663,27 +685,32 @@ void dxHwOutputTargetDestroy(VMSVGAOUTPUTTARGET *pOutputTarget)
 int dxHwOutputTargetConvert(VMSVGAOUTPUTTARGET *pOutputTarget,
                             ID3D11DeviceContext1 *pDeviceContext,
                             ID3D11ShaderResourceView *pSrcSrv,
-                            UINT srcW, UINT srcH)
+                            UINT srcW, UINT srcH, SVGASignedRect const &bounds)
 {
     VMSVGAHWOUTPUTTARGET *pHwOutputTarget = pOutputTarget->pHwOutputTarget;
+    int rc = VINF_SUCCESS;
     if (pHwOutputTarget->methods.pfnDXOutputTargetConvert)
-        return pHwOutputTarget->methods.pfnDXOutputTargetConvert(pOutputTarget, pDeviceContext, pSrcSrv, srcW, srcH);
-    return VINF_SUCCESS;
+        rc = pHwOutputTarget->methods.pfnDXOutputTargetConvert(pOutputTarget, pDeviceContext, pSrcSrv, srcW, srcH, bounds);
+    pHwOutputTarget->fStagingValid = RT_SUCCESS(rc);
+    return rc;
 }
 
 
 int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *pOutputTarget,
                              ID3D11DeviceContext1 *pDeviceContext,
-                             SVGASignedRect const &updateRect)
+                             SVGASignedRect const *paRects, uint32_t cRects)
 {
-    SVGASignedRect clipRect = updateRect;
-    SVGASignedRect const boundRect = { 0 , 0, (int32_t)pOutputTarget->desc.cWidth, (int32_t)pOutputTarget->desc.cHeight };
-    vmsvgaR3ClipRect(&boundRect, &clipRect);
-    if (clipRect.left >= clipRect.right || clipRect.top >= clipRect.bottom)
-        return VINF_SUCCESS;
-
     VMSVGAHWOUTPUTTARGET *pHwOutputTarget = pOutputTarget->pHwOutputTarget;
+    /* A target may have been attached after this transfer started. */
+    if (!pHwOutputTarget->fStagingValid)
+        return VINF_CALLBACK_RETURN;
+
+    /* On a retry another target may already have consumed this batch.
+       I420 always reads all three planes once, independent of cRects. */
+    int rc = VINF_CALLBACK_RETURN;
     if (pHwOutputTarget->methods.pfnDXOutputTargetReadback)
-        return pHwOutputTarget->methods.pfnDXOutputTargetReadback(pOutputTarget, pDeviceContext, clipRect);
-    return VINF_SUCCESS;
+        rc = pHwOutputTarget->methods.pfnDXOutputTargetReadback(pOutputTarget, pDeviceContext, paRects, cRects);
+    if (rc != VINF_TRY_AGAIN)
+        pHwOutputTarget->fStagingValid = false;
+    return rc;
 }

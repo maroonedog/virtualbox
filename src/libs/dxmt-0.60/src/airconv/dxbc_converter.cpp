@@ -167,6 +167,9 @@ void setup_binding_table(
       [=, index = sampler.arg_metadata_index](pvalue) {
         // ignore index in SM 5.0
         return get_item_in_argbuf_binding_table(binding_table_index, index);
+      },
+      [=, index = sampler.arg_metadata_index + 1](unsigned field) {
+        return get_item_in_argbuf_binding_table(binding_table_index, index + field);
       }
     };
   }
@@ -1940,6 +1943,28 @@ bool CheckGSSignatureIsPassThrough(
   return true;
 };
 
+// The caller owns the opaque error only on failure. Avoid allocating a
+// diagnostic object for every successful shader parse and variant compile.
+static int reportSM50Error(sm50_error_t *out, llvm::StringRef message) {
+  if (out) {
+    auto error = new SM50ErrorInternal();
+    error->buf.append(message.begin(), message.end());
+    *out = (sm50_error_t)error;
+  }
+  return 1;
+}
+
+static int reportSM50ConversionError(sm50_error_t *out, llvm::Error err) {
+  using namespace dxmt;
+  using namespace llvm;
+  std::string message;
+  llvm::raw_string_ostream stream(message);
+  llvm::handleAllErrors(std::move(err), [&](const UnsupportedFeature &u) {
+    stream << u.msg;
+  });
+  return reportSM50Error(out, stream.str());
+}
+
 AIRCONV_API int SM50Initialize(
   const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
   MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
@@ -1951,20 +1976,15 @@ AIRCONV_API int SM50Initialize(
   if (ppError) {
     *ppError = nullptr;
   }
-  auto errorObj = new SM50ErrorInternal();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
 
   if (ppShader == nullptr) {
-    errorOut << "ppShader can not be null\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "ppShader can not be null");
   }
+  *ppShader = nullptr;
 
   CDXBCParser DXBCParser;
   if (DXBCParser.ReadDXBC(pBytecode, BytecodeSize) != S_OK) {
-    errorOut << "Invalid DXBC bytecode\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "Invalid DXBC bytecode");
   }
 
   UINT codeBlobIdx = DXBCParser.FindNextMatchingBlob(DXBC_GenericShaderEx);
@@ -1972,9 +1992,7 @@ AIRCONV_API int SM50Initialize(
     codeBlobIdx = DXBCParser.FindNextMatchingBlob(DXBC_GenericShader);
   }
   if (codeBlobIdx == DXBC_BLOB_NOT_FOUND) {
-    errorOut << "Invalid DXBC bytecode: shader blob not found\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "Invalid DXBC bytecode: shader blob not found");
   }
   const void *codeBlob = DXBCParser.GetBlob(codeBlobIdx);
 
@@ -1983,15 +2001,11 @@ AIRCONV_API int SM50Initialize(
   D3D10ShaderBinary::CShaderCodeParser CodeParser(ShaderCode);
   CSignatureParser inputParser;
   if (DXBCGetInputSignature(pBytecode, &inputParser) != S_OK) {
-    errorOut << "Invalid DXBC bytecode: input signature not found\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "Invalid DXBC bytecode: input signature not found");
   }
   CSignatureParser5 outputParser;
   if (DXBCGetOutputSignature(pBytecode, &outputParser) != S_OK) {
-    errorOut << "Invalid DXBC bytecode: output signature not found\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "Invalid DXBC bytecode: output signature not found");
   }
 
   std::function<std::shared_ptr<BasicBlock>(
@@ -2736,6 +2750,19 @@ AIRCONV_API int SM50Initialize(
   uint64_t binding_srv_hi_mask = 0;
   uint64_t binding_srv_lo_mask = 0;
 
+  // These IDs are used as both mask shifts and fixed-size binding array indices.
+  auto valid_slots = [](const auto &bindings, unsigned limit) {
+    for (const auto &binding : bindings)
+      if (binding.first >= limit)
+        return false;
+    return true;
+  };
+  if (!valid_slots(shader_info->cbufferMap, 14) || !valid_slots(shader_info->samplerMap, 16) ||
+      !valid_slots(shader_info->srvMap, 128) || !valid_slots(shader_info->uavMap, 64)) {
+    delete sm50_shader;
+    return reportSM50Error(ppError, "Shader binding slot out of range");
+  }
+
   for (auto &[range_id, cbv] : shader_info->cbufferMap) {
     // TODO: abstract SM 5.0 binding
     cbv.arg_index = binding_table_cbuffer.DefineBuffer(
@@ -2760,6 +2787,9 @@ AIRCONV_API int SM50Initialize(
     sampler.arg_metadata_index = binding_table.DefineInteger64(
       "meta_s" + std::to_string(range_id), attr_index + 1
     );
+    binding_table.DefineSampler("white_s" + std::to_string(range_id), attr_index + 2);
+    binding_table.DefineInteger64("border_rg_s" + std::to_string(range_id), attr_index + 3);
+    binding_table.DefineInteger64("border_b_s" + std::to_string(range_id), attr_index + 4);
     sm50_shader->args_reflection.push_back({
       .Type = SM50BindingType::Sampler,
       .SM50BindingSlot = range_id,
@@ -2989,12 +3019,8 @@ AIRCONV_API int SM50Compile(
   if (ppError) {
     *ppError = nullptr;
   }
-  auto errorObj = new SM50ErrorInternal();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
   if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "ppBitcode can not be null");
   }
 
   // pArgs is ignored for now
@@ -3019,11 +3045,7 @@ AIRCONV_API int SM50Compile(
   if (auto err = dxmt::dxbc::convertDXBC(
         pShader, FunctionName, context, *pModule, pArgs
       )) {
-    llvm::handleAllErrors(std::move(err), [&](const UnsupportedFeature &u) {
-      errorOut << u.msg;
-    });
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50ConversionError(ppError, std::move(err));
   }
 
   // Serialize AIR
@@ -3052,12 +3074,8 @@ AIRCONV_API int SM50CompileTessellationPipelineVertex(
   if (ppError) {
     *ppError = nullptr;
   }
-  auto errorObj = new SM50ErrorInternal();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
   if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "ppBitcode can not be null");
   }
 
   // pArgs is ignored for now
@@ -3073,11 +3091,7 @@ AIRCONV_API int SM50CompileTessellationPipelineVertex(
         (dxbc::SM50ShaderInternal *)pHullShader, context, *pModule,
         pVertexShaderArgs
       )) {
-    llvm::handleAllErrors(std::move(err), [&](const UnsupportedFeature &u) {
-      errorOut << u.msg;
-    });
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50ConversionError(ppError, std::move(err));
   }
 
   // Serialize AIR
@@ -3106,12 +3120,8 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
   if (ppError) {
     *ppError = nullptr;
   }
-  auto errorObj = new SM50ErrorInternal();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
   if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "ppBitcode can not be null");
   }
 
   // pArgs is ignored for now
@@ -3134,11 +3144,7 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
         (dxbc::SM50ShaderInternal *)pVertexShader, context, *pModule,
         pHullShaderArgs
       )) {
-    llvm::handleAllErrors(std::move(err), [&](const UnsupportedFeature &u) {
-      errorOut << u.msg;
-    });
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50ConversionError(ppError, std::move(err));
   }
 
   // Serialize AIR
@@ -3167,12 +3173,8 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
   if (ppError) {
     *ppError = nullptr;
   }
-  auto errorObj = new SM50ErrorInternal();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
   if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "ppBitcode can not be null");
   }
 
   // pArgs is ignored for now
@@ -3201,11 +3203,7 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
         (dxbc::SM50ShaderInternal *)pHullShader, context, *pModule,
         pDomainShaderArgs
       )) {
-    llvm::handleAllErrors(std::move(err), [&](const UnsupportedFeature &u) {
-      errorOut << u.msg;
-    });
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50ConversionError(ppError, std::move(err));
   }
 
   // Serialize AIR
@@ -3234,12 +3232,8 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
   if (ppError) {
     *ppError = nullptr;
   }
-  auto errorObj = new SM50ErrorInternal();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
   if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "ppBitcode can not be null");
   }
 
   // pArgs is ignored for now
@@ -3255,11 +3249,7 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
         (dxbc::SM50ShaderInternal *)pGeometryShader, context, *pModule,
         pVertexShaderArgs
       )) {
-    llvm::handleAllErrors(std::move(err), [&](const UnsupportedFeature &u) {
-      errorOut << u.msg;
-    });
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50ConversionError(ppError, std::move(err));
   }
 
   // Serialize AIR
@@ -3288,12 +3278,8 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   if (ppError) {
     *ppError = nullptr;
   }
-  auto errorObj = new SM50ErrorInternal();
-  llvm::raw_svector_ostream errorOut(errorObj->buf);
   if (ppBitcode == nullptr) {
-    errorOut << "ppBitcode can not be null\0";
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50Error(ppError, "ppBitcode can not be null");
   }
 
   // pArgs is ignored for now
@@ -3316,11 +3302,7 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
         (dxbc::SM50ShaderInternal *)pVertexShader, context, *pModule,
         pGeometryShaderArgs
       )) {
-    llvm::handleAllErrors(std::move(err), [&](const UnsupportedFeature &u) {
-      errorOut << u.msg;
-    });
-    *ppError = (sm50_error_t)errorObj;
-    return 1;
+    return reportSM50ConversionError(ppError, std::move(err));
   }
 
   // Serialize AIR
@@ -3352,9 +3334,16 @@ AIRCONV_API void SM50DestroyBitcode(sm50_bitcode_t pBitcode) {
 }
 
 AIRCONV_API size_t SM50GetErrorMessage(sm50_error_t pError, char *pBuffer, size_t BufferSize) {
+  if (!pBuffer || !BufferSize)
+    return 0;
+  if (!pError) {
+    pBuffer[0] = '\0';
+    return 0;
+  }
   auto pInternal = (SM50ErrorInternal *)pError;
   auto str_len = std::min(pInternal->buf.size(), BufferSize - 1);
-  memcpy(pBuffer, pInternal->buf.data(), str_len);
+  if (str_len)
+    memcpy(pBuffer, pInternal->buf.data(), str_len);
   pBuffer[str_len] = '\0';
   return str_len;
 }

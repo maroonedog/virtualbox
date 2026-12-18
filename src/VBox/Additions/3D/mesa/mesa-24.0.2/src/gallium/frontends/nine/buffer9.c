@@ -258,6 +258,9 @@ NineBuffer9_Lock( struct NineBuffer9 *This,
         OffsetToLock, SizeToLock, Flags);
 
     user_assert(ppbData, E_POINTER);
+    *ppbData = NULL;
+    user_assert(OffsetToLock < This->size && SizeToLock <= This->size - OffsetToLock,
+                D3DERR_INVALIDCALL);
 
     if (SizeToLock == 0) {
         SizeToLock = This->size - OffsetToLock;
@@ -364,6 +367,9 @@ NineBuffer9_Lock( struct NineBuffer9 *This,
     This->discard_nooverwrite_only &= !!(Flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE));
 
     if (This->nmaps == This->maxmaps) {
+        if (This->maxmaps > INT32_MAX / 2 ||
+            (size_t)This->maxmaps > SIZE_MAX / (2 * sizeof(struct NineTransfer)))
+            return E_OUTOFMEMORY;
         struct NineTransfer *newmaps =
             REALLOC(This->maps, sizeof(struct NineTransfer)*This->maxmaps,
                     sizeof(struct NineTransfer)*(This->maxmaps << 1));

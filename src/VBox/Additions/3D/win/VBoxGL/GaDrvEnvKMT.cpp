@@ -776,7 +776,7 @@ GaDrvEnvKmt::gaEnvFenceWait(void *pvEnv,
     GaDrvEnvKmt *pThis = (GaDrvEnvKmt *)pvEnv;
 
     if (!pThis->mKmtCallbacks.hDevice)
-        return 0;
+        return -1;
 
     bool fSuccess = vboxDdiFenceWait(&pThis->mKmtCallbacks, u32FenceHandle, u32TimeoutUS);
     return fSuccess ? 0 : -1;
@@ -1008,10 +1008,15 @@ bool GaDrvEnvKmt::doRender(uint32_t u32Cid, void *pvCommands, uint32_t cbCommand
             {
                 if (!vboxDdiFenceQuery(&mKmtCallbacks, u32FenceHandle, pFenceQuery))
                 {
+                    /* Submission succeeded. Preserve ownership so the caller can
+                       retry the query or wait on the actual handle. */
+                    pFenceQuery->u32FenceHandle = u32FenceHandle;
                     pFenceQuery->u32FenceStatus = GA_FENCE_STATUS_NULL;
                 }
             }
         }
+        else if (u32FenceHandle)
+            vboxDdiFenceUnref(&mKmtCallbacks, u32FenceHandle);
     }
     return fSuccess;
 }

@@ -135,6 +135,7 @@ struct phase_temp {
 struct sampler_descriptor {
   IndexedIRValue handle;
   IndexedIRValue bias;
+  std::function<IRValue(unsigned)> border;
 };
 
 struct texture_descriptor {
