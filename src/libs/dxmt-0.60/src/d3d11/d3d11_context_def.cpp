@@ -141,6 +141,8 @@ public:
           }
         }
         Rc<BufferAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+        if (!new_allocation || !new_allocation->buffer() || !new_allocation->mappedMemory(0))
+          return E_OUTOFMEMORY;
         uint32_t id = ctx_state.current_cmdlist->used_dynamic_buffers.size();
         // track the current allocation in case of a following NO_OVERWRITE map
         if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
@@ -191,6 +193,8 @@ public:
             stage.SRVs.set_dirty();
         }
         Rc<TextureAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+        if (!new_allocation || !new_allocation->mappedMemory || !new_allocation->texture())
+          return E_OUTOFMEMORY;
         uint32_t id = ctx_state.current_cmdlist->used_dynamic_textures.size();
         // track the current allocation in case of a following NO_OVERWRITE map
         auto ret = ctx_state.current_dynamic_texture_allocations.find(dynamic.ptr());
@@ -203,7 +207,7 @@ public:
           ret->second = {new_allocation.ptr(), id};
         }
         // collect allocated buffers and recycle them when the command list is released
-        ctx_state.current_cmdlist->used_dynamic_textures.push_back({dynamic, new_allocation, false});
+        ctx_state.current_cmdlist->used_dynamic_textures.push_back({dynamic, new_allocation, true});
         EmitST([allocation = new_allocation, texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
           auto _ = texture->rename(forward_rc(allocation));
         });

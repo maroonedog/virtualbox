@@ -165,8 +165,10 @@ public:
                ID3D11Buffer **ppBuffer) override {
     InitReturnPtr(ppBuffer);
 
-    if (pDesc->ByteWidth == 0 && !(pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL))
-      return E_INVALIDARG; 
+    if (!pDesc || (pInitialData && !pInitialData->pSysMem))
+      return E_INVALIDARG;
+    if (!pDesc->ByteWidth && (pDesc->Usage == D3D11_USAGE_DYNAMIC || !(pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL)))
+      return E_INVALIDARG;
 
     try {
       switch (pDesc->Usage) {

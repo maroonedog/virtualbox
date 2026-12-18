@@ -4,6 +4,7 @@
 #include "dxmt_dynamic.hpp"
 #include "dxmt_format.hpp"
 #include "mtld11_resource.hpp"
+#include "util_error.hpp"
 
 namespace dxmt {
 
@@ -74,7 +75,7 @@ public:
   D3D11Buffer(const tag_buffer::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, MTLD3D11Device *device) :
       TResourceBase<tag_buffer>(*pDesc, device) {
     buffer_ = new Buffer(
-        pDesc->BindFlags & D3D11_BIND_UNORDERED_ACCESS ? pDesc->ByteWidth + 16 : pDesc->ByteWidth,
+        pDesc->BindFlags & D3D11_BIND_UNORDERED_ACCESS ? uint64_t(pDesc->ByteWidth) + 16 : pDesc->ByteWidth,
         device->GetMTLDevice()
     );
     Flags<BufferAllocationFlag> flags;
@@ -88,6 +89,9 @@ public:
     else
       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
     auto allocation = buffer_->allocate(flags);
+    if (!allocation || !allocation->buffer() || ((pInitialData || pDesc->Usage == D3D11_USAGE_DYNAMIC) &&
+                                                 !allocation->mappedMemory(0)))
+      throw MTLD3DError("Failed to allocate a D3D11 buffer");
     if (pInitialData) {
       memcpy(allocation->mappedMemory(0), pInitialData->pSysMem, pDesc->ByteWidth);
     }

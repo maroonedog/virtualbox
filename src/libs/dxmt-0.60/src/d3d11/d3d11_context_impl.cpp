@@ -335,6 +335,10 @@ public:
     case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
       D3D11_TEXTURE1D_DESC &dst_desc = Dst_.Texture1DDesc;
       D3D11_TEXTURE1D_DESC &src_desc = Src_.Texture1DDesc;
+      if (!src_desc.MipLevels || !dst_desc.MipLevels ||
+          SrcSubresource / src_desc.MipLevels >= src_desc.ArraySize ||
+          DstSubresource / dst_desc.MipLevels >= dst_desc.ArraySize)
+        return;
 
       Src.Format = src_desc.Format;
       Src.MipLevel = SrcSubresource % src_desc.MipLevels;
@@ -354,6 +358,10 @@ public:
     case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
       D3D11_TEXTURE2D_DESC1 &dst_desc = Dst_.Texture2DDesc;
       D3D11_TEXTURE2D_DESC1 &src_desc = Src_.Texture2DDesc;
+      if (!src_desc.MipLevels || !dst_desc.MipLevels ||
+          SrcSubresource / src_desc.MipLevels >= src_desc.ArraySize ||
+          DstSubresource / dst_desc.MipLevels >= dst_desc.ArraySize)
+        return;
 
       Src.Format = src_desc.Format;
       Src.MipLevel = SrcSubresource % src_desc.MipLevels;
@@ -373,6 +381,8 @@ public:
     case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
       D3D11_TEXTURE3D_DESC1 &dst_desc = Dst_.Texture3DDesc;
       D3D11_TEXTURE3D_DESC1 &src_desc = Src_.Texture3DDesc;
+      if (SrcSubresource >= src_desc.MipLevels || DstSubresource >= dst_desc.MipLevels)
+        return;
 
       Src.Format = src_desc.Format;
       Src.MipLevel = SrcSubresource;
@@ -3444,8 +3454,8 @@ public:
     D3D11_BUFFER_DESC src_desc;
     pDstResource->GetDesc(&dst_desc);
     pSrcResource->GetDesc(&src_desc);
-    D3D11_ASSERT(SrcSubresource == 0);
-    D3D11_ASSERT(DstSubresource == 0);
+    if (SrcSubresource || DstSubresource)
+      return;
     D3D11_BOX SrcBox;
     if (pSrcBox) {
       SrcBox = *pSrcBox;
@@ -3453,7 +3463,8 @@ public:
       SrcBox.left = 0;
       SrcBox.right = src_desc.ByteWidth;
     }
-    if (SrcBox.right <= SrcBox.left)
+    if (SrcBox.right <= SrcBox.left || SrcBox.right > src_desc.ByteWidth ||
+        DstX > dst_desc.ByteWidth || SrcBox.right - SrcBox.left > dst_desc.ByteWidth - DstX)
       return;
     if (auto staging_dst = GetStagingResource(pDstResource, DstSubresource)) {
       if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
@@ -3527,6 +3538,15 @@ public:
     return CopyTextureBitcast(std::move(cmd));
   }
 
+  static uint64_t
+  StagingOffset(const StagingResource &buffer, WMTOrigin origin, const MTL_DXGI_FORMAT_DESC &format) {
+    if (format.Flag & MTL_DXGI_FORMAT_BC) {
+      origin.x >>= 2;
+      origin.y >>= 2;
+    }
+    return origin.z * buffer.bytesPerImage + origin.y * buffer.bytesPerRow + origin.x * format.BytesPerTexel;
+  }
+
   void
   CopyTextureBitcast(TextureCopyCommand &&cmd) {
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
@@ -3538,8 +3558,7 @@ public:
         EmitOP([src_ = std::move(src), dst = std::move(staging_dst),
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ);
-          auto offset = cmd.DstOrigin.z * dst->bytesPerImage + cmd.DstOrigin.y * dst->bytesPerRow +
-                        cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
+          auto offset = StagingOffset(*dst, cmd.DstOrigin, cmd.DstFormat);
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
@@ -3564,14 +3583,7 @@ public:
         EmitOP([dst_ = std::move(dst), src =std::move(staging_src),
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
-          uint32_t offset;
-          if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
-            offset = cmd.SrcOrigin.z * src->bytesPerImage + (cmd.SrcOrigin.y >> 2) * src->bytesPerRow +
-                     (cmd.SrcOrigin.x >> 2) * cmd.SrcFormat.BytesPerTexel;
-          } else {
-            offset = cmd.SrcOrigin.z * src->bytesPerImage + cmd.SrcOrigin.y * src->bytesPerRow +
-                     cmd.SrcOrigin.x * cmd.SrcFormat.BytesPerTexel;
-          }
+          auto offset = StagingOffset(*src, cmd.SrcOrigin, cmd.SrcFormat);
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
           cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
           cmd_cptex.src = src->currentBuffer();

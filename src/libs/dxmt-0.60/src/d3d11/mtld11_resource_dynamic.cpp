@@ -6,6 +6,7 @@
 #include "dxmt_staging.hpp"
 #include "dxmt_texture.hpp"
 #include "mtld11_resource.hpp"
+#include "util_error.hpp"
 
 namespace dxmt {
 
@@ -56,21 +57,14 @@ TDynamicTexture(
     if (pDesc->Usage != D3D11_USAGE_DYNAMIC)
       flags.set(TextureAllocationFlag::GpuManaged);
     auto allocation = texture_->allocate(flags);
+    if (!allocation || !allocation->mappedMemory || !allocation->texture())
+      throw MTLD3DError("Failed to allocate a mapped dynamic texture");
     auto _ = texture_->rename(Rc(allocation));
     D3D11_ASSERT(_.ptr() == nullptr);
 
-    if (pInitialData) {
-      if (pInitialData->SysMemPitch != bytes_per_row_) {
-        for (unsigned row = 0; row < texture_->height(); row++) {
-          memcpy(
-              ptr_add(allocation->mappedMemory, row * bytes_per_row_),
-              ptr_add(pInitialData->pSysMem, row * pInitialData->SysMemPitch),
-              pInitialData->SysMemPitch);
-        }
-      } else {
-        memcpy(allocation->mappedMemory, pInitialData->pSysMem, bytes_per_image);
-      }
-    }
+    if (pInitialData && !InitMappedTexture(device, *pDesc, 0, *pInitialData, allocation->mappedMemory,
+                                          bytes_per_row, bytes_per_image, bytes_per_image))
+      throw MTLD3DError("Invalid dynamic texture initial data");
     dynamic_ = new DynamicTexture(texture_.ptr(), flags);
   }
 

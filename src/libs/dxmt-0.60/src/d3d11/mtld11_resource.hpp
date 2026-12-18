@@ -13,6 +13,7 @@
 #include "../d3d10/d3d10_buffer.hpp"
 #include "../d3d10/d3d10_texture.hpp"
 #include "../d3d10/d3d10_view.hpp"
+#include "dxmt_texture_transfer.hpp"
 #include <memory>
 #include <type_traits>
 
@@ -559,6 +560,22 @@ HRESULT GetLinearTextureLayout(MTLD3D11Device *pDevice,
                                const TEXTURE_DESC &Desc, uint32_t Level,
                                uint32_t &BytesPerRow, uint32_t &BytesPerImage,
                                uint32_t &BytesPerSlice, bool Aligned = true);
+
+// Copy only the meaningful bytes in each row. Metal can pad rows and
+// D3D can independently pad both rows and depth slices. For BC formats
+// the tight layout counts block rows, not pixel rows.
+template <typename Desc>
+bool InitMappedTexture(MTLD3D11Device *device, const Desc &desc, uint32_t level,
+                       const D3D11_SUBRESOURCE_DATA &data, void *dst,
+                       uint32_t pitch, uint32_t image, uint32_t capacity) {
+  uint32_t row, plane, total;
+  if (FAILED(GetLinearTextureLayout(device, desc, level, row, plane, total, false)))
+    return false;
+  uint32_t w, h, depth;
+  GetMipmapSize(&desc, level, &w, &h, &depth);
+  return CopyMappedRows(dst, pitch, image, capacity, data.pSysMem, data.SysMemPitch,
+                        data.SysMemSlicePitch, row, plane, depth);
+}
 
 constexpr void
 CalculateBufferViewOffsetAndSize(const D3D11_BUFFER_DESC &buffer_desc,

@@ -7,6 +7,11 @@ import unittest
 GRAPHICS = Path(__file__).resolve().parents[1]
 DX = (GRAPHICS / "DevVGA-SVGA3d-dx-dx11.cpp").read_text(encoding="utf-8")
 CMD = (GRAPHICS / "DevVGA-SVGA-cmd.cpp").read_text(encoding="utf-8")
+DXMT = GRAPHICS.parents[2] / "libs/dxmt-0.60/src"
+
+
+def read(name):
+    return (DXMT / name).read_text(encoding="utf-8")
 
 
 def body(source, name):
@@ -15,6 +20,77 @@ def body(source, name):
 
 
 class DxmtTransfers(unittest.TestCase):
+    def test_staging_pool_and_map(self):
+        stage = read("dxmt/dxmt_staging.hpp")
+        lookup = stage.split("WMT::Buffer currentBuffer()", 1)[1].split("};", 1)[0]
+        self.assertRegex(lookup, r"lock\(mutex_\);[\s\S]*return buffer_pool\[encoding_name\]")
+        alloc = read("dxmt/dxmt_staging.cpp")
+        self.assertRegex(alloc, r"if \(!last.allocation \|\| !last.info.memory.get\(\)\) \{\s*"
+                                r"buffer_pool.pop_back\(\);\s*return InvalidName;")
+        imm = read("d3d11/d3d11_context_imm.cpp")
+        self.assertRegex(imm, r"if \(next_name == StagingResource::InvalidName\)\s*return E_OUTOFMEMORY;")
+        self.assertRegex(imm, r"if \(result == StagingMapResult::Mappable\) \{\s*staging->markMapped\(\);")
+        self.assertIn("staging->unmap();", imm)
+        self.assertIn("if (mapped)", alloc)
+
+    def test_dynamic_allocation_failure(self):
+        imm = read("d3d11/d3d11_context_imm.cpp")
+        deferred = read("d3d11/d3d11_context_def.cpp")
+        create = read("d3d11/mtld11_resource_dynamic.cpp")
+        for source, var, publish in ((imm, "next", "dynamic->updateImmediateName(current_seq_id, std::move(next), false)"),
+                                     (deferred, "new_allocation", "current_cmdlist->used_dynamic_textures.size()"),
+                                     (create, "allocation", "texture_->rename(")):
+            check = f"!{var}->mappedMemory || !{var}->texture()"
+            self.assertIn(check, source)
+            self.assertLess(source.index(check), source.index(publish))
+
+    def test_buffer_and_deferred_ownership(self):
+        create = read("d3d11/d3d11_buffer.cpp")
+        self.assertIn("uint64_t(pDesc->ByteWidth) + 16", create)
+        self.assertRegex(create, r"!allocation->buffer\(\)[\s\S]*!allocation->mappedMemory\(0\)[\s\S]*memcpy\(")
+        imm = read("d3d11/d3d11_context_imm.cpp")
+        deferred = read("d3d11/d3d11_context_def.cpp")
+        self.assertIn("!next->buffer() || !next->mappedMemory(0)", imm)
+        self.assertLess(imm.index("!next->buffer()"), imm.index("std::move(next), 0, false)"))
+        self.assertIn("!new_allocation->buffer() || !new_allocation->mappedMemory(0)", deferred)
+        self.assertIn("used_dynamic_textures[previous_allocation_id].latest = false", deferred)
+        self.assertIn("used_dynamic_textures.push_back({dynamic, new_allocation, true})", deferred)
+        self.assertRegex(imm, r"cmdlist->used_dynamic_textures\) \{\s*if \(!used_dynamic.latest\)\s*continue;")
+
+    def test_copy_regions(self):
+        ctx = read("d3d11/d3d11_context_impl.cpp")
+        self.assertIn("SrcBox.right > src_desc.ByteWidth", ctx)
+        self.assertIn("SrcBox.right - SrcBox.left > dst_desc.ByteWidth - DstX", ctx)
+        for side in ("Src", "Dst"):
+            desc = side.lower() + "_desc"
+            self.assertEqual(ctx.count(f"{side}Subresource / {desc}.MipLevels >= {desc}.ArraySize"), 2)
+            self.assertIn(f"{side}Subresource >= {desc}.MipLevels", ctx)
+            self.assertIn(f"StagingOffset(*{side.lower()}, cmd.{side}Origin, cmd.{side}Format)", ctx)
+        self.assertRegex(ctx, r"if \(format.Flag & MTL_DXGI_FORMAT_BC\) \{\s*origin.x >>= 2;\s*origin.y >>= 2;")
+        self.assertIn("origin.z * buffer.bytesPerImage + origin.y * buffer.bytesPerRow + origin.x * format.BytesPerTexel", ctx)
+        for block in (1, 4):
+            for unit in (4, 8, 16):
+                pitch = 11 * unit + 32
+                image = pitch * 7
+                for z in range(3):
+                    for y in range(0, 7 * block, block):
+                        for x in range(0, 11 * block, block):
+                            offset = z * image + y // block * pitch + x // block * unit
+                            self.assertEqual(offset, (z * 7 + y // block) * pitch + x // block * unit)
+                            self.assertLessEqual(offset + unit, (z + 1) * image)
+
+    def test_texture_initialization(self):
+        stage = read("d3d11/mtld11_resource_staging.cpp")
+        self.assertEqual(stage.count("if (!buffer->valid())"), 3)
+        self.assertEqual(stage.count("!InitMappedTexture("), 2)
+        self.assertIn("!InitMappedTexture(", read("d3d11/mtld11_resource_dynamic.cpp"))
+        self.assertIn("row, plane, total, false", read("d3d11/mtld11_resource.hpp"))
+        copy = read("dxmt/dxmt_texture_transfer.hpp")
+        self.assertIn("uint64_t(image) * depth > capacity", copy)
+        self.assertIn("src_image < src_span", copy)
+        self.assertIn("size_t(z) * src_image", copy)
+        self.assertIn("in + size_t(y) * src_pitch, row)", copy)
+
     def test_direct_upload(self):
         direct = body(DX, "vmsvga3dBackUploadTexture2D")
         self.assertLess(direct.index("vmsvgaR3ClipBox("), direct.index("cbRead ="))

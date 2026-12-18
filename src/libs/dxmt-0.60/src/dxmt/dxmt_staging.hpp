@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <atomic>
 #include <queue>
+#include <vector>
 
 namespace dxmt {
 
@@ -23,8 +24,11 @@ public:
   void useCopySource(uint64_t seq_id);
 
   StagingMapResult tryMap(uint64_t coherent_seq_id, bool read, bool write);
+  void markMapped() { mapped = true; }
   void unmap();
 
+  static constexpr uint64_t InvalidName = ~0ull;
+  bool valid() const { return immediate_name_ != InvalidName; }
   uint64_t allocate(uint64_t coherent_seq_id);
   void updateImmediateName(uint64_t current_seq_id, uint64_t allocation);
 
@@ -41,6 +45,9 @@ public:
   uint64_t encoding_name;
 
   WMT::Buffer currentBuffer() {
+    // The immediate thread can grow (and relocate) the pool while the
+    // encoding thread looks up a previously submitted allocation.
+    std::lock_guard<dxmt::mutex> lock(mutex_);
     return buffer_pool[encoding_name].allocation;
   };
 
