@@ -16,6 +16,10 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 bin=$(dirname "$(xcrun --find clang)")
 python3 src/VBox/Devices/Graphics/testcase/tstDxReadback.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtPipelineArchive.py --native
+python3 src/VBox/Devices/Graphics/testcase/tstDxmtCompile.py --native
+python3 src/VBox/Devices/Graphics/testcase/tstDxmtDiskCache.py
+python3 src/VBox/Devices/Graphics/testcase/tstDxmtDraw.py
+python3 src/VBox/Devices/Graphics/testcase/tstDxmtTransfers.py
 brew install nasm pkgconf llvm@15 zstd qtbase qttools qtsvg qt5compat qtscxml docbook
 export XML_CATALOG_FILES="$(brew --prefix)/etc/xml/catalog"
 llvm=$(brew --prefix llvm@15)

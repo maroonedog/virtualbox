@@ -355,7 +355,12 @@ _MTLDevice_newComputePipelineState(void *obj) {
   NSError *err = NULL;
   params->ret_pso =
       (obj_handle_t)[device newComputePipelineStateWithFunction:(id<MTLFunction>)params->function error:&err];
+#ifdef DXMT_NATIVE
+  /* Native callers adopt the out parameter in WMT::Reference<WMT::Error>. */
+  params->ret_error = (obj_handle_t)[err retain];
+#else
   params->ret_error = (obj_handle_t)err;
+#endif
   return STATUS_SUCCESS;
 }
 
@@ -547,7 +552,12 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   NSError *err = NULL;
   params->ret_pso =
       (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor error:&err];
+#ifdef DXMT_NATIVE
+  /* Native callers adopt the out parameter in WMT::Reference<WMT::Error>. */
+  params->ret_error = (obj_handle_t)[err retain];
+#else
   params->ret_error = (obj_handle_t)err;
+#endif
   [descriptor release];
   return STATUS_SUCCESS;
 }
@@ -722,24 +732,31 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
+  BOOL pipelineReady = NO;
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
     default:
       assert(!next->type && "unhandled compute command type");
       break;
     case WMTComputeCommandDispatch: {
+      if (!pipelineReady)
+        break;
       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
       [encoder dispatchThreadgroups:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
               threadsPerThreadgroup:threadgroup_size];
       break;
     }
     case WMTComputeCommandDispatchThreads: {
+      if (!pipelineReady)
+        break;
       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
       [encoder dispatchThreads:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
           threadsPerThreadgroup:threadgroup_size];
       break;
     }
     case WMTComputeCommandDispatchIndirect: {
+      if (!pipelineReady)
+        break;
       struct wmtcmd_compute_dispatch_indirect *body = (struct wmtcmd_compute_dispatch_indirect *)next;
       [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
                                  indirectBufferOffset:body->indirect_args_offset
@@ -748,6 +765,12 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTComputeCommandSetPSO: {
       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
+      // Invalidate the previous binding on failure. Continue encoding the
+      // resource updates and fences until another valid pipeline is bound.
+      pipelineReady = body->pso && body->threadgroup_size.width &&
+                      body->threadgroup_size.height && body->threadgroup_size.depth;
+      if (!pipelineReady)
+        break;
       [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
       threadgroup_size.width = body->threadgroup_size.width;
       threadgroup_size.height = body->threadgroup_size.height;
@@ -2338,7 +2361,12 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
     [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
 
   params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
+#ifdef DXMT_NATIVE
+  /* Native callers adopt the out parameter in WMT::Reference<WMT::Error>. */
+  params->ret_error = (obj_handle_t)[err retain];
+#else
   params->ret_error = (obj_handle_t)err;
+#endif
   [name release];
   [values release];
   return STATUS_SUCCESS;

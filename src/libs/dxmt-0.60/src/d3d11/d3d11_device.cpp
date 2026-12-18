@@ -96,6 +96,10 @@ MTLD3D11Device::NewComputeState(const WMT::Function &function, WMT::Error &error
 template<>
 struct task_trait<IMTLThreadpoolWork*> {
   IMTLThreadpoolWork* run_task(IMTLThreadpoolWork* task) {
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+    // Shader and PSO tasks run on long-lived workers without a Cocoa event loop.
+    auto pool = WMT::MakeAutoreleasePool();
+#endif
     return task->RunThreadpoolWork();
   }
   bool get_done(IMTLThreadpoolWork* task) {

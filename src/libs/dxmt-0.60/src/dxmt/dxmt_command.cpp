@@ -2,6 +2,7 @@
 #include "Metal.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_format.hpp"
+#include "util_error.hpp"
 
 #ifndef VBOX
 extern "C" unsigned char dxmt_command_metallib[];
@@ -12,9 +13,15 @@ extern "C" unsigned int dxmt_command_metallib_len;
 # define dxmt_command_metallib_len g_cbdxmt_command_metallib
 #endif
 
-#define CREATE_PIPELINE(name)                                                                                          \
-  auto name##_function = library.newFunction(#name);           \
-  name##_pipeline = device.newComputePipelineState(name##_function, error);
+#define CREATE_PIPELINE(name)                                                        \
+  do {                                                                               \
+    auto function = library.newFunction(#name);                                       \
+    WMT::Reference<WMT::Error> error;                                                 \
+    if (function)                                                                     \
+      name##_pipeline = device.newComputePipelineState(function, error);              \
+    if (!name##_pipeline)                                                             \
+      ERR("Failed to create " #name " pipeline: ", error.description().getUTF8String()); \
+  } while (0)
 
 namespace dxmt {
 
@@ -22,9 +29,9 @@ InternalCommandLibrary::InternalCommandLibrary(WMT::Device device) {
   WMT::Reference<WMT::Error> error;
   library_ = device.newLibrary(dxmt_command_metallib, dxmt_command_metallib_len, error);
 
-  if (error) {
+  if (!library_) {
     ERR("Failed to create internal command library: ", error.description().getUTF8String());
-    abort();
+    throw MTLD3DError("Failed to load the internal Metal command library");
   }
 };
 
@@ -32,8 +39,6 @@ EmulatedCommandContext::EmulatedCommandContext(WMT::Device device, InternalComma
   auto pool = WMT::MakeAutoreleasePool();
 
   auto library = lib.getLibrary();
-
-  WMT::Reference<WMT::Error> error;
 
   CREATE_PIPELINE(clear_texture_1d_uint);
   CREATE_PIPELINE(clear_texture_1d_array_uint);
@@ -51,7 +56,8 @@ EmulatedCommandContext::EmulatedCommandContext(WMT::Device device, InternalComma
 
 
   auto gs_draw_arguments_marshal_vs = library.newFunction("gs_draw_arguments_marshal");
-  {
+  if (gs_draw_arguments_marshal_vs) {
+    WMT::Reference<WMT::Error> error;
     WMTRenderPipelineInfo gs_marshal_pipeline;
     WMT::InitializeRenderPipelineInfo(gs_marshal_pipeline);
     gs_marshal_pipeline.vertex_function = gs_draw_arguments_marshal_vs;
@@ -138,10 +144,15 @@ ClearRenderTargetContext::begin(Rc<Texture> texture, TextureViewKey view) {
   // enforce array render target for now
   view = texture->checkViewUseArray(view, true);
 
-  if (!pso_cache_.contains(format)) {
+  // The raster sample count is part of the Metal pipeline descriptor.
+  // A format can be cleared on both single-sample and MSAA targets.
+  const auto samples = texture->sampleCount();
+  const uint64_t key = (uint64_t(samples) << 32) | uint32_t(format);
+  auto entry = pso_cache_.find(key);
+  if (entry == pso_cache_.end()) {
     WMTRenderPipelineInfo pipeline_info;
     WMT::InitializeRenderPipelineInfo(pipeline_info);
-    pipeline_info.raster_sample_count = texture->sampleCount();
+    pipeline_info.raster_sample_count = samples;
     pipeline_info.vertex_function = vs_clear_;
     if (dsv_flag) {
       pipeline_info.fragment_function = fs_clear_depth_;
@@ -159,17 +170,17 @@ ClearRenderTargetContext::begin(Rc<Texture> texture, TextureViewKey view) {
     }
     pipeline_info.rasterization_enabled = true;
     pipeline_info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
+    if (!pipeline_info.vertex_function || !pipeline_info.fragment_function)
+      return;
     auto pso = device_.newRenderPipelineState(pipeline_info, err);
     if (pso == nullptr) {
       ERR("Failed to create ClearRenderTarget PSO of format ", format, ": ", err.description().getUTF8String());
+      return;
     }
-    pso_cache_.emplace(format, std::move(pso));
+    entry = pso_cache_.emplace(key, std::move(pso)).first;
   }
 
-  WMT::RenderPipelineState pso = pso_cache_.at(format);
-
-  if (!pso)
-    return;
+  WMT::RenderPipelineState pso = entry->second;
 
   auto width = texture->width(view);
   auto height = texture->height(view);
@@ -193,7 +204,7 @@ ClearRenderTargetContext::begin(Rc<Texture> texture, TextureViewKey view) {
   pass_info.render_target_width = width;
   pass_info.render_target_height = height;
   pass_info.render_target_array_length = array_length;
-  pass_info.default_raster_sample_count = texture->sampleCount();
+  pass_info.default_raster_sample_count = samples;
 
   auto &setpso = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
   setpso.type = WMTRenderCommandSetPSO;

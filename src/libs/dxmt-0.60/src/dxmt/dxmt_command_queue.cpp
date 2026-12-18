@@ -15,8 +15,6 @@ CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
 }
 
 CommandQueue::CommandQueue(WMT::Device device) :
-    encodeThread([this]() { this->EncodingThread(); }),
-    finishThread([this]() { this->WaitForFinishThread(); }),
     device(device),
     commandQueue(device.newCommandQueue(kCommandChunkCount)),
     staging_allocator({
@@ -38,6 +36,8 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.reset();
   };
   event = device.newSharedEvent();
+  if (!commandQueue || !event)
+    throw MTLD3DError("Failed to create the Metal command queue or shared event");
 
   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
 
@@ -45,7 +45,23 @@ CommandQueue::CommandQueue(WMT::Device device) :
     try {
       capture_state.scheduleNextFrameCapture(std::stoull(env));
     } catch (const std::invalid_argument &) {
+    } catch (const std::out_of_range &) {
     }
+  }
+
+  // No joinable threads may be left in a partially constructed queue.
+  // Create the workers only after the library and all shared state are ready.
+  try {
+    encodeThread = dxmt::thread([this]() { this->EncodingThread(); });
+    finishThread = dxmt::thread([this]() { this->WaitForFinishThread(); });
+  } catch (...) {
+    if (encodeThread.joinable()) {
+      stopped.store(true);
+      ready_for_encode++;
+      ready_for_encode.notify_one();
+      encodeThread.join();
+    }
+    throw MTLD3DError("Failed to start Metal command workers");
   }
 }
 
@@ -75,12 +91,13 @@ CommandQueue::CommitCurrentChunk() {
   auto& statistics = CurrentFrameStatistics();
   statistics.command_buffer_count++;
 #if ASYNC_ENCODING
-  ready_for_encode.fetch_add(1, std::memory_order_release);
-  ready_for_encode.notify_one();
-
+  // Reserve the chunk before publishing it. Even a very short command
+  // buffer must not finish and decrement an unaccounted chunk.
   auto t0 = clock::now();
   chunk_ongoing.wait(kCommandChunkCount - 1, std::memory_order_acquire);
   chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
+  ready_for_encode.fetch_add(1, std::memory_order_release);
+  ready_for_encode.notify_one();
   auto t1 = clock::now();
   statistics.commit_interval += (t1 - t0);
 
@@ -168,6 +185,7 @@ CommandQueue::WaitForFinishThread() {
     if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
       chunk.attached_cmdbuf.waitUntilCompleted();
     }
+    auto pool = WMT::MakeAutoreleasePool();
     if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
     }

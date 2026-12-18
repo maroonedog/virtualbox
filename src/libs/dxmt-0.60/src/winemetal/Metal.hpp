@@ -153,9 +153,12 @@ public:
 
   std::string
   getUTF8String() {
-    auto len = lengthOfBytesUsingEncoding(WMTUTF8StringEncoding);
-    char str[len + 1];
-    getCString(str, len + 1, WMTUTF8StringEncoding);
+    const auto len = lengthOfBytesUsingEncoding(WMTUTF8StringEncoding);
+    if (!len)
+      return {};
+    std::string str(len, '\0');
+    if (!getCString(str.data(), str.size() + 1, WMTUTF8StringEncoding))
+      return {};
     return str;
   }
 };

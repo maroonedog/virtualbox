@@ -830,10 +830,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       auto drawable = data->presenter->encodeCommands(cmdbuf, {}, data->backbuffer);
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
-      if (data->after > 0)
-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
-      else
-        cmdbuf.presentDrawable(drawable);
+      if (drawable) {
+        if (data->after > 0)
+          cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+        else
+          cmdbuf.presentDrawable(drawable);
+      }
       data->~PresentData();
       break;
     }

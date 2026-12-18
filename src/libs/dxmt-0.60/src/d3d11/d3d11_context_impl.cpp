@@ -1649,6 +1649,8 @@ public:
   ) {
     if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pBufferForArgs)) {
       EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+        if (!enc.emulated_cmd.canMarshalGSDispatchArguments())
+          return;
         auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 20, DXMT_ENCODER_RESOURCE_ACESS_READ);
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
   
@@ -1678,6 +1680,8 @@ public:
 
     if (auto bindable = reinterpret_cast<D3D11ResourceCommon *>(pBufferForArgs)) {
       EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+        if (!enc.emulated_cmd.canMarshalGSDispatchArguments())
+          return;
         auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 20, DXMT_ENCODER_RESOURCE_ACESS_READ);
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
   
@@ -1715,7 +1719,7 @@ public:
   Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (!PreDispatch())
+    if (!ThreadGroupCountX || !ThreadGroupCountY || !ThreadGroupCountZ || !PreDispatch())
       return;
     EmitOP([ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ](ArgumentEncodingContext &enc) {
       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_dispatch>();
@@ -4547,10 +4551,10 @@ public:
                               CS->reflection().ThreadgroupSize[1],
                               CS->reflection().ThreadgroupSize[2]}](
                ArgumentEncodingContext &enc) {
-      MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
+      MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline{};
       pso->GetPipeline(&ComputePipeline); // may block
-      if (!ComputePipeline.PipelineState)
-        return;
+      // Preserve the bind even on failure: a skipped bind would leave the
+      // previous shader active for subsequent direct and indirect dispatches.
       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_setpso>();
       cmd.type = WMTComputeCommandSetPSO;
       cmd.pso = ComputePipeline.PipelineState;
