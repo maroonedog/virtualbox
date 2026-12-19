@@ -19,6 +19,7 @@ python3 src/VBox/Devices/Graphics/testcase/tstDxmtStartup.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtSubmission.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtRecovery.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtTaskFailures.py
+python3 src/VBox/Devices/Graphics/testcase/tstDxmtParallel.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtPipelineArchive.py --native
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtCompile.py --native
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtDiskCache.py

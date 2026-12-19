@@ -223,15 +223,31 @@ class DxmtTransfers(unittest.TestCase):
 
     def test_failed_encoding_retires_fences(self):
         queue = read("dxmt/dxmt_command_queue.cpp")
-        self.assertIn("FailRecording();", queue)
-        self.assertLess(queue.index("if (!cmdbuf)"), queue.index("chunk.encode("))
-        self.assertLess(queue.index("FailRecording();"), queue.index("ready_for_commit.fetch_add("))
+        commit = body(queue, "CommitChunkInternal")
+        self.assertLess(commit.index("if (!cmdbuf)"), commit.index("chunk.encode("))
+        self.assertLess(commit.index("FailRecording();"), commit.index("ready_for_commit.fetch_add("))
         self.assertIn("chunk.attached_cmdbuf && chunk.attached_cmdbuf.status()", queue)
         finish = body(queue, "WaitForFinishThread")
         for statement in ("frame_latency_fence_.signal(", "cpu_coherent.signal(", "monitor_.notify()"):
             self.assertIn(statement, finish)
         for name in ("d3d11_context_imm.cpp", "d3d11_device.cpp"):
             self.assertRegex(read("d3d11/" + name), r"EncodingFailed\(\)[^;]+DXGI_ERROR_DEVICE_REMOVED")
+
+    def test_metal_completion_before_teardown(self):
+        queue = read("dxmt/dxmt_command_queue.cpp")
+        commit = body(queue, "CommitChunkInternal")
+        self.assertLess(commit.index("chunk.encode("), commit.index("VBoxDxmtObserveCompletion("))
+        self.assertLess(commit.index("VBoxDxmtObserveCompletion("), commit.index("cmdbuf.commit()"))
+        close = body(queue, "Retire")
+        self.assertLess(close.index("close_at_.store("), close.index("ready_for_encode.fetch_add("))
+        self.assertLess(close.index("ready_for_commit.notify_all()"), close.index("retirement_.close("))
+        self.assertNotIn("cpu_coherent.signal", close)
+        finish = body(queue, "WaitForFinishThread")
+        self.assertLess(finish.index("!retirement_.wait(internal_seq)"), finish.index("chunk.reset()"))
+        self.assertIn("retirement_.worker_done()", finish)
+        self.assertIn("retirement_.worker_done()", body(queue, "EncodingThread"))
+        self.assertIn("cmd_queue_.Retire(this", read("d3d11/d3d11_device.cpp"))
+        self.assertIn("addCompletedHandler:", read("winemetal/unix/winemetal_unix.c"))
 
     def test_clear_planes_and_order(self):
         ctx = read("dxmt/dxmt_context.cpp")

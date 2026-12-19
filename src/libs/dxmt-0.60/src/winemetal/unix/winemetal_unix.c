@@ -110,6 +110,18 @@ _MTLCommandQueue_commandBuffer(void *obj) {
   return STATUS_SUCCESS;
 }
 
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+/* Install before commit. The queue owns the cookie through completion, even
+ * when the device's final COM reference has already been dropped. */
+void
+VBoxDxmtObserveCompletion(obj_handle_t buffer, void *cookie, void (*complete)(void *)) {
+  [(id<MTLCommandBuffer>)buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+    (void)completed;
+    complete(cookie);
+  }];
+}
+#endif
+
 static NTSTATUS
 _MTLCommandBuffer_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;

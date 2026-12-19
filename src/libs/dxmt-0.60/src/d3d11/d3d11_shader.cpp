@@ -24,6 +24,8 @@ public:
 
   ULONG STDMETHODCALLTYPE Release() {
     uint32_t refCount = --m_refCount;
+    if (!refCount)
+      delete this;
     return refCount;
   }
 
@@ -113,6 +115,9 @@ public:
   }
 
   bool GetIsDone() { return ready_; }
+  bool CompilationFailed() const override {
+    return ready_.load(std::memory_order_acquire) && !function_;
+  }
 
   void SetIsDone(bool state) { ready_.store(state); }
 

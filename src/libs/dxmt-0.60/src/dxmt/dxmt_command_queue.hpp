@@ -145,6 +145,10 @@ private:
   std::atomic_uint64_t chunk_ongoing = 0;
   SubmissionEvents events_;
   SubmissionMonitor monitor_;
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  QueueRetirement<kCommandChunkCount> retirement_;
+  std::atomic_uint64_t close_at_{0};
+#endif
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped{false};
@@ -268,6 +272,14 @@ public:
       }
     }
   }
+
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  void Retire(void *owner, void (*schedule)(void *));
+  void DropRetiredChunks() {
+    for (auto &chunk : chunks)
+      chunk.reset();
+  }
+#endif
 
   // Lifetime barrier only. Never turn a timed-out map or submit into
   // permission to release objects still referenced by queue workers.

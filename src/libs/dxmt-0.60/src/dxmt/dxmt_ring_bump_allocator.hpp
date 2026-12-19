@@ -226,19 +226,20 @@ typename RingBumpState<Allocator, BlockSize, mutex>::Allocation &
 RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
     uint64_t seq_id, uint64_t coherent_id, size_t block_size
 ) {
-  if (!fifo.empty()) {
+  while (!fifo.empty()) {
     auto &front = fifo.front();
-    if (front.last_used_seq_id < coherent_id) {
-      if (front.total_size >= block_size) {
-        front.last_used_seq_id = seq_id;
-        front.allocated_size = 0;
-        fifo.push(std::move(front));
-        fifo.pop();
-        return fifo.back();
-      } else {
-        ERR("forced to allocate new block of size ", block_size);
-      }
+    if (front.last_used_seq_id >= coherent_id)
+      break;
+    if (front.total_size >= block_size) {
+      front.last_used_seq_id = seq_id;
+      front.allocated_size = 0;
+      fifo.push(std::move(front));
+      fifo.pop();
+      return fifo.back();
     }
+    // A retired small block must not hide usable large blocks for another
+    // kStagingBlockLifetime submissions. Never skip past a live allocation.
+    fifo.pop();
   }
   fifo.push({
       .allocated_size = 0,

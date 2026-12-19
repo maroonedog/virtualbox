@@ -24,7 +24,7 @@ class CachedSM50Shader final : public Shader {
   // Graphics, geometry and tessellation have separate PSO locks but can
   // all request variants of the same vertex or pixel shader.
   dxmt::mutex variants_mutex;
-  std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+  std::unordered_map<ShaderVariant, Com<CompiledShader>> variants;
 
 public:
   CachedSM50Shader(MTLD3D11Device *device, sm50_shader_t shader_transfered,
@@ -59,22 +59,24 @@ public:
   virtual Com<CompiledShader> get_shader(ShaderVariant variant) {
     std::lock_guard<dxmt::mutex> lock(variants_mutex);
     auto c = variants.try_emplace(variant);
-    if (c.second) {
+    if (c.second || c.first->second->CompilationFailed()) {
       try {
-        c.first->second = std::visit(
+        auto compiled = std::visit(
             [=, this](auto var) {
               return CreateVariantShader(device, this, var);
             },
             variant);
-        if (!c.first->second)
+        if (!compiled)
           throw std::bad_alloc();
-        device->SubmitThreadgroupWork(c.first->second.get());
+        // Old PSOs may still hold this variant when a new task replaces it.
+        c.first->second = compiled.release();
+        device->SubmitThreadgroupWork(c.first->second.ptr());
       } catch (...) {
         variants.erase(c.first);
         throw;
       }
     }
-    return c.first->second.get();
+    return c.first->second;
   }
   virtual const Sha1Hash &hash() { return hash_; };
 
@@ -172,7 +174,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       so_layouts;
   dxmt::mutex mutex_so_;
 
-  // Cached PSOs retain Com pointers to shader tasks owned by this map.
+  // Cached PSOs and variant entries share ownership of compilation tasks.
   std::unordered_map<Sha1Hash, std::unique_ptr<CachedSM50Shader>> shaders_;
   std::shared_mutex mutex_shares;
 
@@ -378,7 +380,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     std::lock_guard<dxmt::mutex> lock(mutex_);
 
     auto [it, inserted] = pipelines_.try_emplace(*pDesc);
-    if (inserted)
+    if (inserted || it->second->CompilationFailed())
       PopulatePipeline(pipelines_, it, [&] { return dxmt::CreateGraphicsPipeline(device, pDesc); });
     *ppPipeline = it->second.ref();
   }
@@ -389,7 +391,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     std::lock_guard<dxmt::mutex> lock(mutex_ts_);
 
     auto [it, inserted] = pipelines_ts_.try_emplace(*pDesc);
-    if (inserted)
+    if (inserted || it->second->CompilationFailed())
       PopulatePipeline(pipelines_ts_, it, [&] { return dxmt::CreateTessellationPipeline(device, pDesc, tessellation_meshes_); });
     *ppPipeline = it->second.ref();
   }
@@ -400,7 +402,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     std::lock_guard<dxmt::mutex> lock(mutex_gs_);
 
     auto [it, inserted] = pipelines_gs_.try_emplace(*pDesc);
-    if (inserted)
+    if (inserted || it->second->CompilationFailed())
       PopulatePipeline(pipelines_gs_, it, [&] { return dxmt::CreateGeometryPipeline(device, pDesc); });
     *ppPipeline = it->second.ref();
   }

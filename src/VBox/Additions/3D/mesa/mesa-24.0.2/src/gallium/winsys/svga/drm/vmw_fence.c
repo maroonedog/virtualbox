@@ -241,6 +241,20 @@ vmw_fence_create(struct pb_fence_ops *fence_ops, uint32_t handle,
 }
 
 
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+/* Only called before publishing the reserved fence to any other thread. */
+void
+vmw_fence_bind_wddm(struct pipe_fence_handle *fence, uint32_t handle,
+                    uint32_t seqno, uint32_t mask)
+{
+   struct vmw_fence *vfence = vmw_fence(fence);
+   assert(!vfence->handle && !vfence->imported);
+   vfence->handle = handle;
+   vfence->seqno = seqno;
+   vfence->mask = mask;
+}
+#endif
+
 /**
  * vmw_fence_destroy - Frees a vmw fence object.
  *

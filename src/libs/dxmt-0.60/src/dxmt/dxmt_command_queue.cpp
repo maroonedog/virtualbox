@@ -9,6 +9,10 @@
 
 #define ASYNC_ENCODING 1
 
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+extern "C" void VBoxDxmtObserveCompletion(obj_handle_t, void *, void (*)(void *));
+#endif
+
 namespace dxmt {
 
 void *
@@ -37,6 +41,10 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.queue = this;
     chunk.reset();
   };
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  if (!retirement_.has_capacity())
+    throw MTLD3DError("Previous Metal queues have not retired");
+#endif
   event = device.newSharedEvent();
   if (!commandQueue || !event)
     throw MTLD3DError("Failed to create the Metal command queue or shared event");
@@ -66,6 +74,20 @@ CommandQueue::CommandQueue(WMT::Device device) :
     throw MTLD3DError("Failed to start Metal command workers");
   }
 }
+
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+void CommandQueue::Retire(void *owner, void (*schedule)(void *)) {
+  // No producer remains. Drain work already submitted to the encoder but do
+  // not require a thread to wait for Metal. These two wakeups are sentinels,
+  // not additional chunks, and must follow publication of the closing index.
+  close_at_.store(CurrentSeqId(), std::memory_order_release);
+  ready_for_encode.fetch_add(1, std::memory_order_release);
+  ready_for_encode.notify_one();
+  ready_for_commit.fetch_add(1, std::memory_order_release);
+  ready_for_commit.notify_all();
+  retirement_.close(owner, schedule);
+}
+#endif
 
 CommandQueue::~CommandQueue() {
   TRACE("Destructing command queue");
@@ -161,6 +183,9 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
         throw MTLD3DError("Metal command buffer unavailable");
       chunk.attached_cmdbuf = cmdbuf;
       chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+      VBoxDxmtObserveCompletion(cmdbuf, retirement_.submit(seq), &QueueRetirement<kCommandChunkCount>::complete);
+#endif
       cmdbuf.commit();
     } catch (const std::exception &error) {
       chunk.attached_cmdbuf = nullptr;
@@ -183,12 +208,19 @@ CommandQueue::EncodingThread() {
     ready_for_encode.wait(internal_seq, std::memory_order_acquire);
     if (stopped.load())
       break;
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+    if (close_at_.load(std::memory_order_acquire) == internal_seq)
+      break;
+#endif
     // perform...
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
     CommitChunkInternal(chunk, internal_seq);
     internal_seq++;
   }
   TRACE("encoder thread gracefully terminates");
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  retirement_.worker_done();
+#endif
 #endif
   return 0;
 }
@@ -202,10 +234,16 @@ CommandQueue::WaitForFinishThread() {
     ready_for_commit.wait(internal_seq, std::memory_order_acquire);
     if (stopped.load())
       break;
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+    if (close_at_.load(std::memory_order_acquire) || !retirement_.wait(internal_seq))
+      break;
+#endif
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
+#if !defined(__APPLE__) || !defined(DXMT_NATIVE)
     if (chunk.attached_cmdbuf && chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
       chunk.attached_cmdbuf.waitUntilCompleted();
     }
+#endif
     auto pool = WMT::MakeAutoreleasePool();
     const auto status = chunk.attached_cmdbuf ? chunk.attached_cmdbuf.status() : WMTCommandBufferStatusNotEnqueued;
     const bool succeeded = status == WMTCommandBufferStatusCompleted;
@@ -239,6 +277,9 @@ CommandQueue::WaitForFinishThread() {
     internal_seq++;
   }
   TRACE("finishing thread gracefully terminates");
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+  retirement_.worker_done();
+#endif
   return 0;
 }
 

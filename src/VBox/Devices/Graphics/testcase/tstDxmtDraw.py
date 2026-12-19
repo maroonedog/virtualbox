@@ -39,7 +39,7 @@ class DxmtDraw(unittest.TestCase):
     def test_cache_registration(self):
         lookup = method("get_shader", CACHE)
         self.assertLess(lookup.index("lock(variants_mutex)"), lookup.index("variants.try_emplace"))
-        self.assertLess(lookup.index("if (c.second)"), lookup.index("SubmitThreadgroupWork"))
+        self.assertLess(lookup.index("if (c.second || c.first->second->CompilationFailed())"), lookup.index("SubmitThreadgroupWork"))
         self.assertIn("lock(mutex_gs_)", method("GetGeometryPipeline", CACHE))
         self.assertIn("lock(mutex_ts_)", method("GetTessellationPipeline", CACHE))
         self.assertNotIn("shaders_.at(", CACHE)

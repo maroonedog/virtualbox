@@ -1029,7 +1029,8 @@ GaDrvEnvKmt::gaEnvRender(void *pvEnv,
                          GAFENCEQUERY *pFenceQuery)
 {
     GaDrvEnvKmt *pThis = (GaDrvEnvKmt *)pvEnv;
-    return pThis->doRender(u32Cid, pvCommands, cbCommands, pFenceQuery, 0, false) ? 1 : 0;
+    /* Same pfnRender contract as GaDrvEnvWddm: zero means success. */
+    return pThis->doRender(u32Cid, pvCommands, cbCommands, pFenceQuery, 0, false) ? 0 : 1;
 }
 
 bool GaDrvEnvKmt::drvEnvKmtRenderCompose(uint32_t u32Cid,

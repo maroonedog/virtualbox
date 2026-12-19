@@ -14,6 +14,8 @@ DEFINE_COM_INTERFACE("14e1e5e4-3f08-4741-a8e3-597d79373266", IMTLThreadpoolWork)
   virtual IMTLThreadpoolWork* RunThreadpoolWork() = 0;
   virtual bool GetIsDone() = 0;
   virtual void SetIsDone(bool state) = 0;
+  // A pending task must stay shared. Only a published failure can be replaced.
+  virtual bool CompilationFailed() const = 0;
 };
 
 struct IMTLCompiledGraphicsPipeline;

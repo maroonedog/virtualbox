@@ -141,6 +141,9 @@ public:
   }
 
   bool GetIsDone() { return ready_; }
+  bool CompilationFailed() const override {
+    return ready_.load(std::memory_order_acquire) && !state_mesh_;
+  }
 
   void SetIsDone(bool state) {
     ready_.store(state);

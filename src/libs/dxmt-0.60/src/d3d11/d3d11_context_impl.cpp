@@ -2940,6 +2940,10 @@ public:
   std::tuple<void *, WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
 
   std::tuple<void *, WMT::Buffer, uint64_t> TryAllocateUpload(size_t size) {
+    // After a failed submission the sequence no longer advances. A staging
+    // allocation made against it could never retire, even on later flushes.
+    if (device->GetDXMTDevice().queue().EncodingFailed())
+      return {nullptr, WMT::Buffer{}, 0};
     try {
       return AllocateStagingBuffer(size, 16);
     } catch (const std::bad_alloc &) {

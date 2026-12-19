@@ -306,50 +306,29 @@ vmw_ioctl_surface_destroy(struct vmw_winsys_screen *vws, uint32 sid)
    vws_wddm->pEnv->pfnSurfaceDestroy(vws_wddm->pEnv->pvEnv, sid);
 }
 
-void
+bool
 vmw_ioctl_command(struct vmw_winsys_screen *vws, int32_t cid,
-                  uint32_t throttle_us, void *commands, uint32_t size,
-                  struct pipe_fence_handle **pfence, int32_t imported_fence_fd,
-                  uint32_t flags)
+                  void *commands, uint32_t size, struct pipe_fence_handle *fence)
 {
-    struct vmw_winsys_screen_wddm *vws_wddm = (struct vmw_winsys_screen_wddm *)vws;
-    GAFENCEQUERY FenceQuery;
-    RT_NOREF3(throttle_us, imported_fence_fd, flags);
-#ifdef DEBUG
-   // svga_dump_commands(commands, size);
-#endif
-    memset(&FenceQuery, 0, sizeof(FenceQuery));
-    FenceQuery.u32FenceStatus = GA_FENCE_STATUS_NULL;
+   struct vmw_winsys_screen_wddm *vws_wddm = (struct vmw_winsys_screen_wddm *)vws;
+   GAFENCEQUERY query;
+   memset(&query, 0, sizeof(query));
+   query.u32FenceStatus = GA_FENCE_STATUS_NULL;
 
-    vws_wddm->pEnv->pfnRender(vws_wddm->pEnv->pvEnv, cid, commands, size, pfence? &FenceQuery: NULL);
-    if (FenceQuery.u32FenceStatus == GA_FENCE_STATUS_NULL && !FenceQuery.u32FenceHandle)
-    {
-       /*
-        * Kernel has already synced, or caller requested no fence.
-        */
-       if (pfence)
-          *pfence = NULL;
-    }
-    else
-    {
-       if (pfence)
-       {
-          /* A WDDM query describes this handle only. Completion of a
-           * different submission cannot retire it, even with a higher ID. */
-          uint32_t const mask = FenceQuery.u32FenceStatus == GA_FENCE_STATUS_SIGNALED
-                              ? SVGA_FENCE_FLAG_EXEC : 0;
-          *pfence = vmw_fence_create(vws->fence_ops, FenceQuery.u32FenceHandle,
-                                     FenceQuery.u32SubmittedSeqNo, mask, -1);
-          if (*pfence == NULL)
-          {
-             /*
-              * Fence creation failed. Need to sync.
-              */
-             (void) vmw_ioctl_fence_finish(vws, FenceQuery.u32FenceHandle, /* mask */ 0);
-             vmw_ioctl_fence_unref(vws, FenceQuery.u32FenceHandle);
-          }
-       }
-    }
+   /* Never submit work without storage for the completion handle. Both
+    * render callbacks own and release their kernel handle on failure. */
+   if (!fence || vws_wddm->pEnv->pfnRender(vws_wddm->pEnv->pvEnv, cid, commands, size, &query))
+      return false;
+
+   /* A failed initial query still carries a live handle. Only a synchronous
+    * submission or this handle's own completion can bypass the wait. */
+   const bool synced = query.u32FenceStatus == GA_FENCE_STATUS_NULL && !query.u32FenceHandle;
+   if (!synced && !query.u32FenceHandle)
+      return false;
+   const uint32_t mask = synced || query.u32FenceStatus == GA_FENCE_STATUS_SIGNALED
+                       ? SVGA_FENCE_FLAG_EXEC : 0;
+   vmw_fence_bind_wddm(fence, query.u32FenceHandle, query.u32SubmittedSeqNo, mask);
+   return true;
 }
 
 
@@ -476,7 +455,9 @@ vmw_ioctl_fence_unref(struct vmw_winsys_screen *vws,
 		      uint32_t handle)
 {
    struct vmw_winsys_screen_wddm *vws_wddm = (struct vmw_winsys_screen_wddm *)vws;
-   vws_wddm->pEnv->pfnFenceUnref(vws_wddm->pEnv->pvEnv, handle);
+   /* An unused reservation or synchronous completion has no kernel handle. */
+   if (handle)
+      vws_wddm->pEnv->pfnFenceUnref(vws_wddm->pEnv->pvEnv, handle);
 }
 
 static inline uint32_t

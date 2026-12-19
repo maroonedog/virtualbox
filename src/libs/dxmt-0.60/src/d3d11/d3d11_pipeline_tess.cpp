@@ -29,6 +29,9 @@ public:
   void SubmitWork() override { device_->SubmitThreadgroupWork(this); }
   bool IsReady() override { return ready_.load(std::memory_order_acquire); }
   bool GetIsDone() override { return IsReady(); }
+  bool CompilationFailed() const override {
+    return ready_.load(std::memory_order_acquire) && !state_mesh_;
+  }
   void SetIsDone(bool state) override {
     ready_.store(state, std::memory_order_release);
     ready_.notify_all();
@@ -98,11 +101,12 @@ public:
     // The vertex variant already identifies VS, HS, layout and index format.
     // The hull variant depends only on the same VS/HS pair. Neither mesh
     // function uses the domain/pixel shaders or any raster attachment state.
-    auto vertex = pDesc->VertexShader->get_shader(ShaderVariantTessellationVertex{
-        (uint64_t)pDesc->InputLayout, pDesc->HullShader, pDesc->IndexBufferFormat});
-    auto [it, inserted] = meshes.try_emplace(vertex.ptr());
-    if (inserted) {
+    TessellationMeshKey key{pDesc->VertexShader, pDesc->HullShader, pDesc->InputLayout, pDesc->IndexBufferFormat};
+    auto [it, inserted] = meshes.try_emplace(key);
+    if (inserted || it->second->CompilationFailed()) {
       try {
+        auto vertex = pDesc->VertexShader->get_shader(ShaderVariantTessellationVertex{
+            (uint64_t)pDesc->InputLayout, pDesc->HullShader, pDesc->IndexBufferFormat});
         auto hull = pDesc->HullShader->get_shader(ShaderVariantTessellationHull{pDesc->VertexShader});
         it->second = new TessellationMeshTask(pDevice, std::move(vertex), std::move(hull));
         it->second->SubmitWork();
@@ -146,7 +150,7 @@ public:
   void GetPipeline(MTL_COMPILED_TESSELLATION_PIPELINE *pPipeline) final {
     ready_.wait(false, std::memory_order_acquire);
     MTL_COMPILED_GRAPHICS_PIPELINE mesh{};
-    if (state_rasterization_)
+    if (state_rasterization_ && mesh_->IsReady())
       mesh_->GetPipeline(&mesh);
     *pPipeline = {mesh.PipelineState, state_rasterization_};
   }
@@ -252,6 +256,9 @@ public:
   }
 
   bool GetIsDone() { return ready_; }
+  bool CompilationFailed() const override {
+    return ready_.load(std::memory_order_acquire) && (!state_rasterization_ || !mesh_->IsReady() || mesh_->CompilationFailed());
+  }
 
   void SetIsDone(bool state) {
     ready_.store(state);

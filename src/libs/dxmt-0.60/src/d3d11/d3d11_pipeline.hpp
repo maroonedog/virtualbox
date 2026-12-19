@@ -189,7 +189,25 @@ Com<IMTLCompiledComputePipeline>
 CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader);
 
 // Owned by PipelineCache and accessed under its tessellation lock.
-using TessellationMeshCache = std::unordered_map<CompiledShader *, Com<IMTLCompiledGraphicsPipeline>>;
+// A failed shader task may be replaced, so key meshes by the stable shader
+// and layout inputs instead of the address of an individual compilation.
+struct TessellationMeshKey {
+  ManagedShader vertex, hull;
+  ManagedInputLayout layout;
+  SM50_INDEX_BUFFER_FORAMT index;
+  bool operator==(const TessellationMeshKey &) const = default;
+};
+struct TessellationMeshHash {
+  size_t operator()(const TessellationMeshKey &key) const noexcept {
+    HashState state;
+    state.add((size_t)key.vertex);
+    state.add((size_t)key.hull);
+    state.add((size_t)key.layout);
+    state.add((size_t)key.index);
+    return state;
+  }
+};
+using TessellationMeshCache = std::unordered_map<TessellationMeshKey, Com<IMTLCompiledGraphicsPipeline>, TessellationMeshHash>;
 
 Com<IMTLCompiledTessellationPipeline>
 CreateTessellationPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,

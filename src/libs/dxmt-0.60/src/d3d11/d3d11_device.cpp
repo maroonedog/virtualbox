@@ -1,5 +1,6 @@
 #if defined(__APPLE__) && defined(DXMT_NATIVE)
 # include <Availability.h>
+# include <dispatch/dispatch.h>
 #endif
 #include <cstdio>
 #include <exception>
@@ -115,7 +116,11 @@ struct task_trait<IMTLThreadpoolWork*> {
     return task->GetIsDone();
   }
   void set_done(IMTLThreadpoolWork* task) {
+    // A lookup may evict a failed task as soon as ready_ becomes visible.
+    // Keep the task alive through notification of the remaining waiters.
+    task->AddRef();
     task->SetIsDone(true);
+    task->Release();
   }
 };
 
@@ -1167,7 +1172,7 @@ public:
     return TryCreatePipeline(ppPipeline, [&] {
       std::lock_guard<dxmt::mutex> lock(mutex_cs_);
       auto [it, inserted] = pipelines_cs_.try_emplace(pDesc->ComputeShader);
-      if (inserted) {
+      if (inserted || it->second->CompilationFailed()) {
         try {
           it->second = dxmt::CreateComputePipeline(this, pDesc->ComputeShader);
           if (!it->second)
@@ -1297,7 +1302,11 @@ public:
   }
 
   ~MTLD3D11DXGIDevice() override {
-#ifdef DXMT_NATIVE
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+    // Both workers have left the ring, and every submitted Metal buffer has
+    // completed. Release command captures before destroying their shader cache.
+    cmd_queue_.DropRetiredChunks();
+#elif defined(DXMT_NATIVE)
     // FinalRelase runs off the queue workers. Retire submitted chunks before
     // destroying any state referenced by their command lists.
     cmd_queue_.DrainSubmitted(cmd_queue_.CurrentSeqId() - 1);
@@ -1308,6 +1317,14 @@ public:
 
   bool FinalRelase() override {
     // A final reference can be released on a queue worker itself.
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+    cmd_queue_.Retire(this, [](void *owner) {
+      dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), owner, [](void *ptr) {
+        auto pool = WMT::MakeAutoreleasePool();
+        delete static_cast<MTLD3D11DXGIDevice *>(ptr);
+      });
+    });
+#else
     auto t = std::thread([this]() {
       delete this;
 #ifndef DXMT_NATIVE
@@ -1315,6 +1332,7 @@ public:
 #endif
     });
     t.detach();
+#endif
     return true;
   }
 

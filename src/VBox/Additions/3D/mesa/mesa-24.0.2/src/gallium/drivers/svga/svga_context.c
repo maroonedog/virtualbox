@@ -438,12 +438,15 @@ svga_context_flush(struct svga_context *svga,
    /* Flush pending commands to hardware:
     */
    t0 = svga_get_time(svga);
-   svga->swc->flush(svga->swc, &fence);
+   enum pipe_error result = svga->swc->flush(svga->swc, &fence);
    svga->hud.flush_time += (svga_get_time(svga) - t0);
 
    svga->hud.num_flushes++;
 
-   svga_screen_cache_flush(svgascreen, svga, fence);
+   /* A failed submission is not a completed batch. Do not publish
+    * unfenced surfaces to other contexts through the screen cache. */
+   if (result == PIPE_OK)
+      svga_screen_cache_flush(svgascreen, svga, fence);
 
    SVGA3D_ResetLastCommand(svga->swc);
 

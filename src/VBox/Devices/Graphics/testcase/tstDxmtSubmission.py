@@ -24,6 +24,9 @@ code = r"""
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <queue>
+#include <algorithm>
+#define VBOX 1
 #define ASYNC_ENCODING 1
 
 namespace dxmt {
@@ -33,6 +36,82 @@ void *deny(size_t) { return nullptr; }
 #define malloc deny
 """ + part("dxmt/dxmt_ring_bump_allocator.hpp", "class HostBufferBlockAllocator", "template <typename Allocator") + r"""
 #undef malloc
+using mutex = std::mutex;
+static size_t align(size_t x, size_t alignment) { return (x+alignment-1) & ~(alignment-1); }
+""" + part("dxmt/dxmt_ring_bump_allocator.hpp", "constexpr size_t kStagingBlockSize", "class GpuPrivateBufferBlockAllocator") + part(
+    "dxmt/dxmt_ring_bump_allocator.hpp", "template <typename Allocator, size_t BlockSize, class mutex>", "} // namespace dxmt"
+) + r"""
+struct Blocks {
+  struct Block { unsigned id; };
+  unsigned *count;
+  Block allocate(size_t) { return {++*count}; }
+};
+void exercise_blocks() {
+  unsigned count = 0;
+  RingBumpState<Blocks,32> ring(Blocks{&count});
+  assert(ring.allocate(1,0,32,1).first.id == 1);
+  assert(ring.allocate(2,1,64,1).first.id == 2);
+  // A completed small head must not hide the first reusable large block.
+  assert(ring.allocate(3,2,64,1).first.id == 3);
+  for (unsigned i=4; i<=1000; ++i) {
+    auto id = ring.allocate(i,i-1,64,1).first.id;
+    assert(id == (i % 2 ? 3 : 2));
+  }
+  assert(count == 3);
+  // Do not reclaim a block whose owner still has live GPU work.
+  assert(ring.allocate(1001,999,128,1).first.id == 4);
+  assert(ring.allocate(1002,999,128,1).first.id == 5);
+}
+void exercise_retirement() {
+  using Group = QueueRetirement<32>;
+  auto finish = [](void *owner) { ++*static_cast<std::atomic_uint *>(owner); };
+  std::atomic_uint released{0};
+  Group group;
+  auto p = group.submit(1);
+  std::thread first([&] { assert(group.wait(1)); });
+  Group::complete(p);
+  first.join();
+  auto reused = group.submit(33);
+  std::thread stalled([&] {
+    assert(!group.wait(33));
+    group.worker_done();
+  });
+  group.close(&released, finish);
+  stalled.join();
+  assert(!released);
+  // The encoder may have a final buffer to publish when its consumer exits.
+  auto late = group.submit(34);
+  group.worker_done();
+  Group::complete(late);
+  assert(!released);
+  Group::complete(reused);
+  assert(released == 1);
+
+  Group abandoned[4];
+  void *pending[4];
+  for (int i=0; i<4; ++i) {
+    pending[i] = abandoned[i].submit(1);
+    abandoned[i].worker_done();
+    abandoned[i].worker_done();
+    abandoned[i].close(&released, finish);
+  }
+  assert(!Group::has_capacity() && released == 1);
+  for (auto ticket : pending)
+    Group::complete(ticket);
+  assert(Group::has_capacity() && released == 5);
+
+  for (int i = 0; i < 32; ++i) {
+    Group race;
+    auto last = race.submit(1);
+    std::thread metal([&] { Group::complete(last); });
+    std::thread encoder([&] { race.worker_done(); });
+    race.worker_done();
+    race.close(&released, finish);
+    metal.join();
+    encoder.join();
+    assert(released == unsigned(6+i));
+  }
+}
 """ + part(query, "enum class QueryState", "struct MTLD3D11EventQuery :") + r"""
 struct Query {
 """ + part(query, "  void Issue(uint64_t current_seq_id) override", "\n};").replace(" override", "") + r"""
@@ -67,7 +146,11 @@ struct CommandQueue {
   CommandQueue *device = this;
   CommandQueue &GetDXMTDevice() { return *this; }
   CommandQueue &queue() { return *this; }
-  std::tuple<void *, WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t, size_t) { throw std::bad_alloc(); }
+  unsigned allocations = 0;
+  std::tuple<void *, WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t, size_t) {
+    ++allocations;
+    throw std::bad_alloc();
+  }
 """ + part(queue, "  void\n  WaitCPUFence(", "  // Lifetime barrier only.") + part(queue, "  bool EncodingFailed()", "  const SubmissionEvents &Events") + part(
     queue, "  void *\n  AllocateCommandData(", "  void Retain("
 ) + part("d3d11/d3d11_context_impl.cpp", "  std::tuple<void *, WMT::Buffer, uint64_t> TryAllocateUpload", "  void UseCopyDestination") + r"""
@@ -106,6 +189,12 @@ void exercise() {
   assert(!oom.AllocateCommandData(32,16) && oom.EncodingFailed());
   assert(!std::get<0>(staging.TryAllocateUpload(64)) && staging.EncodingFailed());
 
+  for (int i=0; i<1024; ++i)
+    assert(!std::get<0>(staging.TryAllocateUpload(64)));
+  assert(staging.allocations == 1);
+  exercise_blocks();
+  exercise_retirement();
+
   SubmissionEvents events;
   Query early, late, before, next;
   early.Issue(10); late.Issue(10); before.Issue(9); next.Issue(12);
@@ -128,7 +217,7 @@ void exercise() {
 }
 int main() {
   dxmt::exercise();
-  puts("DXMT: bounded submit, wakeup, recording failures and event ordering passed");
+  puts("DXMT: bounded submit, staging reuse, delayed GPU retirement and event ordering passed");
 }
 """
 

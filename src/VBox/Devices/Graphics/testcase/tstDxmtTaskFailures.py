@@ -49,6 +49,9 @@ void inject(int point) {
 struct IMTLThreadpoolWork {
     IMTLThreadpoolWork *dependency = nullptr;
     int completions = 0;
+    int pins = 0;
+    void AddRef() { ++pins; }
+    void Release() { assert(pins == 1); --pins; }
     bool success = false;
     IMTLThreadpoolWork *RunThreadpoolWork() {
         if (dependency && !dependency->GetIsDone())
@@ -58,7 +61,7 @@ struct IMTLThreadpoolWork {
         return this;
     }
     bool GetIsDone() { return completions != 0; }
-    void SetIsDone(bool done) { assert(done && !completions); ++completions; }
+    void SetIsDone(bool done) { assert(done && pins && !completions); ++completions; }
 };
 }
 """ + tasks + "\nnamespace dxmt {\n" + trait + r"""
@@ -72,7 +75,7 @@ void exercise(int point, int countdown) {
             workers.submit(work);
     }
     for (auto work : {&a, &b, &c, &mesh, &shader, &unrelated})
-        assert(work->completions == 1);
+        assert(work->completions == 1 && !work->pins);
     assert(unrelated.success);
     assert(!point || remaining <= 0);
     int count = int(a.success) + int(b.success) + int(c.success);
@@ -147,6 +150,7 @@ struct Shader {};
 struct MTLD3D11Device {};
 using ShaderVariant = int;
 struct CompiledShader {};
+template <class T> using Com = shared_ptr<T>;
 struct Sha1Hash { static int compute(const void *, uint32_t) { return 1; } Sha1Hash(int) {} };
 struct MTL_SHADER_REFLECTION { uint32_t NumConstantBuffers, NumArguments; };
 bool reject;

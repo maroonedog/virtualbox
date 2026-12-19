@@ -180,6 +180,15 @@ void
 vmw_ioctl_surface_destroy(struct vmw_winsys_screen *vws,
                           uint32 sid);
 
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+void
+vmw_fence_bind_wddm(struct pipe_fence_handle *fence, uint32_t handle,
+                    uint32_t seqno, uint32_t mask);
+
+bool
+vmw_ioctl_command(struct vmw_winsys_screen *vws, int32_t cid,
+                  void *commands, uint32_t size, struct pipe_fence_handle *fence);
+#else
 void
 vmw_ioctl_command(struct vmw_winsys_screen *vws,
                   int32_t cid,
@@ -189,6 +198,7 @@ vmw_ioctl_command(struct vmw_winsys_screen *vws,
                   struct pipe_fence_handle **fence,
                   int32_t imported_fence_fd,
                   uint32_t flags);
+#endif
 
 struct vmw_region *
 vmw_ioctl_region_create(struct vmw_winsys_screen *vws, uint32_t size);

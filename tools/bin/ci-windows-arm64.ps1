@@ -31,7 +31,7 @@ $env:Path = "$nasm;$env:Path"
 $vcvars = "$vs\VC\Auxiliary\Build\vcvars64.bat"
 & cmd.exe /d /s /c "call ""$vcvars"" >nul && python.exe src\VBox\Additions\win\Graphics\Video\mp\wddm\testcase\tstModeRejection.py && python.exe src\VBox\Additions\win\Graphics\Video\mp\wddm\testcase\tstDmaSubmission.py"
 if ($LASTEXITCODE) { throw 'WDDM mode registration or DMA submission tests failed' }
-& cmd.exe /d /s /c "call ""$vcvars"" >nul && python.exe src\VBox\Additions\3D\win\VBoxNine\testcase\tstNineRendering.py && python.exe src\VBox\Additions\3D\win\VBoxNine\testcase\tstNineTransferProbe.py"
+& cmd.exe /d /s /c "call ""$vcvars"" >nul && python.exe src\VBox\Additions\3D\win\VBoxNine\testcase\tstNineRendering.py && python.exe src\VBox\Additions\3D\win\VBoxNine\testcase\tstNineTransferProbe.py && python.exe src\VBox\Additions\3D\win\VBoxNine\testcase\tstNineMipProbe.py && python.exe src\VBox\Additions\3D\win\VBoxSVGA\testcase\tstWddmFenceSubmission.py"
 if ($LASTEXITCODE) { throw 'VBoxNine rendering or transfer tests failed' }
 $llvm = "$vs\VC\Tools\Llvm"
 if (Test-Path "$llvm\x64\bin\clang.exe") {

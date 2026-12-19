@@ -159,11 +159,11 @@ class CompileChecks(unittest.TestCase):
 
     def test_shared_tessellation_mesh(self):
         tess = read("d3d11/d3d11_pipeline_tess.cpp")
-        key, rest = tess.split("meshes.try_emplace(vertex.ptr())", 1)
+        key, rest = tess.split("meshes.try_emplace(key)", 1)
         for field in ("VertexShader", "InputLayout", "HullShader", "IndexBufferFormat"):
-            self.assertIn("pDesc->" + field, key.split("auto vertex = ", 1)[1])
+            self.assertIn("pDesc->" + field, key.split("TessellationMeshKey key", 1)[1])
         create, reuse = rest.split("mesh_ = it->second;", 1)
-        self.assertLess(create.index("if (inserted)"), create.index("it->second->SubmitWork()"))
+        self.assertLess(create.index("if (inserted || it->second->CompilationFailed())"), create.index("it->second->SubmitWork()"))
         self.assertEqual(tess.count("it->second->SubmitWork()"), 1)
         self.assertLess(reuse.index("state_rasterization_ = device_->NewRenderState"),
                         reuse.index("if (!mesh_->IsReady())"))
