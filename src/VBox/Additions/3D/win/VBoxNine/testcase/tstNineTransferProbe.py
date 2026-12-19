@@ -16,7 +16,7 @@ SVGA = GALLIUM / "drivers/svga"
 
 def function(path, name):
     source = path.read_text(encoding="utf-8")
-    start = source.index("static bool\n" + name + "(")
+    start = source.rindex("static bool\n" + name + "(")
     return source[start:source.index("\n}", start) + 2]
 
 
@@ -195,6 +195,103 @@ void check_retries() {
 """
 
 
+def event_query():
+    # Use the real Issue/GetData entry points and the event branches of the
+    # SVGA driver. A fake winsys rejects any attempt to poll a missing fence.
+    src = (NINE / "query9.c").read_text(encoding="utf-8")
+    nine = src[src.index("HRESULT NINE_WINAPI\nNineQuery9_Issue("):src.index("IDirect3DQuery9Vtbl NineQuery9_vtable")]
+    end = function(SVGA / "svga_pipe_query.c", "svga_end_query")
+    end = end.split("case PIPE_QUERY_GPU_FINISHED:")[1].split("break;")[0]
+    get = function(SVGA / "svga_pipe_query.c", "svga_get_query_result")
+    get = get.split("case PIPE_QUERY_GPU_FINISHED: {")[1].split("} break;")[0]
+    return r"""
+#include <cstring>
+namespace events {
+#define VBOX_WITH_MESA3D_NINE_SVGA 1
+#define VBOX_WITH_MESA3D_SVGA_GPU_FINISHED 1
+#define DBG(...) ((void)0)
+#define NINE_WINAPI
+#define user_assert(test,hr) if (!(test)) return hr
+#define FAILED(hr) ((hr) < 0)
+#define MIN2(a,b) ((a)<(b)?(a):(b))
+using HRESULT = int;
+using DWORD = unsigned;
+using UINT64 = uint64_t;
+using BOOL = int;
+enum { D3D_OK=0, S_OK=0, S_FALSE=1, D3DERR_INVALIDCALL=-2, D3DISSUE_BEGIN=1, D3DISSUE_END=2,
+       D3DGETDATA_FLUSH=1, D3DQUERYTYPE_EVENT, D3DQUERYTYPE_OCCLUSION, D3DQUERYTYPE_TIMESTAMP,
+       D3DQUERYTYPE_TIMESTAMPDISJOINT, D3DQUERYTYPE_TIMESTAMPFREQ, D3DQUERYTYPE_VERTEXSTATS,
+       NINE_QUERY_STATE_FRESH=0, NINE_QUERY_STATE_RUNNING, NINE_QUERY_STATE_ENDED, NINE_QUERY_STATE_FAILED,
+       OS_TIMEOUT_INFINITE=-1, SVGA_FENCE_FLAG_QUERY=1 };
+struct D3DDEVINFO_D3DVERTEXSTATS { unsigned NumRenderedTriangles, NumExtraClippingTriangles; };
+union pipe_query_result {
+    uint64_t u64;
+    bool b;
+    struct {bool disjoint;} timestamp_disjoint;
+    struct {unsigned c_invocations, c_primitives;} pipeline_statistics;
+};
+struct pipe_query { bool active; pipe_fence_handle *fence; };
+struct NineDevice9 {};
+struct NineQuery9 {
+    struct {NineDevice9 *device;} base;
+    pipe_query *pq;
+    unsigned counter, type;
+    int state;
+    bool instant;
+};
+int polls;
+struct svga_winsys_screen {
+    int fence_signalled(void *, pipe_fence_handle *f, int) {
+        assert(f); ++polls; return complete ? 0 : 1;
+    }
+    int fence_finish(void *, pipe_fence_handle *f, int, int) { return fence_signalled(this, f, 0); }
+} fake;
+struct pipe_context {
+    bool end_query(pipe_context *svga, pipe_query *sq) {
+        auto svga_context_flush = [](void *, pipe_fence_handle **out) { *out = no_fence ? nullptr : &fence; };
+""" + end + r"""
+        return true;
+    }
+} pipe;
+pipe_context *nine_context_get_pipe_multithread(NineDevice9 *) { return &pipe; }
+void nine_context_begin_query(NineDevice9 *, unsigned *, pipe_query *) { assert(false); }
+void nine_context_end_query(NineDevice9 *, unsigned *, pipe_query *) { assert(false); }
+bool nine_context_get_query_result(NineDevice9 *, pipe_query *sq, unsigned *, bool, bool wait,
+                                   pipe_query_result *vresult) {
+    struct {svga_winsys_screen *sws;} screen{&fake};
+    struct {struct {void *screen;} pipe;} ctx{};
+    auto svga = &ctx;
+    auto svga_screen = [&](void *) { return &screen; };
+""" + get + r"""
+    return true;
+}
+""" + nine + r"""
+void check() {
+    NineDevice9 dev;
+    pipe_query q{};
+    NineQuery9 event{{&dev}, &q, 0, D3DQUERYTYPE_EVENT, NINE_QUERY_STATE_FRESH, true};
+    BOOL value = 77;
+    no_fence = true;
+    assert(NineQuery9_GetData(&event, nullptr, 0, 0) == D3DERR_DRIVERINTERNALERROR);
+    assert(NineQuery9_GetData(&event, &value, sizeof(value), 0) == D3DERR_DRIVERINTERNALERROR);
+    assert(value == 77 && !polls);
+    no_fence = false;
+    complete = false;
+    assert(NineQuery9_Issue(&event, D3DISSUE_END) == D3D_OK);
+    assert(NineQuery9_GetData(&event, nullptr, 0, 0) == S_FALSE);
+    now += 6000000000LL;
+    assert(NineQuery9_GetData(&event, nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE);
+    complete = true;
+    assert(NineQuery9_GetData(&event, &value, sizeof(value), 0) == S_OK && value == 1);
+    no_fence = true;
+    assert(NineQuery9_Issue(&event, D3DISSUE_END) == D3DERR_DRIVERINTERNALERROR);
+    assert(NineQuery9_GetData(&event, nullptr, 0, 0) == D3DERR_DRIVERINTERNALERROR);
+    assert(!q.fence && polls == 3);
+}
+}
+"""
+
+
 CASES = r"""
 int main() {
     NineBuffer9 b;
@@ -241,14 +338,15 @@ int main() {
     convert_ok = true;
     assert(upload_box(&dev, &tex, 0, &box, FMT, data, 4, 0, &box) && unmaps == 2);
     check_retries();
-    puts("Nine NOOVERWRITE, shared map identity and managed texture recovery passed");
+    events::check();
+    puts("Nine events, NOOVERWRITE, shared map identity and managed texture recovery passed");
 }
 """
 
 
 def main():
     source = "\n".join((STUBS, sync_block(), "    return 0;\n}",
-                        readback(),
+                        readback(), event_query(),
                         function(NINE / "nine_state.c", "upload_box"), CASES))
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)

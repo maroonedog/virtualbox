@@ -296,6 +296,18 @@ class NineRendering(unittest.TestCase):
             self.assertIn(f"AssertReturn(p{side}Rc->cAllocations > pData->{side}SubResourceIndex", present)
         self.assertLess(present.index("hr = pGaD3DDevice9Ex->GaFlush();"), present.index("pfnPresentCb("))
 
+    def test_event_submission_failure(self):
+        path = SVGA / "svga_pipe_query.c"
+        end = function(path, "svga_end_query").split("case PIPE_QUERY_GPU_FINISHED:")[1].split("break;")[0]
+        self.assertRegex(end, r"svga_context_flush\(svga, &sq->fence\);\s*if \(!sq->fence\) \{\s*sq->active = false;\s*return false;")
+        get = function(path, "svga_get_query_result").split("case PIPE_QUERY_GPU_FINISHED:")[1]
+        self.assertLess(get.index("if (!sq->fence)"), get.index("sws->fence_finish("))
+        issue = function(NINE / "query9.c", "NineQuery9_Issue")
+        self.assertIn("if (!pipe->end_query(pipe, This->pq))", issue)
+        data = function(NINE / "query9.c", "NineQuery9_GetData")
+        self.assertLess(data.index("NINE_QUERY_STATE_FAILED"), data.index("nine_context_get_query_result("))
+        self.assertIn("HRESULT hr = NineQuery9_Issue(This, D3DISSUE_END);", data)
+
     def test_event_poll(self):
         query = function(GALLIUM / "drivers/svga/svga_pipe_query.c", "svga_get_query_result")
         event = query.split("case PIPE_QUERY_GPU_FINISHED:")[1].split("break;")[0]
