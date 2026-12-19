@@ -8099,7 +8099,9 @@ static void vmsvgaR3GetCaps(PVGASTATE pThis, PVGASTATECC pThisCC, uint32_t *pu32
     if (pThis->fVMSVGA10)
     {
 # ifdef VBOX_WITH_VMSVGA3D
-        if (pThisCC->svga.pSvgaR3State->pFuncsGBO)
+        /* Interfaces remain allocated for teardown if backend power-on fails.
+         * Only advertise commands that the FIFO can actually process. */
+        if ((pThis->svga.f3DEnabled || pThis->svga.fVMSVGA2dGBO) && pThisCC->svga.pSvgaR3State->pFuncsGBO)
         {
            *pu32DeviceCaps |= SVGA_CAP_GBOBJECTS; /* Enable guest-backed objects and surfaces. */
 
@@ -8107,7 +8109,7 @@ static void vmsvgaR3GetCaps(PVGASTATE pThis, PVGASTATECC pThisCC, uint32_t *pu32
            *pu32DeviceCaps  |= SVGA_CAP_CAP2_REGISTER; /* Extended capabilities. */
            *pu32DeviceCaps2 |= SVGA_CAP2_CURSOR_MOB;   /* "Allow the SVGA_REG_CURSOR_MOBID register" */
         }
-        if (pThisCC->svga.pSvgaR3State->pFuncsDX)
+        if (pThis->svga.f3DEnabled && pThisCC->svga.pSvgaR3State->pFuncsDX)
         {
            *pu32DeviceCaps |= SVGA_CAP_DX                 /* DX commands, and command buffers in a mob. */
                            |  SVGA_CAP_CAP2_REGISTER      /* Extended capabilities. */
@@ -8131,7 +8133,7 @@ static void vmsvgaR3GetCaps(PVGASTATE pThis, PVGASTATECC pThisCC, uint32_t *pu32
     }
 
 # ifdef VBOX_WITH_VMSVGA3D
-    if (pThisCC->svga.pSvgaR3State->pFuncs3D)
+    if (pThis->svga.f3DEnabled && pThisCC->svga.pSvgaR3State->pFuncs3D)
         *pu32DeviceCaps |= SVGA_CAP_3D;
 # endif
 
@@ -9084,6 +9086,17 @@ static void vmsvgaR3PowerOnDevice(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATE
         {
             LogRel(("VMSVGA3d: 3D support disabled! (vmsvga3dPowerOn -> %Rrc)\n", rc));
             pThis->svga.f3DEnabled = false;
+            /* Cold boot published capabilities before pfnPowerOn. Do not
+             * leave the guest selecting a screen target on a failed device.
+             * Saved-state capabilities belong to the running guest. */
+            if (!fLoadState)
+            {
+                RT_ZERO(pThis->svga.au32DevCaps);
+                vmsvgaR3GetCaps(pThis, pThisCC, &pThis->svga.u32DeviceCaps, &pThis->svga.u32DeviceCaps2,
+                                &pThisCC->svga.pau32FIFO[SVGA_FIFO_CAPABILITIES]);
+                LogRel(("VMSVGA: Using fallback display capabilities %#x/%#x\n",
+                        pThis->svga.u32DeviceCaps, pThis->svga.u32DeviceCaps2));
+            }
         }
     }
 # else  /* !VBOX_WITH_VMSVGA3D */

@@ -72,7 +72,7 @@ D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
 
     return device->QueryInterface(IID_PPV_ARGS(ppDevice));
   } catch (const MTLD3DError &e) {
-    Logger::err("D3D11CoreCreateDevice: Failed to create D3D11 device");
+    Logger::err(str::format("D3D11CoreCreateDevice: Failed to create D3D11 device: ", e.what()));
     return E_FAIL;
   }
 }

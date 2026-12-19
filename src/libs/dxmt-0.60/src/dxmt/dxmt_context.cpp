@@ -32,22 +32,32 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
   if (!dummy_sampler_)
     throw MTLD3DError("Failed to allocate the fallback Metal sampler");
-  dummy_cbuffer_host_ = wsi::aligned_malloc(65536, DXMT_PAGE_SIZE);
+  dummy_cbuffer_info_.length = 65536;
+#ifdef DXMT_NATIVE
+  // Let Metal own the shared storage. A no-copy allocation would need the
+  // host VM page alignment, which can differ from DXMT_PAGE_SIZE.
+  dummy_cbuffer_info_.memory.set(nullptr);
+#else
+  dummy_cbuffer_host_ = wsi::aligned_malloc(dummy_cbuffer_info_.length, DXMT_PAGE_SIZE);
   if (!dummy_cbuffer_host_)
     throw MTLD3DError("Failed to allocate fallback constant buffer memory");
-  dummy_cbuffer_info_.length = 65536;
   dummy_cbuffer_info_.memory.set(dummy_cbuffer_host_);
+#endif
   dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
                                 WMTResourceHazardTrackingModeUntracked;
   dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
-  cpu_buffer_ = malloc(kEncodingContextCPUHeapSize);
-  if (!dummy_cbuffer_ || !dummy_cbuffer_info_.memory.get() || !cpu_buffer_) {
+  if (!dummy_cbuffer_ || !dummy_cbuffer_info_.memory.get()) {
     dummy_cbuffer_ = nullptr;
     wsi::aligned_free(dummy_cbuffer_host_);
-    free(cpu_buffer_);
-    throw MTLD3DError("Failed to allocate Metal encoding buffers");
+    throw MTLD3DError("Failed to create or map the shared Metal constant buffer");
   }
-  std::memset(dummy_cbuffer_info_.memory.get(), 0, 65536);
+  cpu_buffer_ = malloc(kEncodingContextCPUHeapSize);
+  if (!cpu_buffer_) {
+    dummy_cbuffer_ = nullptr;
+    wsi::aligned_free(dummy_cbuffer_host_);
+    throw MTLD3DError("Failed to allocate the CPU encoding heap");
+  }
+  std::memset(dummy_cbuffer_info_.memory.get(), 0, dummy_cbuffer_info_.length);
 };
 
 ArgumentEncodingContext::~ArgumentEncodingContext() {

@@ -180,6 +180,30 @@ class DxmtTransfers(unittest.TestCase):
         self.assertLess(conv.index("Shader binding slot out of range"), conv.index("binding_sampler_mask |="))
         self.assertIn("*ppShader = nullptr;", conv)
 
+    def test_native_startup_constant_buffer(self):
+        ctx = read("dxmt/dxmt_context.cpp").split("ArgumentEncodingContext::~", 1)[0]
+        native = ctx.split("#ifdef DXMT_NATIVE", 1)[1].split("#else", 1)[0]
+        self.assertIn("dummy_cbuffer_info_.length = 65536;", ctx)
+        self.assertIn("dummy_cbuffer_info_.memory.set(nullptr);", native)
+        self.assertNotIn("aligned_malloc(", native)
+        bridge = body(read("winemetal/unix/winemetal_unix.c"), "_MTLDevice_newBuffer")
+        self.assertIn("newBufferWithLength:info->length", bridge)
+        self.assertIn("[buffer contents]", bridge)
+        self.assertIn("std::memset(dummy_cbuffer_info_.memory.get(), 0, dummy_cbuffer_info_.length)", ctx)
+        self.assertIn("posix_memalign(&ptr, alignment, size)", read("util/wsi_platform_darwin.cpp"))
+        self.assertIn('Failed to create D3D11 device: ", e.what()', read("d3d11/d3d11.cpp"))
+
+    def test_power_on_failure_revokes_acceleration(self):
+        svga = (GRAPHICS / "DevVGA-SVGA.cpp").read_text(encoding="utf-8")
+        caps = body(svga, "vmsvgaR3GetCaps")
+        for iface in ("pFuncsDX", "pFuncs3D"):
+            self.assertIn("if (pThis->svga.f3DEnabled && pThisCC->svga.pSvgaR3State->" + iface + ")", caps)
+        self.assertIn("(pThis->svga.f3DEnabled || pThis->svga.fVMSVGA2dGBO) && pThisCC->svga.pSvgaR3State->pFuncsGBO", caps)
+        failed = body(svga, "vmsvgaR3PowerOnDevice").split("->pfnPowerOn(", 1)[1].split("3D support disabled!", 1)[1]
+        self.assertLess(failed.index("f3DEnabled = false"), failed.index("if (!fLoadState)"))
+        self.assertLess(failed.index("if (!fLoadState)"), failed.index("RT_ZERO(pThis->svga.au32DevCaps)"))
+        self.assertIn("vmsvgaR3GetCaps(pThis, pThisCC, &pThis->svga.u32DeviceCaps, &pThis->svga.u32DeviceCaps2,", failed)
+
     def test_encoder_heap_growth(self):
         header = read("dxmt/dxmt_context.hpp")
         self.assertIn("pad > cpu_remaining_ || size > cpu_remaining_ - pad", header)
