@@ -225,6 +225,7 @@ run(r"""
 #include <cstdint>
 #include <cstdio>
 #include <cassert>
+#define VBOX_WITH_DXMT
 #define SUCCEEDED(hr) ((hr)>=0)
 #define LogRelMax(n,args)
 struct VMSVGAHWSCREEN {
@@ -245,6 +246,7 @@ void dxStartScreenReadback(VMSVGASCREENOBJECT *screen, DXDEVICE*){
     ++submissions;
 }
 """ + function(dx, "static void dxRequeueScreenUpdates(") +
+    function(dx, "static void dxRetryScreenReadback(") +
     function(dx, "static bool dxReadbackTimedOut(") + r"""
 int main(){
     Device device;
@@ -260,7 +262,12 @@ int main(){
     assert(hw.cUpdates==1 && hw.aUpdates[0].u64ReadbackFence==2);
     hw={}; device.reason=-1;
     assert(dxReadbackTimedOut(&screen,&dx) && !hw.fReadingBack && submissions==1);
-    puts("Readback timeout, bounded retry, removed device and dirty rectangles passed");
+    hw={}; device.reason=0;
+    dxRetryScreenReadback(&screen,&dx);
+    assert(hw.fReadingBack && submissions==2);
+    dxRetryScreenReadback(&screen,&dx);
+    assert(!hw.fReadingBack && submissions==2 && hw.cUpdates==1);
+    puts("Readback timeout, transient failure, bounded retry, removed device and dirty rectangles passed");
 }
 """)
 

@@ -105,6 +105,13 @@ struct svga_texture
    bool exported;
    struct pipe_fence_handle *readback_fence;
    bool readback_retry; /* A single pending map, not a reusable guest copy. */
+   uint32_t readback_cid;
+   uintptr_t readback_context;
+   unsigned readback_level;
+   unsigned readback_usage;
+   struct pipe_box readback_box;
+   uint64_t readback_flush;
+   int64_t readback_started;
 #endif
 
    /**

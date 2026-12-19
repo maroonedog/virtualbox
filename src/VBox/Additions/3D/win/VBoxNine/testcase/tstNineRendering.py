@@ -17,6 +17,97 @@ def function(path, name):
 
 
 class NineRendering(unittest.TestCase):
+    def test_resize_present_allocation_failure(self):
+        path = NINE / "swapchain9.c"
+        resize = function(path, "NineSwapChain9_Resize")
+        second = resize.split("resource = nine_resource_create_with_retry(")[2]
+        self.assertRegex(second, r"if \(!resource\)\s*return D3DERR_OUTOFVIDEOMEMORY;\s*pipe_resource_reference")
+        self.assertIn("if (This->present_handles[i])", resize)
+        self.assertIn("if (This->buffers[i])", resize)
+        reset = function(NINE / "device9.c", "NineDevice9_Reset")
+        failed = reset.split("nine_context_clear(This);")[1].split("NineDevice9_SetDefaultState")[0]
+        self.assertIn("This->device_needs_reset = true;", failed)
+        self.assertIn("return hr;", failed)
+
+    def test_failed_resize_blocks_backbuffer_and_present_until_reset(self):
+        # Shrinking from three to one back buffer drops the old slot at index
+        # two before replacement allocation can fail. params still says three.
+        path = NINE / "swapchain9.c"
+        get = function(path, "NineSwapChain9_GetBackBuffer")
+        before_ref = get.split("NineUnknown_AddRef")[0]
+        self.assertIn("iBackBuffer >= This->num_back_buffers", before_ref)
+        self.assertIn("!This->buffers[iBackBuffer]", before_ref)
+        self.assertIn("This->base.device->device_needs_reset", before_ref)
+        present = function(path, "NineSwapChain9_Present")
+        check = present.index("if (This->base.device->device_needs_reset)")
+        self.assertLess(check, present.index("if (This->base.device->ex)"))
+        self.assertIn("return D3DERR_DEVICELOST;", present[check:present.index("hr = present(")])
+
+    def test_reset_ex_never_rebinds_after_partial_resize(self):
+        path = NINE / "device9ex.c"
+        reset = function(path, "NineDevice9Ex_ResetEx")
+        loop = reset[reset.index("hr = NineSwapChain9_Resize"):reset.index("NineDevice9_SetRenderTarget")]
+        loop = re.sub(r"/\*.*?\*/", "", loop, flags=re.DOTALL)
+        self.assertRegex(loop, r"if \(hr != D3D_OK\) \{\s*This->base.device_needs_reset = true;\s*return hr;")
+        self.assertIn("This->base.device_needs_reset = false;", reset)
+        self.assertGreater(reset.index("This->base.device_needs_reset = false;"),
+                           reset.index("NineDevice9_SetRenderTarget"))
+        self.assertIn("return NineDevice9Ex_ResetEx(This, pPresentationParameters, NULL);",
+                      function(path, "NineDevice9Ex_Reset"))
+        resize = function(NINE / "swapchain9.c", "NineSwapChain9_Resize")
+        self.assertRegex(resize, r"if \(!This->mode\)\s*return E_OUTOFMEMORY;\s*memcpy")
+        self.assertIn("if (has_present_buffers || FAILED(hr))", resize)
+
+    def test_dummy_buffer_map_failure(self):
+        ctor = function(NINE / "device9.c", "NineDevice9_ctor")
+        guards = re.findall(r"if \(!data \|\| !transfer\)\s*return D3DERR_OUTOFVIDEOMEMORY;\s*memset\(data, 0, 16\);", ctor)
+        self.assertEqual(len(guards), 2)
+        self.assertIn("transfer = NULL;\n            data = This->pipe_sw->buffer_map", ctor)
+
+    def test_nooverwrite_timeout_and_retry(self):
+        lock = function(NINE / "buffer9.c", "NineBuffer9_Lock")
+        sync = lock[lock.index("if (This->need_sync_if_nooverwrite"):lock.index("data = pipe->buffer_map")]
+        self.assertNotIn("OS_TIMEOUT_INFINITE", sync)
+        self.assertIn("if (!This->nooverwrite_fence)", sync)
+        self.assertIn("poll || remaining <= 0 ? 0", sync)
+        self.assertIn("D3DERR_WASSTILLDRAWING : D3DERR_DRIVERINTERNALERROR", sync)
+        self.assertLess(lock.index("if (!data)"), lock.index("This->need_sync_if_nooverwrite ="))
+        self.assertIn("&This->nooverwrite_fence, NULL", function(NINE / "buffer9.c", "NineBuffer9_dtor"))
+
+    def test_shared_readback_ownership(self):
+        path = SVGA / "svga_resource_texture.c"
+        match = function(path, "svga_same_readback")
+        for field in ("context", "cid", "level", "usage"):
+            self.assertIn("tex->readback_" + field + " ==", match)
+        for axis in ("x", "y", "z", "width", "height", "depth"):
+            self.assertIn(f"prev->{axis} == box->{axis}", match)
+        direct = function(path, "svga_texture_transfer_map_direct")
+        self.assertLess(direct.index("svga_same_readback"), direct.index("tex->readback_retry = false;"))
+        self.assertLess(direct.index("tex->readback_retry = false;"), direct.index("if (!completed_retry"))
+        self.assertIn("tex->readback_box = transfer->box;", direct)
+        self.assertIn("readback_retry = false", function(path, "svga_resource_get_handle"))
+        self.assertIn("svga_set_texture_rendered_to(dst_tex);", (SVGA / "svga_pipe_blit.c").read_text())
+        self.assertIn("readback_retry = false", function(SVGA / "svga_resource_texture.h", "svga_age_texture_view"))
+        self.assertIn("readback_retry = false", function(SVGA / "svga_resource_texture.h", "svga_set_texture_rendered_to"))
+
+    def test_managed_texture_upload_recovery(self):
+        state = NINE / "nine_state.c"
+        upload = function(state, "upload_box")
+        self.assertIn("if (!map || !transfer)", upload)
+        self.assertIn("bool ok = util_format_translate_3d", upload)
+        self.assertIn("pipe_texture_unmap(pipe, transfer);\n    return ok;", upload)
+        self.assertIn("return upload_box(", function(state, "nine_context_managed_upload"))
+        managed = function(NINE / "basetexture9.c", "NineBaseTexture9_UploadSelf")
+        self.assertEqual(managed.count("goto upload_failed;"), 6)
+        self.assertLess(managed.index("goto upload_failed;"), managed.index("memset(&tex->dirty_rect,"))
+        self.assertIn("This->managed.dirty = true;", managed.split("upload_failed:")[1])
+        self.assertIn("This->managed.lod_resident = -1;", managed.split("upload_failed:")[1])
+        device = NINE / "device9.c"
+        self.assertIn("list_add(&tex->list, &device->update_textures);", function(device, "validate_textures"))
+        for suffix in ("Primitive", "PrimitiveUP", "IndexedPrimitive", "IndexedPrimitiveUP"):
+            draw = function(device, "NineDevice9_Draw" + suffix)
+            self.assertLess(draw.index("return upload_hr;"), draw.index("nine_context_draw_"))
+
     def test_conversion_regions(self):
         for kind, api in (("Surface", "Rect"), ("Volume", "Box")):
             path = NINE / (kind.lower() + "9.c")

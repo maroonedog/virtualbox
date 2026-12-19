@@ -4198,7 +4198,15 @@ static SVGACBStatus vmsvgaR3CmdBufProcessCommands(PPDMDEVINS pDevIns, PVGASTATE 
         if (pSvgaR3State->idDXContextCurrent != idDXContext)
         {
             LogFlow(("DXCTX: buffer %d->%d\n", pSvgaR3State->idDXContextCurrent, idDXContext));
-            vmsvga3dDXSwitchContext(pThisCC, pSvgaR3State->idDXContextCurrent, idDXContext);
+            int const rcSwitch = vmsvga3dDXSwitchContext(pThisCC, pSvgaR3State->idDXContextCurrent, idDXContext);
+            if (RT_FAILURE(rcSwitch))
+            {
+                /* A partial switch may have unbound the old pipeline. Force a full rebind next time. */
+                LogRelMax(16, ("VMSVGA: DX context switch %u->%u failed: %Rrc\n",
+                               pSvgaR3State->idDXContextCurrent, idDXContext, rcSwitch));
+                pSvgaR3State->idDXContextCurrent = SVGA3D_INVALID_ID;
+                return SVGA_CB_STATUS_COMMAND_ERROR;
+            }
             pSvgaR3State->idDXContextCurrent = idDXContext;
         }
     }
@@ -5367,17 +5375,17 @@ static void vmsvgaR3FifoHandleExtCmd(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGAST
         case VMSVGA_FIFO_EXTCMD_SAVESTATE:
         {
             Log(("vmsvgaR3FifoLoop: VMSVGA_FIFO_EXTCMD_SAVESTATE.\n"));
-            PSSMHANDLE pSSM = (PSSMHANDLE)pThisCC->svga.pvFIFOExtCmdParam;
-            AssertLogRelMsgBreak(RT_VALID_PTR(pSSM), ("pSSM=%p\n", pSSM));
-            vmsvgaR3SaveExecFifo(pDevIns->pHlpR3, pThisCC, pSSM);
+            PVMSVGA_STATE_SAVE pSaveState = (PVMSVGA_STATE_SAVE)pThisCC->svga.pvFIFOExtCmdParam;
+            AssertLogRelMsgBreak(RT_VALID_PTR(pSaveState), ("pSaveState=%p\n", pSaveState));
+            pSaveState->rc = vmsvgaR3SaveExecFifo(pDevIns->pHlpR3, pThisCC, pSaveState->pSSM);
 # ifdef VBOX_WITH_VMSVGA3D
-            if (pThis->svga.f3DEnabled || pThis->svga.fVMSVGA2dGBO)
+            if (RT_SUCCESS(pSaveState->rc) && (pThis->svga.f3DEnabled || pThis->svga.fVMSVGA2dGBO))
             {
                 if (vmsvga3dIsLegacyBackend(pThisCC))
-                    vmsvga3dSaveExec(pDevIns, pThisCC, pSSM);
+                    pSaveState->rc = vmsvga3dSaveExec(pDevIns, pThisCC, pSaveState->pSSM);
 #  ifdef VMSVGA3D_DX
                 else
-                    vmsvga3dDXSaveExec(pDevIns, pThisCC, pSSM);
+                    pSaveState->rc = vmsvga3dDXSaveExec(pDevIns, pThisCC, pSaveState->pSSM);
 #  endif
             }
 # endif
@@ -6507,7 +6515,10 @@ static DECLCALLBACK(int) vmsvgaR3FifoLoop(PPDMDEVINS pDevIns, PPDMTHREAD pThread
                         break;
                     }
 
-                    vmsvgaR3Process3dCmd(pThis, pThisCC, SVGA3D_INVALID_ID, (SVGAFifo3dCmdId)enmCmdId, cbCmd, pu32Cmd);
+                    int const rcCmd = vmsvgaR3Process3dCmd(pThis, pThisCC, SVGA3D_INVALID_ID,
+                                                          (SVGAFifo3dCmdId)enmCmdId, cbCmd, pu32Cmd);
+                    if (RT_FAILURE(rcCmd))
+                        u32IrqStatus |= SVGA_IRQFLAG_ERROR;
                 }
                 else
 # endif // VBOX_WITH_VMSVGA3D
@@ -7505,7 +7516,8 @@ int vmsvgaR3LoadExec(PPDMDEVINS pDevIns, PSSMHANDLE pSSM, uint32_t uVersion, uin
 # ifdef VMSVGA3D_DX
             if (pThis->svga.f3DEnabled)
             {
-                pHlp->pfnSSMGetU32(pSSM, &pSVGAState->idDXContextCurrent);
+                rc = pHlp->pfnSSMGetU32(pSSM, &pSVGAState->idDXContextCurrent);
+                AssertRCReturn(rc, rc);
             }
 # endif
             /*
@@ -7709,19 +7721,16 @@ static int vmsvgaR3SaveExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATECC pThisCC, PSSMHAN
         /*
          * VGA_SAVEDSTATE_VERSION_VMSVGA_DX
          */
-        if (pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET)
+        PDMDISPLAYOUTPUTTARGETDESC const *pDesc = NULL;
+        if (pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET && pScreen->pScreenOutputTarget)
+            pDesc = &pScreen->pScreenOutputTarget->desc;
+        rc = pHlp->pfnSSMPutU32(pSSM, pDesc ? pDesc->cbOutputBuffer : 0);
+        AssertLogRelRCReturn(rc, rc);
+        if (pDesc && pDesc->cbOutputBuffer)
         {
-            if (pScreen->pScreenOutputTarget)
-            {
-                PDMDISPLAYOUTPUTTARGETDESC const *pDesc = &pScreen->pScreenOutputTarget->desc;
-                pHlp->pfnSSMPutU32(pSSM, pDesc->cbOutputBuffer);
-                pHlp->pfnSSMPutMem(pSSM, pDesc->pvOutputBuffer, pDesc->cbOutputBuffer);
-            }
-            else
-                pHlp->pfnSSMPutU32(pSSM, 0);
+            rc = pHlp->pfnSSMPutMem(pSSM, pDesc->pvOutputBuffer, pDesc->cbOutputBuffer);
+            AssertLogRelRCReturn(rc, rc);
         }
-        else
-            pHlp->pfnSSMPutU32(pSSM, 0);
     }
     return VINF_SUCCESS;
 }
@@ -7842,23 +7851,26 @@ int vmsvgaR3SaveExec(PPDMDEVINS pDevIns, PSSMHANDLE pSSM)
 # ifdef VMSVGA3D_DX
         if (pThis->svga.f3DEnabled)
         {
-            pHlp->pfnSSMPutU32(pSSM, pSVGAState->idDXContextCurrent);
+            rc = pHlp->pfnSSMPutU32(pSSM, pSVGAState->idDXContextCurrent);
+            AssertRCReturn(rc, rc);
         }
 # endif
 
         /*
          * Cursor MOB support.
          */
-        pHlp->pfnSSMPutU32(pSSM, pSVGAState->Cursor.mobId);
+        rc = pHlp->pfnSSMPutU32(pSSM, pSVGAState->Cursor.mobId);
+        AssertRCReturn(rc, rc);
     }
 
     /*
      * Must save some state (3D in particular) in the FIFO thread.
      */
-    rc = vmsvgaR3RunExtCmdOnFifoThread(pDevIns, pThis, pThisCC, VMSVGA_FIFO_EXTCMD_SAVESTATE, pSSM, RT_INDEFINITE_WAIT);
+    VMSVGA_STATE_SAVE SaveState = { pSSM, VERR_INVALID_STATE };
+    rc = vmsvgaR3RunExtCmdOnFifoThread(pDevIns, pThis, pThisCC, VMSVGA_FIFO_EXTCMD_SAVESTATE, &SaveState, RT_INDEFINITE_WAIT);
     AssertLogRelRCReturn(rc, rc);
 
-    return VINF_SUCCESS;
+    return SaveState.rc;
 }
 
 /**

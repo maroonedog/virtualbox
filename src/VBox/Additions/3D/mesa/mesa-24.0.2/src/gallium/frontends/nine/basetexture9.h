@@ -114,16 +114,20 @@ HRESULT
 NineBaseTexture9_UpdateSamplerView( struct NineBaseTexture9 *This,
                                     const int sRGB );
 
-static inline void
+static inline HRESULT
 NineBaseTexture9_Validate( struct NineBaseTexture9 *This )
 {
     DBG_FLAG(DBG_BASETEXTURE, "This=%p dirty=%i dirty_mip=%i lod=%u/%u\n",
              This, This->managed.dirty, This->dirty_mip, This->managed.lod, This->managed.lod_resident);
     if ((This->base.pool == D3DPOOL_MANAGED) &&
-        (This->managed.dirty || This->managed.lod != This->managed.lod_resident))
-        NineBaseTexture9_UploadSelf(This);
+        (This->managed.dirty || This->managed.lod != This->managed.lod_resident)) {
+        HRESULT hr = NineBaseTexture9_UploadSelf(This);
+        if (FAILED(hr))
+            return hr;
+    }
     if (This->dirty_mip)
         NineBaseTexture9_GenerateMipSubLevels(This);
+    return D3D_OK;
 }
 
 static inline struct pipe_sampler_view *

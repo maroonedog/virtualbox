@@ -2714,24 +2714,20 @@ CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_range_upload,
     context->pipe->buffer_subdata(context->pipe, res, usage, offset, size, data);
 }
 
-CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
-                               ARG_BIND_REF(struct NineUnknown, src_ref),
-                               ARG_BIND_RES(struct pipe_resource, res),
-                               ARG_VAL(unsigned, level),
-                               ARG_COPY_REF(struct pipe_box, dst_box),
-                               ARG_VAL(enum pipe_format, src_format),
-                               ARG_VAL(const void *, src),
-                               ARG_VAL(unsigned, src_stride),
-                               ARG_VAL(unsigned, src_layer_stride),
-                               ARG_COPY_REF(struct pipe_box, src_box))
+static bool
+upload_box(struct NineDevice9 *device, struct pipe_resource *res,
+           unsigned level, const struct pipe_box *dst_box,
+           enum pipe_format src_format, const void *src,
+           unsigned src_stride, unsigned src_layer_stride,
+           const struct pipe_box *src_box)
 {
     struct nine_context *context = &device->context;
     struct pipe_context *pipe = context->pipe;
     struct pipe_transfer *transfer = NULL;
     uint8_t *map;
 
-    /* Binding src_ref avoids release before upload */
-    (void)src_ref;
+    if (!res || !src)
+        return false;
 
     if (is_ATI1_ATI2(src_format)) {
         const unsigned bw = util_format_get_blockwidth(src_format);
@@ -2742,7 +2738,7 @@ CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
          * but we should avoid crashing.
          * Calling util_format_translate_3d would read out of bounds. */
         if (dst_box->width < bw || dst_box->height < bh)
-            return;
+            return true;
     }
 
     map = pipe->texture_map(pipe,
@@ -2750,12 +2746,12 @@ CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
                              level,
                              PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
                              dst_box, &transfer);
-    if (!map)
-        return;
+    if (!map || !transfer)
+        return false;
 
     /* Note: if formats are the sames, it will revert
      * to normal memcpy */
-    (void) util_format_translate_3d(res->format,
+    bool ok = util_format_translate_3d(res->format,
                                     map, transfer->stride,
                                     transfer->layer_stride,
                                     0, 0, 0,
@@ -2767,6 +2763,46 @@ CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
                                     dst_box->depth);
 
     pipe_texture_unmap(pipe, transfer);
+    return ok;
+}
+
+CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
+                               ARG_BIND_REF(struct NineUnknown, src_ref),
+                               ARG_BIND_RES(struct pipe_resource, res),
+                               ARG_VAL(unsigned, level),
+                               ARG_COPY_REF(struct pipe_box, dst_box),
+                               ARG_VAL(enum pipe_format, src_format),
+                               ARG_VAL(const void *, src),
+                               ARG_VAL(unsigned, src_stride),
+                               ARG_VAL(unsigned, src_layer_stride),
+                               ARG_COPY_REF(struct pipe_box, src_box))
+{
+    (void)src_ref;
+    (void)upload_box(device, res, level, dst_box, src_format, src,
+                     src_stride, src_layer_stride, src_box);
+}
+
+bool
+nine_context_managed_upload(struct NineDevice9 *device,
+                        unsigned *counter,
+                        struct NineUnknown *src_ref,
+                        struct pipe_resource *res,
+                        unsigned level,
+                        const struct pipe_box *dst_box,
+                        enum pipe_format src_format,
+                        const void *src, unsigned src_stride,
+                        unsigned src_layer_stride,
+                        const struct pipe_box *src_box)
+{
+    /* VBoxNine runs without CSMT. Report a failed upload before the
+     * frontend retires the dirty rectangle or issues a dependent draw. */
+    if (!device->csmt_active)
+        return upload_box(device, res, level, dst_box, src_format, src,
+                          src_stride, src_layer_stride, src_box);
+
+    nine_context_box_upload(device, counter, src_ref, res, level, dst_box,
+                            src_format, src, src_stride, src_layer_stride, src_box);
+    return true;
 }
 
 struct pipe_query *

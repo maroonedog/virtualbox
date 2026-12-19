@@ -41,6 +41,9 @@ struct NineSurface9
     struct pipe_box write_box;
     struct pipe_surface *surface[2]; /* created on-demand (linear, sRGB) */
     int lock_count;
+    unsigned poll_usage;
+    struct pipe_box poll_box;
+    int64_t poll_started, poll_last;
     uint8_t texture; /* rtype of container BaseTex or 0 */
 
     /* resource description */

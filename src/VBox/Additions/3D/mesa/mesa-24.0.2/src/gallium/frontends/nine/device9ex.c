@@ -178,6 +178,9 @@ NineDevice9Ex_CheckDeviceState( struct NineDevice9Ex *This,
     DBG("This=%p hDestinationWindow=%p\n",
         This, hDestinationWindow);
 
+    if (This->base.device_needs_reset)
+        return D3DERR_DEVICELOST;
+
     user_assert(!This->base.swapchains[0]->params.Windowed, D3D_OK);
 
     if (This->base.params.hFocusWindow == hDestinationWindow) {
@@ -287,13 +290,18 @@ NineDevice9Ex_ResetEx( struct NineDevice9Ex *This,
 
     DBG("This=%p pPresentationParameters=%p pFullscreenDisplayMode=%p\n", This, pPresentationParameters, pFullscreenDisplayMode);
 
+    user_assert(pPresentationParameters != NULL, D3DERR_INVALIDCALL);
+
     for (i = 0; i < This->base.nswapchains; ++i) {
         D3DDISPLAYMODEEX *mode = NULL;
         D3DPRESENT_PARAMETERS *params = &pPresentationParameters[i];
         if (pFullscreenDisplayMode) mode = &(pFullscreenDisplayMode[i]);
         hr = NineSwapChain9_Resize(This->base.swapchains[i], params, mode);
-        if (FAILED(hr))
-            break;
+        if (hr != D3D_OK) {
+            /* A failed resize may already have detached some buffers. */
+            This->base.device_needs_reset = true;
+            return hr;
+        }
     }
 
     MinZ = This->base.state.viewport.MinZ; /* These are preserved */
@@ -308,6 +316,7 @@ NineDevice9Ex_ResetEx( struct NineDevice9Ex *This,
         NineDevice9_SetDepthStencilSurface(
             &This->base, (IDirect3DSurface9 *)This->base.swapchains[0]->zsbuf);
 
+    This->base.device_needs_reset = false;
     return hr;
 }
 
@@ -315,32 +324,7 @@ HRESULT NINE_WINAPI
 NineDevice9Ex_Reset( struct NineDevice9Ex *This,
                      D3DPRESENT_PARAMETERS *pPresentationParameters )
 {
-    HRESULT hr = D3D_OK;
-    float MinZ, MaxZ;
-    unsigned i;
-
-    DBG("This=%p pPresentationParameters=%p\n", This, pPresentationParameters);
-
-    for (i = 0; i < This->base.nswapchains; ++i) {
-        D3DPRESENT_PARAMETERS *params = &pPresentationParameters[i];
-        hr = NineSwapChain9_Resize(This->base.swapchains[i], params, NULL);
-        if (FAILED(hr))
-            break;
-    }
-
-    MinZ = This->base.state.viewport.MinZ; /* These are preserved */
-    MaxZ = This->base.state.viewport.MaxZ;
-    NineDevice9_SetRenderTarget(
-        (struct NineDevice9 *)This, 0, (IDirect3DSurface9 *)This->base.swapchains[0]->buffers[0]);
-    This->base.state.viewport.MinZ = MinZ;
-    This->base.state.viewport.MaxZ = MaxZ;
-    nine_context_set_viewport(&This->base, &This->base.state.viewport);
-
-    if (This->base.nswapchains && This->base.swapchains[0]->params.EnableAutoDepthStencil)
-        NineDevice9_SetDepthStencilSurface(
-            &This->base, (IDirect3DSurface9 *)This->base.swapchains[0]->zsbuf);
-
-    return hr;
+    return NineDevice9Ex_ResetEx(This, pPresentationParameters, NULL);
 }
 
 HRESULT NINE_WINAPI

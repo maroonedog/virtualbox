@@ -34,6 +34,7 @@
 #include "pipe/p_defines.h"
 #include "util/format/u_formats.h"
 #include "util/u_box.h"
+#include "util/os_time.h"
 #include "util/u_inlines.h"
 
 #define DBG_CHANNEL (DBG_INDEXBUFFER|DBG_VERTEXBUFFER)
@@ -53,6 +54,7 @@ NineBuffer9_ctor( struct NineBuffer9 *This,
 
     user_assert(Pool != D3DPOOL_SCRATCH, D3DERR_INVALIDCALL);
 
+    This->nooverwrite_fence = NULL;
     This->maps = MALLOC(sizeof(struct NineTransfer));
     if (!This->maps)
         return E_OUTOFMEMORY;
@@ -185,6 +187,10 @@ NineBuffer9_dtor( struct NineBuffer9 *This )
 {
     DBG("This=%p\n", This);
 
+    if (This->nooverwrite_fence) {
+        struct pipe_screen *screen = NineDevice9_GetScreen(This->base.base.device);
+        screen->fence_reference(screen, &This->nooverwrite_fence, NULL);
+    }
     if (This->maps) {
         while (This->nlocks) {
             NineBuffer9_Unlock(This);
@@ -451,14 +457,26 @@ NineBuffer9_Lock( struct NineBuffer9 *This,
     if (This->need_sync_if_nooverwrite && !(Flags & D3DLOCK_DISCARD) &&
         (Flags & D3DLOCK_NOOVERWRITE)) {
         struct pipe_screen *screen = NineDevice9_GetScreen(device);
-        struct pipe_fence_handle *fence = NULL;
-
-        pipe = NineDevice9_GetPipe(device);
-        pipe->flush(pipe, &fence, 0);
-        (void) screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
-        screen->fence_reference(screen, &fence, NULL);
+        const bool poll = (Flags & D3DLOCK_DONOTWAIT) != 0;
+        /* Poll the same submission on retry. Never map UNSYNCHRONIZED
+         * until the previous upload has actually completed. */
+        if (!This->nooverwrite_fence) {
+            pipe = NineDevice9_GetPipe(device);
+            This->nooverwrite_start = os_time_get_nano();
+            pipe->flush(pipe, &This->nooverwrite_fence, 0);
+            if (!This->nooverwrite_fence)
+                return D3DERR_DRIVERINTERNALERROR;
+        }
+        const int64_t elapsed = os_time_get_nano() - This->nooverwrite_start;
+        const int64_t remaining = INT64_C(5000000000) - elapsed;
+        if (!screen->fence_finish(screen, NULL, This->nooverwrite_fence,
+                                  poll || remaining <= 0 ? 0 : (uint64_t)remaining))
+            return poll && remaining > 0 ? D3DERR_WASSTILLDRAWING : D3DERR_DRIVERINTERNALERROR;
     }
-    This->need_sync_if_nooverwrite = !(Flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE));
+    if (This->nooverwrite_fence) {
+        struct pipe_screen *screen = NineDevice9_GetScreen(device);
+        screen->fence_reference(screen, &This->nooverwrite_fence, NULL);
+    }
 
     /* When csmt is active, we want to avoid stalls as much as possible,
      * and thus we want to create a new resource on discard and map it
@@ -497,6 +515,7 @@ NineBuffer9_Lock( struct NineBuffer9 *This,
         return D3DERR_INVALIDCALL;
     }
 
+    This->need_sync_if_nooverwrite = !(Flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE));
     DBG("returning pointer %p\n", data);
     This->nmaps++;
     This->nlocks++;

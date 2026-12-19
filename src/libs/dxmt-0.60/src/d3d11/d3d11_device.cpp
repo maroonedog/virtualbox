@@ -1137,38 +1137,65 @@ public:
     scheduler_.submit(pWork);
   }
 
+  // Never expose a partly constructed pipeline through the D3D11 ABI.
+  template <typename Pipeline, typename Create>
+  static HRESULT TryCreatePipeline(Pipeline **out, Create &&create) {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    try {
+      create();
+      return *out ? S_OK : E_FAIL;
+    } catch (const std::bad_alloc &) {
+      return E_OUTOFMEMORY;
+    } catch (...) {
+      return E_FAIL;
+    }
+  }
+
   HRESULT
   CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
                          IMTLCompiledGraphicsPipeline **ppPipeline) override {
-    pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline);
-    return S_OK;
+    return TryCreatePipeline(ppPipeline, [&] {
+      pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline);
+    });
   };
 
   HRESULT
   CreateComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
                         IMTLCompiledComputePipeline **ppPipeline) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_cs_);
-
-    auto [it, inserted] = pipelines_cs_.try_emplace(pDesc->ComputeShader);
-    if (inserted)
-      it->second = dxmt::CreateComputePipeline(this, pDesc->ComputeShader);
-    *ppPipeline = it->second.ref();
-    return S_OK;
+    return TryCreatePipeline(ppPipeline, [&] {
+      std::lock_guard<dxmt::mutex> lock(mutex_cs_);
+      auto [it, inserted] = pipelines_cs_.try_emplace(pDesc->ComputeShader);
+      if (inserted) {
+        try {
+          it->second = dxmt::CreateComputePipeline(this, pDesc->ComputeShader);
+          if (!it->second)
+            throw std::bad_alloc();
+        } catch (...) {
+          pipelines_cs_.erase(it);
+          throw;
+        }
+      }
+      *ppPipeline = it->second.ref();
+    });
   };
 
   HRESULT
   CreateTessellationPipeline(
       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
       IMTLCompiledTessellationPipeline **ppPipeline) override {
-    pipeline_cache_->GetTessellationPipeline(pDesc, ppPipeline);
-    return S_OK;
+    return TryCreatePipeline(ppPipeline, [&] {
+      pipeline_cache_->GetTessellationPipeline(pDesc, ppPipeline);
+    });
   };
 
   virtual HRESULT
   CreateGeometryPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
                          IMTLCompiledGeometryPipeline **ppPipeline) override {
-    pipeline_cache_->GetGeometryPipeline(pDesc, ppPipeline);
-    return S_OK;
+    return TryCreatePipeline(ppPipeline, [&] {
+      pipeline_cache_->GetGeometryPipeline(pDesc, ppPipeline);
+    });
   };
 
   Device &GetDXMTDevice() override { return device_; };
@@ -1273,7 +1300,7 @@ public:
 #ifdef DXMT_NATIVE
     // FinalRelase runs off the queue workers. Retire submitted chunks before
     // destroying any state referenced by their command lists.
-    cmd_queue_.WaitCPUFence(cmd_queue_.CurrentSeqId() - 1);
+    cmd_queue_.DrainSubmitted(cmd_queue_.CurrentSeqId() - 1);
     // Drop unsubmitted commands before their shader cache is destroyed.
     cmd_queue_.CurrentChunk()->reset();
 #endif

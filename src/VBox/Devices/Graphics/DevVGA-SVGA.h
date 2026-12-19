@@ -249,6 +249,13 @@ struct {
 typedef struct
 {
     PSSMHANDLE      pSSM;
+    int             rc; /**< Save result from the FIFO thread. */
+} VMSVGA_STATE_SAVE;
+typedef VMSVGA_STATE_SAVE *PVMSVGA_STATE_SAVE;
+
+typedef struct
+{
+    PSSMHANDLE      pSSM;
     uint32_t        uVersion;
     uint32_t        uPass;
     int             rc; /**< Restore result from the FIFO thread. */

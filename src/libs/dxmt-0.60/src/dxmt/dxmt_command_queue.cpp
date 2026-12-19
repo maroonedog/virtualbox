@@ -96,7 +96,14 @@ CommandQueue::CommitCurrentChunk() {
   // Reserve the chunk before publishing it. Even a very short command
   // buffer must not finish and decrement an unaccounted chunk.
   auto t0 = clock::now();
-  chunk_ongoing.wait(kCommandChunkCount - 1, std::memory_order_acquire);
+  if (!monitor_.wait([&] {
+        return chunk_ongoing.load(std::memory_order_acquire) < kCommandChunkCount - 1;
+      })) {
+    // This slot was never published. Do not move either sequence or
+    // advertise a completion for commands still owned by Metal.
+    chunk.reset();
+    return;
+  }
   chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
   ready_for_encode.fetch_add(1, std::memory_order_release);
   ready_for_encode.notify_one();
@@ -157,13 +164,13 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
       cmdbuf.commit();
     } catch (const std::exception &error) {
       chunk.attached_cmdbuf = nullptr;
-      encoding_failed_.store(true, std::memory_order_release);
+      FailRecording();
       std::fprintf(stderr, "DXMT: command encoding failed: %s\n", error.what());
     }
   }
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
-  ready_for_commit.notify_one();
+  ready_for_commit.notify_all();
 }
 
 uint32_t
@@ -202,8 +209,8 @@ CommandQueue::WaitForFinishThread() {
     auto pool = WMT::MakeAutoreleasePool();
     const auto status = chunk.attached_cmdbuf ? chunk.attached_cmdbuf.status() : WMTCommandBufferStatusNotEnqueued;
     const bool succeeded = status == WMTCommandBufferStatusCompleted;
-    if (!succeeded)
-      failed_event_seq_id.store(chunk.chunk_event_id, std::memory_order_release);
+    if (!events_.retire(chunk.chunk_event_id, succeeded))
+      FailRecording();
     if (chunk.visibility_readback)
       chunk.visibility_readback->complete(succeeded);
     if (status == WMTCommandBufferStatusError) {
@@ -223,7 +230,7 @@ CommandQueue::WaitForFinishThread() {
     chunk.reset();
     cpu_coherent.signal(internal_seq);
     chunk_ongoing.fetch_sub(1, std::memory_order_release);
-    chunk_ongoing.notify_one();
+    monitor_.notify();
 
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);

@@ -2,6 +2,7 @@
 #include "com/com_guid.hpp"
 #include "d3d11_device_child.hpp"
 #include "dxmt_occlusion_query.hpp"
+#include "dxmt_submission.hpp"
 #include "log/log.hpp"
 #include "../d3d10/d3d10_query.hpp"
 
@@ -122,7 +123,7 @@ constexpr size_t kEventStallThreshold = 64;
 
 struct MTLD3D11EventQuery : public ID3D11Query {
   virtual void Issue(uint64_t current_seq_id) = 0;
-  virtual EventState CheckEventState(uint64_t coherent_seq_id, uint64_t failed_through) = 0;
+  virtual EventState CheckEventState(const SubmissionEvents &events) = 0;
 };
 
 template <typename DataType>
@@ -140,17 +141,18 @@ public:
     stall_counter = 0;
   }
 
-  EventState CheckEventState(uint64_t coherent_seq_id, uint64_t failed_through) override {
+  EventState CheckEventState(const SubmissionEvents &events) override {
     if (failed_)
       return EventState::Failed;
-    if (state == QueryState::Signaled || should_be_signaled_at <= coherent_seq_id) {
+    if (state == QueryState::Signaled)
+      return EventState::Signaled;
+    const auto result = events.check(should_be_signaled_at);
+    if (result == SubmissionEvents::Result::Completed) {
       state = QueryState::Signaled;
       stall_counter = 0;
       return EventState::Signaled;
     }
-    // The finish worker retired a failed chunk without reaching this
-    // event. More Flush calls cannot make it signal.
-    if (should_be_signaled_at <= failed_through) {
+    if (result == SubmissionEvents::Result::Failed) {
       failed_ = true;
       return EventState::Failed;
     }

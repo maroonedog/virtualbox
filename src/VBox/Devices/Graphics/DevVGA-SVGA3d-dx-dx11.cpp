@@ -4157,9 +4157,25 @@ static uint32_t dxCollectCompletedRects(VMSVGAHWSCREEN const *p, SVGASignedRect 
 }
 
 
+/* Preserve every dirty rectangle. On DXMT even a static screen gets one
+ * automatic retry if an event or map fails, unless the device was lost. */
+static void dxRetryScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevice)
+{
+    VMSVGAHWSCREEN *p = pScreen->pHwScreen;
+    dxRequeueScreenUpdates(p);
 #ifdef VBOX_WITH_DXMT
-/* Keep dirty rectangles across a stalled event or staging map. Issue at most
- * one automatic retry per batch, even if no new draws arrive. */
+    if (!p->fReadbackRetried && p->cUpdates && SUCCEEDED(pDXDevice->pDevice->GetDeviceRemovedReason()))
+    {
+        p->fReadbackRetried = true;
+        dxStartScreenReadback(pScreen, pDXDevice);
+        p->fReadingBack = true;
+    }
+#else
+    RT_NOREF(pDXDevice);
+#endif
+}
+
+#ifdef VBOX_WITH_DXMT
 static bool dxReadbackTimedOut(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevice)
 {
     VMSVGAHWSCREEN *p = pScreen->pHwScreen;
@@ -4167,13 +4183,7 @@ static bool dxReadbackTimedOut(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevice)
         return false;
 
     LogRelMax(16, ("VMSVGA: screen readback timed out (retry=%RTbool)\n", p->fReadbackRetried));
-    dxRequeueScreenUpdates(p);
-    if (!p->fReadbackRetried && p->cUpdates && SUCCEEDED(pDXDevice->pDevice->GetDeviceRemovedReason()))
-    {
-        p->fReadbackRetried = true;
-        dxStartScreenReadback(pScreen, pDXDevice);
-        p->fReadingBack = true;
-    }
+    dxRetryScreenReadback(pScreen, pDXDevice);
     return true;
 }
 #endif
@@ -4195,10 +4205,9 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
                                                           D3D11_ASYNC_GETDATA_DONOTFLUSH);
         if (FAILED(hr))
         {
-            /* Never publish stale staging data. Retry all dirty rectangles on
-               the next screen update, without polling a failed event forever. */
+            /* Never publish stale staging data or poll a failed event forever. */
             LogRelMax(16, ("VMSVGA: screen readback query failed: %#x\n", (unsigned)hr));
-            dxRequeueScreenUpdates(p);
+            dxRetryScreenReadback(pScreen, pDXDevice);
             return;
         }
 #ifdef VBOX_WITH_DXMT
@@ -4232,7 +4241,7 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
                         LogRelMax(16, ("VMSVGA: screen copy failed: %Rrc\n", rc));
                         if (pOutputTarget == pScreen->pScreenOutputTarget)
                         {
-                            dxRequeueScreenUpdates(p);
+                            dxRetryScreenReadback(pScreen, pDXDevice);
                             return;
                         }
                     }
@@ -4708,6 +4717,8 @@ static DECLCALLBACK(int) vmsvga3dBackUploadTexture2D(PVGASTATECC pThisCC, SVGA3d
     UINT const iSubresource = D3D11CalcSubresource(pImage->mipmap, pImage->face, pSurface->cLevels);
     pDevice->pImmediateContext->UpdateSubresource(pSurface->pBackendSurface->u.pResource, iSubresource, &dst,
                                                  (uint8_t const *)pBuffer->pvData + offBuffer, cbPitch, 0);
+    if (FAILED(pDevice->pDevice->GetDeviceRemovedReason()))
+        return VERR_NOT_AVAILABLE;
     return VINF_SUCCESS;
 }
 #endif

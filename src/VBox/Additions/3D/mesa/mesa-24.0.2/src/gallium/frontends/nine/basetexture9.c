@@ -263,7 +263,9 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
             if (tex->dirty_rect.width) {
                 for (l = min_level_dirty; l < This->level_count; ++l) {
                     u_box_minify_2d(&box, &tex->dirty_rect, l);
-                    NineSurface9_UploadSelf(tex->surfaces[l], &box);
+                    hr = NineSurface9_UploadSelf(tex->surfaces[l], &box);
+                    if (FAILED(hr))
+                        goto upload_failed;
                 }
                 memset(&tex->dirty_rect, 0, sizeof(tex->dirty_rect));
                 tex->dirty_rect.depth = 1;
@@ -284,7 +286,9 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
                 if (tex->dirty_rect[z].width) {
                     for (l = min_level_dirty; l < This->level_count; ++l) {
                         u_box_minify_2d(&box, &tex->dirty_rect[z], l);
-                        NineSurface9_UploadSelf(tex->surfaces[l * 6 + z], &box);
+                        hr = NineSurface9_UploadSelf(tex->surfaces[l * 6 + z], &box);
+                        if (FAILED(hr))
+                            goto upload_failed;
                     }
                     memset(&tex->dirty_rect[z], 0, sizeof(tex->dirty_rect[z]));
                     tex->dirty_rect[z].depth = 1;
@@ -302,7 +306,9 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
             if (tex->dirty_box.width) {
                 for (l = min_level_dirty; l < This->level_count; ++l) {
                     u_box_minify_3d(&box, &tex->dirty_box, l);
-                    NineVolume9_UploadSelf(tex->volumes[l], &box);
+                    hr = NineVolume9_UploadSelf(tex->volumes[l], &box);
+                    if (FAILED(hr))
+                        goto upload_failed;
                 }
                 memset(&tex->dirty_box, 0, sizeof(tex->dirty_box));
             }
@@ -323,7 +329,9 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
             for (l = This->managed.lod; l < This->managed.lod_resident; ++l) {
                 box.width = u_minify(This->base.info.width0, l);
                 box.height = u_minify(This->base.info.height0, l);
-                NineSurface9_UploadSelf(tex->surfaces[l], &box);
+                hr = NineSurface9_UploadSelf(tex->surfaces[l], &box);
+                if (FAILED(hr))
+                    goto upload_failed;
             }
         } else
         if (This->base.type == D3DRTYPE_CUBETEXTURE) {
@@ -336,8 +344,11 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
             for (l = This->managed.lod; l < This->managed.lod_resident; ++l) {
                 box.width = u_minify(This->base.info.width0, l);
                 box.height = u_minify(This->base.info.height0, l);
-                for (z = 0; z < 6; ++z)
-                    NineSurface9_UploadSelf(tex->surfaces[l * 6 + z], &box);
+                for (z = 0; z < 6; ++z) {
+                    hr = NineSurface9_UploadSelf(tex->surfaces[l * 6 + z], &box);
+                    if (FAILED(hr))
+                        goto upload_failed;
+                }
             }
         } else
         if (This->base.type == D3DRTYPE_VOLUMETEXTURE) {
@@ -349,7 +360,9 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
                 box.width = u_minify(This->base.info.width0, l);
                 box.height = u_minify(This->base.info.height0, l);
                 box.depth = u_minify(This->base.info.depth0, l);
-                NineVolume9_UploadSelf(tex->volumes[l], &box);
+                hr = NineVolume9_UploadSelf(tex->volumes[l], &box);
+                if (FAILED(hr))
+                    goto upload_failed;
             }
         } else {
             assert(!"invalid texture type");
@@ -373,6 +386,15 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
 
     DBG("DONE, generate mip maps = %i\n", This->dirty_mip);
     return D3D_OK;
+
+upload_failed:
+    /* A partial LOD change may already have replaced the old resource.
+     * Retry every level in that case, even if an earlier face succeeded. */
+    if (update_lod)
+        This->managed.lod_resident = -1;
+    This->managed.dirty = true;
+    BASETEX_REGISTER_UPDATE(This);
+    return hr;
 }
 
 void NINE_WINAPI
@@ -386,8 +408,8 @@ NineBaseTexture9_GenerateMipSubLevels( struct NineBaseTexture9 *This )
                                                        : PIPE_TEX_FILTER_LINEAR;
     DBG("This=%p\n", This);
 
-    if (This->base.pool == D3DPOOL_MANAGED)
-        NineBaseTexture9_UploadSelf(This);
+    if (This->base.pool == D3DPOOL_MANAGED && FAILED(NineBaseTexture9_UploadSelf(This)))
+        return;
     if (!This->dirty_mip)
         return;
     if (This->managed.lod) {

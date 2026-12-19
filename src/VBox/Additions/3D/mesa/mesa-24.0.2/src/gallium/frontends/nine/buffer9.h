@@ -60,6 +60,8 @@ struct NineBuffer9
      * for this buffer. Allows some optimization. */
     bool discard_nooverwrite_only;
     bool need_sync_if_nooverwrite;
+    struct pipe_fence_handle *nooverwrite_fence;
+    int64_t nooverwrite_start;
     struct nine_subbuffer *buf;
 
     /* Specific to managed buffers */

@@ -9,6 +9,7 @@
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_statistics.hpp"
+#include "dxmt_submission.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_cpu_fence.hpp"
@@ -22,7 +23,7 @@ namespace dxmt {
 
 template <typename T> class moveonly_list {
 public:
-  moveonly_list(T *storage, size_t size) : storage(storage), size_(size) {
+  moveonly_list(T *storage, size_t size) : storage(storage), size_(storage ? size : 0) {
     for (unsigned i = 0; i < size_; i++) {
       new (storage + i) T();
     }
@@ -81,7 +82,8 @@ public:
   template <CommandWithContext<ArgumentEncodingContext> F>
   void
   emitcc(F &&func) {
-    list_enc.emit(std::forward<F>(func), allocate_cpu_heap(list_enc.calculateCommandSize<F>(), 16));
+    if (auto *storage = allocate_cpu_heap(list_enc.calculateCommandSize<F>(), 16))
+      list_enc.emit(std::forward<F>(func), storage);
   }
 
   void
@@ -141,11 +143,11 @@ private:
   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
   std::atomic_uint64_t ready_for_commit = 1;
   std::atomic_uint64_t chunk_ongoing = 0;
-  std::atomic_uint64_t failed_event_seq_id = 0;
+  SubmissionEvents events_;
+  SubmissionMonitor monitor_;
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped{false};
-  std::atomic_bool encoding_failed_{false};
 
   std::array<CommandChunk, kCommandChunkCount> chunks;
   uint64_t encoder_seq = 1;
@@ -208,19 +210,11 @@ public:
   };
 
 
-  bool EncodingFailed() const {
-    return encoding_failed_.load(std::memory_order_acquire);
-  }
+  bool EncodingFailed() const { return monitor_.failed(); }
 
-  uint64_t
-  FailedEventSeqId() const {
-    return failed_event_seq_id.load(std::memory_order_acquire);
-  }
+  void FailRecording() { monitor_.fail(); }
 
-  uint64_t
-  SignaledEventSeqId() {
-    return event.signaledValue();
-  };
+  const SubmissionEvents &Events() const { return events_; }
 
   /**
   This is not thread-safe!
@@ -245,7 +239,8 @@ public:
     // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
     if (likely(frame_count > max_latency_)) {
       auto t0 = clock::now();
-      frame_latency_fence_.wait(frame_count - max_latency_);
+      const auto target = frame_count - max_latency_;
+      monitor_.wait([&] { return frame_latency_fence_.signaledValue() >= target; });
       auto t1 = clock::now();
       statistics.at(frame_count).present_lantency_interval += (t1 - t0);
     }
@@ -258,6 +253,25 @@ public:
 
   void
   WaitCPUFence(uint64_t seq) {
+    monitor_.wait([&] { return cpu_coherent.signaledValue() >= seq; });
+  }
+
+  void WaitForIdle(uint64_t seq) {
+    WaitCPUFence(seq);
+    if (EncodingFailed()) {
+      // Swapchain callbacks capture their owner. Let the encoder drop
+      // pending callbacks before release, without waiting on a hung GPU.
+      auto next = ready_for_commit.load(std::memory_order_acquire);
+      while (next <= seq) {
+        ready_for_commit.wait(next, std::memory_order_acquire);
+        next = ready_for_commit.load(std::memory_order_acquire);
+      }
+    }
+  }
+
+  // Lifetime barrier only. Never turn a timed-out map or submit into
+  // permission to release objects still referenced by queue workers.
+  void DrainSubmitted(uint64_t seq) {
     cpu_coherent.wait(seq);
   };
 
@@ -287,9 +301,16 @@ public:
 
   void *
   AllocateCommandData(size_t size, size_t alignment) {
-    auto [block, offset] =
-        cpu_command_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
-    return ptr_add(block.ptr, offset);
+    if (EncodingFailed())
+      return nullptr;
+    try {
+      auto [block, offset] =
+          cpu_command_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
+      return ptr_add(block.ptr, offset);
+    } catch (const std::bad_alloc &) {
+      FailRecording();
+      return nullptr;
+    }
   }
 
   void Retain(uint64_t seq, Allocation *allocation);

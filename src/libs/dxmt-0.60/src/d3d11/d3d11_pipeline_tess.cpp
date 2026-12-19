@@ -102,9 +102,14 @@ public:
         (uint64_t)pDesc->InputLayout, pDesc->HullShader, pDesc->IndexBufferFormat});
     auto [it, inserted] = meshes.try_emplace(vertex.ptr());
     if (inserted) {
-      auto hull = pDesc->HullShader->get_shader(ShaderVariantTessellationHull{pDesc->VertexShader});
-      it->second = new TessellationMeshTask(pDevice, std::move(vertex), std::move(hull));
-      it->second->SubmitWork();
+      try {
+        auto hull = pDesc->HullShader->get_shader(ShaderVariantTessellationHull{pDesc->VertexShader});
+        it->second = new TessellationMeshTask(pDevice, std::move(vertex), std::move(hull));
+        it->second->SubmitWork();
+      } catch (...) {
+        meshes.erase(it);
+        throw;
+      }
     }
     mesh_ = it->second;
     DomainShader =

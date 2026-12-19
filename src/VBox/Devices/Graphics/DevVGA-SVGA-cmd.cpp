@@ -7927,7 +7927,16 @@ int vmsvgaR3Process3dCmd(PVGASTATE pThis, PVGASTATECC pThisCC, uint32_t idDXCont
     }
 
     if (RT_FAILURE(rcParse))
+    {
         LogRelMax(16, ("VMSVGA: command %d: %Rrc\n", enmCmdId, rcParse));
+#ifdef VBOX_WITH_DXMT
+        /* A failed direct upload cannot be replayed as a successful copy. */
+        if (   rcParse == VERR_NOT_AVAILABLE
+            && (   enmCmdId == SVGA_3D_CMD_DX_TRANSFER_FROM_BUFFER
+                || enmCmdId == SVGA_3D_CMD_DX_PRED_TRANSFER_FROM_BUFFER))
+            return rcParse;
+#endif
+    }
     return VINF_SUCCESS;
 }
 # undef VMSVGAFIFO_CHECK_3D_CMD_MIN_SIZE_BREAK

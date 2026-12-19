@@ -216,6 +216,7 @@ svga_resource_get_handle(struct pipe_screen *screen,
    svga_texture(texture)->key.cachable = 0;
 #ifdef VBOX_WITH_MESA3D_NINE_SVGA
    svga_texture(texture)->exported = true;
+   svga_texture(texture)->readback_retry = false;
 #endif
 
    stride = util_format_get_nblocksx(texture->format, texture->width0) *
@@ -235,6 +236,29 @@ svga_can_reuse_readback(const struct svga_texture *tex)
    return tex->b.target == PIPE_TEXTURE_2D && tex->b.last_level == 0 &&
           tex->b.usage == PIPE_USAGE_DYNAMIC && tex->b.nr_samples <= 1 &&
           tex->b.bind == PIPE_BIND_SAMPLER_VIEW && !tex->imported && !tex->exported;
+}
+
+/* A DONOTWAIT retry belongs to one map request. For shared storage the
+ * caller must retain ownership until that request completes. Never turn
+ * this into a cache of completed reads for another use of the surface. */
+static bool
+svga_same_readback(const struct svga_texture *tex,
+                   const struct svga_context *svga,
+                   unsigned level, unsigned usage, const struct pipe_box *box)
+{
+   /* A flush can hand shared storage to another context. Also expire
+    * abandoned polls even if the next lock has identical parameters. */
+   if ((tex->imported || tex->exported) &&
+       (tex->readback_flush != svga->hud.num_flushes ||
+        os_time_get_nano() - tex->readback_started >= INT64_C(5000000000)))
+      return false;
+   const struct pipe_box *prev = &tex->readback_box;
+   return tex->readback_context == (uintptr_t)svga &&
+          tex->readback_cid == svga->swc->cid &&
+          tex->readback_level == level && tex->readback_usage == usage &&
+          prev->x == box->x && prev->y == box->y && prev->z == box->z &&
+          prev->width == box->width && prev->height == box->height &&
+          prev->depth == box->depth;
 }
 
 static bool
@@ -284,6 +308,11 @@ need_tex_readback(struct svga_transfer *st)
 
    if ((st->base.usage & PIPE_MAP_WRITE) &&
        ((st->base.usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) == 0)) {
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+      struct svga_texture *tex = svga_texture(st->base.resource);
+      if (tex->imported || tex->exported)
+         return true;
+#endif
       return svga_was_texture_rendered_to(svga_texture(st->base.resource));
    }
 
@@ -395,8 +424,9 @@ svga_texture_transfer_map_direct(struct svga_context *svga,
     * Do not reissue it or access guest storage while it is pending. */
    if (!svga_texture_readback_ready(tex, usage))
       return NULL;
-   /* External writers cannot invalidate our local retry marker. */
-   const bool completed_retry = tex->readback_retry && !tex->imported && !tex->exported;
+   /* Consume only the matching completed submission, exactly once. */
+   const bool completed_retry = tex->readback_retry &&
+      svga_same_readback(tex, svga, level, usage, &transfer->box);
    tex->readback_retry = false;
    if (completed_retry)
       svga_clear_texture_rendered_to(tex);
@@ -422,6 +452,17 @@ svga_texture_transfer_map_direct(struct svga_context *svga,
                /* Keep the fence across DONOTWAIT retries. A new GPU write
                 * cancels reuse without dropping the outstanding fence. */
                tex->readback_retry = tex->readback_fence && (usage & PIPE_MAP_DONTBLOCK);
+               if (tex->readback_retry) {
+                  tex->readback_context = (uintptr_t)svga;
+                  tex->readback_cid = svga->swc->cid;
+                  tex->readback_level = level;
+                  tex->readback_usage = usage;
+                  tex->readback_box = transfer->box;
+                  if (tex->imported || tex->exported) {
+                     tex->readback_flush = svga->hud.num_flushes;
+                     tex->readback_started = os_time_get_nano();
+                  }
+               }
                return NULL;
             }
          }
@@ -582,6 +623,12 @@ svga_texture_transfer_map(struct pipe_context *pipe,
 
    SVGA_STATS_TIME_PUSH(sws, SVGA_STATS_TIME_TEXTRANSFERMAP);
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+   /* Cancel before choosing an upload or direct map. The old fence still
+    * protects its storage even when this is no longer the same request. */
+   if (tex->readback_retry && !svga_same_readback(tex, svga, level, usage, box))
+      tex->readback_retry = false;
+#endif
    if (!surf)
       goto done;
 

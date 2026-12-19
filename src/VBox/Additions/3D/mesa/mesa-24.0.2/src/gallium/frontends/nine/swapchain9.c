@@ -112,6 +112,7 @@ D3DWindowBuffer_create(struct NineSwapChain9 *This,
                                            for_frontbuffer_reading ?
                                                PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE :
                                                PIPE_HANDLE_USAGE_EXPLICIT_FLUSH)) {
+        nine_context_get_pipe_release(This->base.device);
         ERR("Failed to get handle for resource\n");
         return NULL;
     }
@@ -261,6 +262,8 @@ NineSwapChain9_Resize( struct NineSwapChain9 *This,
         *(This->mode) = *mode;
     } else if (mode) {
         This->mode = malloc(sizeof(D3DDISPLAYMODEEX));
+        if (!This->mode)
+            return E_OUTOFMEMORY;
         memcpy(This->mode, mode, sizeof(D3DDISPLAYMODEEX));
     } else {
         free(This->mode);
@@ -343,16 +346,19 @@ NineSwapChain9_Resize( struct NineSwapChain9 *This,
         This->enable_threadpool = false;
 
     for (i = 0; i < oldBufferCount; i++) {
-        D3DWindowBuffer_release(This, This->present_handles[i]);
+        if (This->present_handles[i])
+            D3DWindowBuffer_release(This, This->present_handles[i]);
         This->present_handles[i] = NULL;
         if (This->present_buffers[i])
             pipe_resource_reference(&(This->present_buffers[i]), NULL);
     }
 
     if (newBufferCount != oldBufferCount) {
-        for (i = newBufferCount; i < oldBufferCount;
-             ++i)
-            NineUnknown_Detach(NineUnknown(This->buffers[i]));
+        for (i = newBufferCount; i < oldBufferCount; ++i) {
+            if (This->buffers[i])
+                NineUnknown_Detach(NineUnknown(This->buffers[i]));
+            This->buffers[i] = NULL;
+        }
 
         for (i = oldBufferCount; i < newBufferCount; ++i) {
             This->buffers[i] = NULL;
@@ -391,7 +397,7 @@ NineSwapChain9_Resize( struct NineSwapChain9 *This,
             desc.Usage = D3DUSAGE_RENDERTARGET;
             hr = NineSurface9_new(pDevice, NineUnknown(This), resource, NULL, 0,
                                   0, 0, &desc, &This->buffers[i]);
-            if (has_present_buffers)
+            if (has_present_buffers || FAILED(hr))
                 pipe_resource_reference(&resource, NULL);
             if (FAILED(hr)) {
                 DBG("Failed to create RT surface.\n");
@@ -409,11 +415,14 @@ NineSwapChain9_Resize( struct NineSwapChain9 *This,
             if (pParams->SwapEffect != D3DSWAPEFFECT_DISCARD)
                 tmplt.bind |= PIPE_BIND_RENDER_TARGET;
             resource = nine_resource_create_with_retry(pDevice, This->screen, &tmplt);
+            if (!resource)
+                return D3DERR_OUTOFVIDEOMEMORY;
             pipe_resource_reference(&(This->present_buffers[i]), resource);
         }
         This->present_handles[i] = D3DWindowBuffer_create(This, resource, depth, false);
         pipe_resource_reference(&resource, NULL);
         if (!This->present_handles[i]) {
+            pipe_resource_reference(&This->present_buffers[i], NULL);
             return D3DERR_DRIVERINTERNALERROR;
         }
     }
@@ -973,20 +982,19 @@ NineSwapChain9_Present( struct NineSwapChain9 *This,
         This, pSourceRect, pDestRect, hDestWindowOverride,
         pDirtyRegion,dwFlags);
 
+    /* Both Reset and ResetEx can leave a partially rebuilt swap chain. */
+    if (This->base.device->device_needs_reset)
+        return D3DERR_DEVICELOST;
+
     if (This->base.device->ex) {
         if (NineSwapChain9_GetOccluded(This)) {
             DBG("Present is occluded. Returning S_PRESENT_OCCLUDED.\n");
             return S_PRESENT_OCCLUDED;
         }
-    } else {
-        if (NineSwapChain9_GetOccluded(This) ||
-            NineSwapChain9_ResolutionMismatch(This)) {
-            This->base.device->device_needs_reset = true;
-        }
-        if (This->base.device->device_needs_reset) {
-            DBG("Device is lost. Returning D3DERR_DEVICELOST.\n");
-            return D3DERR_DEVICELOST;
-        }
+    } else if (NineSwapChain9_GetOccluded(This) ||
+               NineSwapChain9_ResolutionMismatch(This)) {
+        This->base.device->device_needs_reset = true;
+        return D3DERR_DEVICELOST;
     }
 
     nine_csmt_process(This->base.device);
@@ -1177,6 +1185,10 @@ NineSwapChain9_GetBackBuffer( struct NineSwapChain9 *This,
     /* don't touch ppBackBuffer on error */
     user_assert(ppBackBuffer != NULL, D3DERR_INVALIDCALL);
     user_assert(iBackBuffer < This->params.BackBufferCount, D3DERR_INVALIDCALL);
+    /* params describes the last complete resize, not necessarily the slots. */
+    if (This->base.device->device_needs_reset ||
+        iBackBuffer >= This->num_back_buffers || !This->buffers[iBackBuffer])
+        return D3DERR_DEVICELOST;
 
     NineUnknown_AddRef(NineUnknown(This->buffers[iBackBuffer]));
     *ppBackBuffer = (IDirect3DSurface9 *)This->buffers[iBackBuffer];

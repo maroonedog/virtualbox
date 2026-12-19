@@ -587,6 +587,8 @@ public:
     lock.unlock(); // since PresentBoundary() will and should only stall current thread
 
     cmd_queue.PresentBoundary();
+    if (cmd_queue.EncodingFailed())
+      return DXGI_ERROR_DEVICE_REMOVED;
 
     presentation_count_ += 1;
 

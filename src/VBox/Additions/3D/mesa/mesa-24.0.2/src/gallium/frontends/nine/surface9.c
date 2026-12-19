@@ -40,6 +40,7 @@
 #include "pipe/p_state.h"
 
 #include "util/u_math.h"
+#include "util/os_time.h"
 #include "util/u_inlines.h"
 #include "util/u_surface.h"
 
@@ -185,6 +186,7 @@ NineSurface9_ctor( struct NineSurface9 *This,
         return hr;
 
     This->transfer = NULL;
+    This->poll_usage = 0;
 
     This->texture = TextureType;
     This->level = Level;
@@ -427,6 +429,25 @@ NineSurface9_GetSystemMemOffset(enum pipe_format format, unsigned stride,
     return y * stride + x_offset;
 }
 
+/* A shared readback can be invalidated by every intervening flush.
+ * Budget the whole run of matching failed polls, not each new fence. */
+static bool
+nine_surface_poll_expired(struct NineSurface9 *This, unsigned usage, const struct pipe_box *box)
+{
+    const int64_t now = os_time_get_nano();
+    const int64_t limit = INT64_C(5000000000);
+    const struct pipe_box *prev = &This->poll_box;
+    if (This->poll_usage != usage || now - This->poll_last > limit ||
+        prev->x != box->x || prev->y != box->y || prev->z != box->z ||
+        prev->width != box->width || prev->height != box->height || prev->depth != box->depth) {
+        This->poll_usage = usage;
+        This->poll_started = now;
+        This->poll_box = *box;
+    }
+    This->poll_last = now;
+    return now - This->poll_started >= limit;
+}
+
 HRESULT NINE_WINAPI
 NineSurface9_LockRect( struct NineSurface9 *This,
                        D3DLOCKED_RECT *pLockedRect,
@@ -541,9 +562,12 @@ NineSurface9_LockRect( struct NineSurface9 *This,
         if (!pLockedRect->pBits || !This->transfer) {
             DBG("texture_map failed\n");
             if (Flags & D3DLOCK_DONOTWAIT)
-                return D3DERR_WASSTILLDRAWING;
+                return nine_surface_poll_expired(This, usage, &box)
+                       ? D3DERR_DRIVERINTERNALERROR : D3DERR_WASSTILLDRAWING;
+            This->poll_usage = 0;
             return D3DERR_INVALIDCALL;
         }
+        This->poll_usage = 0;
         pLockedRect->Pitch = This->transfer->stride;
     }
 
@@ -824,19 +848,19 @@ NineSurface9_UploadSelf( struct NineSurface9 *This,
         box.depth = 1;
     }
 
-    nine_context_box_upload(This->base.base.device,
-                            &This->pending_uploads_counter,
-                            (struct NineUnknown *)This,
-                            res,
-                            This->level,
-                            &box,
-                            res->format,
-                            nine_get_pointer(This->base.base.device->allocator, This->data),
-                            This->stride,
-                            0, /* depth = 1 */
-                            &box);
+    if (!res)
+        return D3DERR_OUTOFVIDEOMEMORY;
+    const void *data = nine_get_pointer(This->base.base.device->allocator, This->data);
+    if (!data)
+        return E_OUTOFMEMORY;
+    bool ok = nine_context_managed_upload(This->base.base.device,
+                                          &This->pending_uploads_counter,
+                                          (struct NineUnknown *)This, res,
+                                          This->level, &box, res->format, data,
+                                          This->stride, 0, &box);
     nine_pointer_delayedstrongrelease(This->base.base.device->allocator, This->data, &This->pending_uploads_counter);
-
+    if (!ok)
+        return D3DERR_DRIVERINTERNALERROR;
     return D3D_OK;
 }
 
@@ -856,6 +880,7 @@ NineSurface9_SetResource( struct NineSurface9 *This,
      * for MANAGED textures, and they are not render targets. */
     assert(This->base.pool == D3DPOOL_MANAGED);
     This->level = level;
+    This->poll_usage = 0;
     pipe_resource_reference(&This->base.resource, resource);
 }
 
@@ -877,6 +902,7 @@ NineSurface9_SetResourceResize( struct NineSurface9 *This,
     assert(!This->texture);
 
     PROCESS_IF_BOUND(This);
+    This->poll_usage = 0;
     pipe_resource_reference(&This->base.resource, resource);
 
     This->desc.Width = This->base.info.width0 = resource->width0;

@@ -173,6 +173,8 @@ public:
   allocate(size_t block_size) {
     Block block{};
     block.ptr = malloc(block_size);
+    if (!block.ptr)
+      throw std::bad_alloc();
     return block;
   };
 };

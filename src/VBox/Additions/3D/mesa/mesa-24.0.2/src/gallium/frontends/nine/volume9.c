@@ -518,17 +518,13 @@ NineVolume9_UploadSelf( struct NineVolume9 *This,
         box.depth = This->desc.Depth;
     }
 
-    nine_context_box_upload(This->base.device,
-                            &This->pending_uploads_counter,
-                            (struct NineUnknown *)This,
-                            res,
-                            This->level,
-                            &box,
-                            res->format,
-                            This->data, This->stride,
-                            This->layer_stride,
-                            &box);
-
+    if (!res || !nine_context_managed_upload(This->base.device,
+                                              &This->pending_uploads_counter,
+                                              (struct NineUnknown *)This, res,
+                                              This->level, &box, res->format,
+                                              This->data, This->stride,
+                                              This->layer_stride, &box))
+        return D3DERR_DRIVERINTERNALERROR;
     return D3D_OK;
 }
 

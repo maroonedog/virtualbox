@@ -223,12 +223,12 @@ class DxmtTransfers(unittest.TestCase):
 
     def test_failed_encoding_retires_fences(self):
         queue = read("dxmt/dxmt_command_queue.cpp")
-        self.assertIn("encoding_failed_.store(true, std::memory_order_release);", queue)
+        self.assertIn("FailRecording();", queue)
         self.assertLess(queue.index("if (!cmdbuf)"), queue.index("chunk.encode("))
-        self.assertLess(queue.index("encoding_failed_.store("), queue.index("ready_for_commit.fetch_add("))
+        self.assertLess(queue.index("FailRecording();"), queue.index("ready_for_commit.fetch_add("))
         self.assertIn("chunk.attached_cmdbuf && chunk.attached_cmdbuf.status()", queue)
         finish = body(queue, "WaitForFinishThread")
-        for statement in ("frame_latency_fence_.signal(", "cpu_coherent.signal(", "chunk_ongoing.notify_one()"):
+        for statement in ("frame_latency_fence_.signal(", "cpu_coherent.signal(", "monitor_.notify()"):
             self.assertIn(statement, finish)
         for name in ("d3d11_context_imm.cpp", "d3d11_device.cpp"):
             self.assertRegex(read("d3d11/" + name), r"EncodingFailed\(\)[^;]+DXGI_ERROR_DEVICE_REMOVED")
@@ -445,9 +445,9 @@ class DxmtTransfers(unittest.TestCase):
         self.assertIn("cmd->type = WMTRenderCommandNop", read("dxmt/dxmt_context.cpp"))
         self.assertRegex(read("d3d11/d3d11_query.cpp"), r"if \(failed\)\s*return E_FAIL;")
         queue = read("dxmt/dxmt_command_queue.cpp")
-        self.assertRegex(queue, r"if \(!succeeded\)\s*failed_event_seq_id.store\(chunk.chunk_event_id")
+        self.assertIn("events_.retire(chunk.chunk_event_id, succeeded)", queue)
         event = read("d3d11/d3d11_query.hpp")
-        self.assertIn("should_be_signaled_at <= failed_through", event)
+        self.assertIn("events.check(should_be_signaled_at)", event)
         self.assertRegex(event, r"Issue\(uint64_t current_seq_id\) override \{\s*state = QueryState::Issued;\s*failed_ = false;")
         imm = read("d3d11/d3d11_context_imm.cpp")
         self.assertRegex(imm, r"case EventState::Failed:\s*return E_FAIL;")
@@ -490,6 +490,26 @@ class DxmtTransfers(unittest.TestCase):
         transfer = body(CMD, "vmsvga3dCmdDXTransferFromBuffer")
         self.assertRegex(transfer, r"if \(rc != VERR_NOT_SUPPORTED\)\s*\{\s*vmsvga3dSurfaceUnmap\([^;]+;\s*return rc;")
         self.assertLess(transfer.index("pfnUploadTexture2D("), transfer.index("&imageSurface, &pCmd->destBox, VMSVGA3D_"))
+
+    def test_upload_error_propagation(self):
+        direct = body(DX, "vmsvga3dBackUploadTexture2D")
+        self.assertIn("GetDeviceRemovedReason()", direct.split("->UpdateSubresource(", 1)[1])
+        result = body(CMD, "vmsvgaR3Process3dCmd").rsplit("if (RT_FAILURE(rcParse))", 1)[1]
+        for name in ("VERR_NOT_AVAILABLE", "SVGA_3D_CMD_DX_TRANSFER_FROM_BUFFER",
+                     "SVGA_3D_CMD_DX_PRED_TRANSFER_FROM_BUFFER", "return rcParse;"):
+            self.assertIn(name, result)
+        fifo = (GRAPHICS / "DevVGA-SVGA.cpp").read_text(encoding="utf-8")
+        self.assertIn("u32IrqStatus |= SVGA_IRQFLAG_ERROR", fifo.split("int const rcCmd = vmsvgaR3Process3dCmd", 1)[1])
+
+    def test_failed_encoder_recording(self):
+        context = read("d3d11/d3d11_context_impl.cpp")
+        for name in ("SwitchToRenderEncoder", "SwitchToComputeEncoder"):
+            method = context.split(name + "() {", 1)[1].split("allocated_encoder_argbuf_size_ = counter;", 1)[0]
+            self.assertLess(method.index("AllocateCommandData<uint64_t>(1)"), method.index("auto *counter"))
+            self.assertLess(method.index("std::move(allocated_encoder_argbuf_size)"), method.index("EncodingFailed()"))
+        self.assertIn("cmdbuf_state != CommandBufferState::ComputeEncoderActive", context)
+        update = context.split("const HRESULT hr = Map(pDstResource", 1)[1]
+        self.assertLess(update.index("FAILED(hr) || !mapped.pData"), update.index("std::memcpy("))
 
     def test_source_span(self):
         # Compare the last byte required by a pitched source against row-by-row bounds.

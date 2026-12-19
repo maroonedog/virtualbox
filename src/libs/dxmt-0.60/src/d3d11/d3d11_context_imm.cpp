@@ -395,8 +395,7 @@ public:
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
-      const auto failed_through = cmd_queue.FailedEventSeqId();
-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId(), failed_through)) {
+      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.Events())) {
       case EventState::Failed:
         return E_FAIL;
       case EventState::Pending:
@@ -488,6 +487,8 @@ public:
     promote_flush |= cmdlist->promote_flush;
 
     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
+    if (query_list.size() != cmdlist->visibility_query_count)
+      return;
     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
       query_list[index] = new VisibilityResultQuery();
       query->DoDeferredQuery(query_list[index]);
@@ -546,10 +547,10 @@ public:
 
   virtual void
   WaitUntilGPUIdle() override {
-    uint64_t seq = cmd_queue.CurrentSeqId();
-    if(!InvalidateCurrentPass())
+    if (!InvalidateCurrentPass())
       Commit();
-    cmd_queue.WaitCPUFence(seq);
+    // A failed commit does not publish its sequence. Never wait for it.
+    cmd_queue.WaitForIdle(cmd_queue.CurrentSeqId() - 1);
   };
 
   void

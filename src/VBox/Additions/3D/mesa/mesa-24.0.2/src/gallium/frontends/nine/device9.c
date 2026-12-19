@@ -370,7 +370,7 @@ NineDevice9_ctor( struct NineDevice9 *This,
      * specify all the inputs needed by vertex shader, on win default behavior
      * is to pass 0,0,0,0 to the shader */
     {
-        struct pipe_transfer *transfer;
+        struct pipe_transfer *transfer = NULL;
         struct pipe_resource tmpl;
         struct pipe_box box;
         unsigned char *data;
@@ -397,8 +397,8 @@ NineDevice9_ctor( struct NineDevice9 *This,
                                         PIPE_MAP_WRITE |
                                         PIPE_MAP_DISCARD_WHOLE_RESOURCE,
                                         &box, &transfer);
-        assert(data);
-        assert(transfer);
+        if (!data || !transfer)
+            return D3DERR_OUTOFVIDEOMEMORY;
         memset(data, 0, 16);
         This->context.pipe->buffer_unmap(This->context.pipe, transfer);
 
@@ -410,12 +410,13 @@ NineDevice9_ctor( struct NineDevice9 *This,
                 return D3DERR_OUTOFVIDEOMEMORY;
 
             u_box_1d(0, 16, &box);
+            transfer = NULL;
             data = This->pipe_sw->buffer_map(This->pipe_sw, This->dummy_vbo_sw, 0,
                                        PIPE_MAP_WRITE |
                                        PIPE_MAP_DISCARD_WHOLE_RESOURCE,
                                        &box, &transfer);
-            assert(data);
-            assert(transfer);
+            if (!data || !transfer)
+                return D3DERR_OUTOFVIDEOMEMORY;
             memset(data, 0, 16);
             This->pipe_sw->buffer_unmap(This->pipe_sw, transfer);
         } else {
@@ -1064,12 +1065,17 @@ NineDevice9_Reset( struct NineDevice9 *This,
     nine_device_state_clear(This);
     nine_context_clear(This);
 
+    /* Resize can leave an incomplete set of surfaces until the next reset. */
+    if (hr != D3D_OK) {
+        This->device_needs_reset = true;
+        return hr;
+    }
     NineDevice9_SetDefaultState(This, true);
     NineDevice9_SetRenderTarget(
         This, 0, (IDirect3DSurface9 *)This->swapchains[0]->buffers[0]);
     /* XXX: better use GetBackBuffer here ? */
 
-    This->device_needs_reset = (hr != D3D_OK);
+    This->device_needs_reset = false;
     return hr;
 }
 
@@ -2979,14 +2985,20 @@ NineDevice9_GetNPatchMode( struct NineDevice9 *This )
 }
 
 /* TODO: only go through dirty textures */
-static void
+static HRESULT
 validate_textures(struct NineDevice9 *device)
 {
     struct NineBaseTexture9 *tex, *ptr;
     LIST_FOR_EACH_ENTRY_SAFE(tex, ptr, &device->update_textures, list) {
         list_delinit(&tex->list);
-        NineBaseTexture9_Validate(tex);
+        HRESULT hr = NineBaseTexture9_Validate(tex);
+        if (FAILED(hr)) {
+            if (list_is_empty(&tex->list))
+                list_add(&tex->list, &device->update_textures);
+            return hr;
+        }
     }
+    return D3D_OK;
 }
 
 static void
@@ -2999,12 +3011,15 @@ update_managed_buffers(struct NineDevice9 *device)
     }
 }
 
-static void
+static HRESULT
 NineBeforeDraw( struct NineDevice9 *This )
 {
     /* Upload Managed dirty content */
-    validate_textures(This); /* may clobber state */
+    HRESULT hr = validate_textures(This); /* may clobber state */
+    if (FAILED(hr))
+        return hr;
     update_managed_buffers(This);
+    return D3D_OK;
 }
 
 static void
@@ -3073,7 +3088,9 @@ NineDevice9_DrawPrimitive( struct NineDevice9 *This,
         }
     }
 
-    NineBeforeDraw(This);
+    HRESULT upload_hr = NineBeforeDraw(This);
+    if (FAILED(upload_hr))
+        return upload_hr;
     nine_context_draw_primitive(This, PrimitiveType, StartVertex, PrimitiveCount);
     NineAfterDraw(This);
 
@@ -3120,7 +3137,9 @@ NineDevice9_DrawIndexedPrimitive( struct NineDevice9 *This,
         }
     }
 
-    NineBeforeDraw(This);
+    HRESULT upload_hr = NineBeforeDraw(This);
+    if (FAILED(upload_hr))
+        return upload_hr;
     nine_context_draw_indexed_primitive(This, PrimitiveType, BaseVertexIndex,
                                         MinVertexIndex, NumVertices, StartIndex,
                                         PrimitiveCount);
@@ -3158,6 +3177,10 @@ NineDevice9_DrawPrimitiveUP( struct NineDevice9 *This,
     if (!bytes || bytes > INT32_MAX)
         return D3DERR_INVALIDCALL;
 
+    HRESULT upload_hr = NineBeforeDraw(This);
+    if (FAILED(upload_hr))
+        return upload_hr;
+
     u_upload_data(This->vertex_uploader,
                   0,
                   (unsigned)bytes,
@@ -3180,7 +3203,6 @@ NineDevice9_DrawPrimitiveUP( struct NineDevice9 *This,
                                          buffer_offset, VertexStreamZeroStride);
     pipe_resource_reference(&resource, NULL);
 
-    NineBeforeDraw(This);
     nine_context_draw_primitive(This, PrimitiveType, StartVertex, PrimitiveCount);
     NineAfterDraw(This);
 
@@ -3231,6 +3253,10 @@ NineDevice9_DrawIndexedPrimitiveUP( struct NineDevice9 *This,
         vertex_bytes > INT32_MAX - first_byte || index_bytes > INT32_MAX)
         return D3DERR_INVALIDCALL;
 
+    HRESULT upload_hr = NineBeforeDraw(This);
+    if (FAILED(upload_hr))
+        return upload_hr;
+
     unsigned index_offset = 0;
     base = (unsigned)first_byte;
     vbuf.is_user_buffer = false;
@@ -3274,7 +3300,6 @@ NineDevice9_DrawIndexedPrimitiveUP( struct NineDevice9 *This,
     }
     vbuf.buffer_offset -= base;
 
-    NineBeforeDraw(This);
     nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf(This, PrimitiveType,
                                                            MinVertexIndex,
                                                            NumVertices,

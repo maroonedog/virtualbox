@@ -1172,15 +1172,19 @@ public:
       UINT buffer_len = 0;
       UINT unused_bind_flag = 0;
       if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &unused_bind_flag)) {
-        D3D11_MAPPED_SUBRESOURCE mapped;
-        if ((copy_len == buffer_len && copy_offset == 0) || (CopyFlags & D3D11_COPY_DISCARD)) {
-          Map(pDstResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-          std::memcpy(reinterpret_cast<char *>(mapped.pData) + copy_offset, pSrcData, copy_len);
-          Unmap(pDstResource, 0);
-          return;
-        }
-        if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
-          Map(pDstResource, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
+        const bool discard = (copy_len == buffer_len && !copy_offset) || (CopyFlags & D3D11_COPY_DISCARD);
+        if (discard || (CopyFlags & D3D11_COPY_NO_OVERWRITE)) {
+          if (!pSrcData || copy_offset > buffer_len || copy_len > buffer_len - copy_offset)
+            return;
+          D3D11_MAPPED_SUBRESOURCE mapped{};
+          const auto mode = discard ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
+          const HRESULT hr = Map(pDstResource, 0, mode, 0, &mapped);
+          if (FAILED(hr) || !mapped.pData) {
+            if (SUCCEEDED(hr))
+              Unmap(pDstResource, 0);
+            device->GetDXMTDevice().queue().FailRecording();
+            return;
+          }
           std::memcpy(reinterpret_cast<char *>(mapped.pData) + copy_offset, pSrcData, copy_len);
           Unmap(pDstResource, 0);
           return;
@@ -2939,7 +2943,9 @@ public:
     try {
       return AllocateStagingBuffer(size, 16);
     } catch (const std::bad_alloc &) {
-      ERR("DXMT: unable to allocate staging buffer for ", size, " bytes");
+      // UpdateSubresource has no HRESULT. Expose a lost upload to callers
+      // via GetDeviceRemovedReason, and never submit the partial chunk.
+      device->GetDXMTDevice().queue().FailRecording();
       return {nullptr, WMT::Buffer{}, 0};
     }
   }
@@ -4036,6 +4042,8 @@ public:
       // FIXME: is this value always valid?
       uint32_t render_target_array = state_.OutputMerger.ArrayLength;
       auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(state_.OutputMerger.NumRTVs);
+      if (rtvs.size() != state_.OutputMerger.NumRTVs)
+        return false;
       for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
         auto &rtv = state_.OutputMerger.RTVs[i];
         if (rtv) {
@@ -4085,15 +4093,17 @@ public:
         uav_only = true;
       }
 
-      auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
-      allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
+      auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
+      if (!allocated_encoder_argbuf_size.data())
+        return false;
+      auto *counter = allocated_encoder_argbuf_size.data();
 
       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
             uav_only_render_target_height, uav_only_render_target_width, uav_only_sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
         auto pool = WMT::MakeAutoreleasePool();
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
-        auto& info = ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get())->info;
+        auto& info = ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.data())->info;
 
         for (auto &rtv : rtvs.span()) {
           if (rtv.PixelFormat == WMTPixelFormatInvalid) {
@@ -4152,6 +4162,10 @@ public:
             ctx.access(dsv.Texture, dsv.viewId, DXMT_ENCODER_RESOURCE_ACESS_READ | DXMT_ENCODER_RESOURCE_ACESS_WRITE);
         }
       });
+      // Publish the counter only once its owning command was recorded.
+      if (device->GetDXMTDevice().queue().EncodingFailed())
+        return false;
+      allocated_encoder_argbuf_size_ = counter;
     }
 
     cmdbuf_state = CommandBufferState::RenderEncoderActive;
@@ -4194,14 +4208,19 @@ public:
     state_.ShaderStages[PipelineStage::Compute].SRVs.set_dirty();
     state_.ComputeStageUAV.UAVs.set_dirty();
 
-    auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
-    allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
+    auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
+    if (!allocated_encoder_argbuf_size.data())
+      return;
+    auto *counter = allocated_encoder_argbuf_size.data();
 
     EmitST([encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](
                ArgumentEncodingContext &enc) {
-      enc.startComputePass(*encoder_argbuf_size.get());
+      enc.startComputePass(*encoder_argbuf_size.data());
     });
 
+    if (device->GetDXMTDevice().queue().EncodingFailed())
+      return;
+    allocated_encoder_argbuf_size_ = counter;
     cmdbuf_state = CommandBufferState::ComputeEncoderActive;
   }
 
@@ -4316,7 +4335,8 @@ public:
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
-    device->CreateTessellationPipeline(&pipelineDesc, &pipeline);
+    if (FAILED(device->CreateTessellationPipeline(&pipelineDesc, &pipeline)) || !pipeline)
+      return DrawCallStatus::Invalid;
 
     EmitST([pso = std::move(pipeline), elements = reflection.NumOutputElement,
             scalars = reflection.NumPatchConstantOutputScalar, threads = reflection.ThreadsPerPatch](
@@ -4376,7 +4396,8 @@ public:
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
-    device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
+    if (FAILED(device->CreateGeometryPipeline(&pipelineDesc, &pipeline)) || !pipeline)
+      return DrawCallStatus::Invalid;
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_geometry = 1;
@@ -4457,7 +4478,8 @@ public:
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<false>(pipelineDesc);
 
-    device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
+    if (FAILED(device->CreateGraphicsPipeline(&pipelineDesc, &pipeline)) || !pipeline)
+      return DrawCallStatus::Invalid;
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
       EncodeRenderPipeline(enc, pso);
     });
@@ -4526,6 +4548,8 @@ public:
     bool allow_scissor = current_rs->IsScissorEnabled();
     if (dirty_state.any(DirtyState::Viewport)) {
       auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
+      if (viewports.size() != state_.Rasterizer.NumViewports)
+        return DrawCallStatus::Invalid;
       for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
         auto &d3dViewport = state_.Rasterizer.viewports[i];
         viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
@@ -4540,6 +4564,8 @@ public:
     }
     if (dirty_state.any(DirtyState::Scissors)) {
       auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
+      if (scissors.size() != state_.Rasterizer.NumViewports)
+        return DrawCallStatus::Invalid;
       for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
         if (allow_scissor) {
           if (i < state_.Rasterizer.NumScissorRects) {
@@ -4592,6 +4618,8 @@ public:
       return true;
 
     SwitchToComputeEncoder();
+    if (cmdbuf_state != CommandBufferState::ComputeEncoderActive)
+      return false;
 
     auto CS = GetManagedShader<PipelineStage::Compute>();
 
@@ -4601,7 +4629,8 @@ public:
     }
     Com<IMTLCompiledComputePipeline> pipeline;
     MTL_COMPUTE_PIPELINE_DESC desc{CS};
-    device->CreateComputePipeline(&desc, &pipeline);
+    if (FAILED(device->CreateComputePipeline(&desc, &pipeline)) || !pipeline)
+      return false;
 
     EmitST([pso = std::move(pipeline),
             tg_size = WMTSize{CS->reflection().ThreadgroupSize[0],
@@ -5123,8 +5152,16 @@ public:
 
   void *
   allocate_cpu_heap(size_t size, size_t alignment) {
-    auto [block, offset] = cpu_command_allocator.allocate(1, 0, size, alignment);
-    return ptr_add(block.ptr, offset);
+    auto &queue = m_parent->GetDXMTDevice().queue();
+    if (queue.EncodingFailed())
+      return nullptr;
+    try {
+      auto [block, offset] = cpu_command_allocator.allocate(1, 0, size, alignment);
+      return ptr_add(block.ptr, offset);
+    } catch (const std::bad_alloc &) {
+      queue.FailRecording();
+      return nullptr;
+    }
   }
 
   template <typename T>
@@ -5135,8 +5172,8 @@ public:
 
   template <CommandWithContext<ArgumentEncodingContext> cmd>
   void Emit(cmd &&fn) {
-    list.emit(std::forward<cmd>(fn),
-              allocate_cpu_heap(list.calculateCommandSize<cmd>(), 16));
+    if (auto *storage = allocate_cpu_heap(list.calculateCommandSize<cmd>(), 16))
+      list.emit(std::forward<cmd>(fn), storage);
   }
 
 #pragma endregion
