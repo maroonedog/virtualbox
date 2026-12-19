@@ -15,6 +15,7 @@ xcrun --sdk macosx --find metallib
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 bin=$(dirname "$(xcrun --find clang)")
 python3 src/VBox/Devices/Graphics/testcase/tstDxReadback.py
+python3 src/VBox/Devices/Graphics/testcase/tstDxmtStartup.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtPipelineArchive.py --native
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtCompile.py --native
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtDiskCache.py

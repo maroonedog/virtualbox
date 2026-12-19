@@ -600,6 +600,15 @@ typedef struct PDMDISPLAYOUTPUTTARGETDESC
 #define PDM_DISPLAY_OUTPUT_TARGET_FIXED_SIZE                  RT_BIT(0)
 /** @} */
 
+/** Optional VGA port. Query on the EMT after power-on, before choosing the
+ * guest driver. Keep the existing display port ABI unchanged. */
+typedef struct PDMIDISPLAY3DSTATUS
+{
+    DECLR3CALLBACKMEMBER(bool, pfnIsEnabled,(PPDMIBASE pBase));
+} PDMIDISPLAY3DSTATUS;
+typedef PDMIDISPLAY3DSTATUS *PPDMIDISPLAY3DSTATUS;
+#define PDMIDISPLAY3DSTATUS_IID                 "5d1b2223-ae13-4268-9542-66fae8db5db6"
+
 /** Pointer to a display port interface. */
 typedef struct PDMIDISPLAYPORT *PPDMIDISPLAYPORT;
 /**

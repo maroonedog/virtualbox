@@ -429,7 +429,7 @@ static int vmsvgaR3SaveExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATECC pThisCC, PSSMHAN
 static PVMSVGACMDBUF vmsvgaR3CmdBufAlloc(PVMSVGACMDBUFCTX pCmdBufCtx, VMSVGACMDBUFTYPE enmCBType);
 static void vmsvgaR3CmdBufSubmitHostCommand(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, PVMSVGACMDBUF pCmdBuf);
 static void vmsvgaR3CmdBufSubmit(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, RTGCPHYS GCPhysCB, SVGACBContext CBCtx);
-static void vmsvgaR3PowerOnDevice(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, bool fLoadState);
+static int vmsvgaR3PowerOnDevice(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, bool fLoadState);
 # if defined(VMSVGA_USE_FIFO_ACCESS_HANDLER) || defined(DEBUG_FIFO_ACCESS)
 static FNPGMPHYSHANDLER vmsvgaR3FifoAccessHandler;
 # endif
@@ -5357,7 +5357,8 @@ static void vmsvgaR3FifoHandleExtCmd(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGAST
 
 # ifdef VBOX_WITH_VMSVGA3D
             /* The 3d subsystem must be shut down from the fifo thread. */
-            if (pThis->svga.f3DEnabled || pThis->svga.fVMSVGA2dGBO)
+            /* A failed power-on disables commands but can still own a backend. */
+            if (pThisCC->svga.p3dState)
                 vmsvga3dTerminate(pThisCC);
 # endif
             vmsvgaR3TerminateSvgaState(pThis, pThisCC);
@@ -5395,12 +5396,17 @@ static void vmsvgaR3FifoHandleExtCmd(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGAST
                 /* The following RT_OS_DARWIN code was in vmsvga3dLoadExec and therefore must be executed before each vmsvga3dLoadExec invocation. */
 #  ifndef RT_OS_DARWIN /** @todo r=bird: this is normally done on the EMT, so for DARWIN we do that when loading saved state too now. See DevVGA-SVGA.cpp */
                 /* Must initialize now as the recreation calls below rely on an initialized 3d subsystem. */
-                vmsvgaR3PowerOnDevice(pDevIns, pThis, pThisCC, /*fLoadState=*/ true);
+                pLoadState->rc = vmsvgaR3PowerOnDevice(pDevIns, pThis, pThisCC, /*fLoadState=*/ true);
+                if (RT_FAILURE(pLoadState->rc))
+                    break;
 #  endif
             }
 # endif
 
-            vmsvgaR3LoadExecFifo(pDevIns->pHlpR3, pThis, pThisCC, pLoadState->pSSM, pLoadState->uVersion, pLoadState->uPass);
+            pLoadState->rc = vmsvgaR3LoadExecFifo(pDevIns->pHlpR3, pThis, pThisCC, pLoadState->pSSM,
+                                                 pLoadState->uVersion, pLoadState->uPass);
+            if (RT_FAILURE(pLoadState->rc))
+                break;
 
 # ifdef VBOX_WITH_VMSVGA3D
             if (pThis->svga.f3DEnabled || pThis->svga.fVMSVGA2dGBO)
@@ -5421,10 +5427,10 @@ static void vmsvgaR3FifoHandleExtCmd(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGAST
                     fUseLegacyLoadExec = vmsvga3dIsLegacyBackend(pThisCC);
 
                 if (fUseLegacyLoadExec)
-                    vmsvga3dLoadExec(pDevIns, pThis, pThisCC, pLoadState->pSSM, pLoadState->uVersion, pLoadState->uPass);
+                    pLoadState->rc = vmsvga3dLoadExec(pDevIns, pThis, pThisCC, pLoadState->pSSM, pLoadState->uVersion, pLoadState->uPass);
 #  ifdef VMSVGA3D_DX
                 else
-                    vmsvga3dDXLoadExec(pDevIns, pThis, pThisCC, pLoadState->pSSM, pLoadState->uVersion, pLoadState->uPass);
+                    pLoadState->rc = vmsvga3dDXLoadExec(pDevIns, pThis, pThisCC, pLoadState->pSSM, pLoadState->uVersion, pLoadState->uPass);
 #  endif
             }
 # endif
@@ -7278,7 +7284,7 @@ static int vmsvgaR3LoadExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATE pThis, PVGASTATECC
                 if (uVersion >= VGA_SAVEDSTATE_VERSION_VMSVGA_DX)
                 {
                     uint32_t u32;
-                    pHlp->pfnSSMGetU32(pSSM, &u32); /* Size of screen bitmap. */
+                    rc = pHlp->pfnSSMGetU32(pSSM, &u32); /* Size of screen bitmap. */
                     AssertLogRelRCReturn(rc, rc);
                     if (u32)
                     {
@@ -7286,7 +7292,8 @@ static int vmsvgaR3LoadExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATE pThis, PVGASTATECC
                                               ("cbOutputBuffer=%RU32, saved buffer size=%RU32\n", pScreen->pScreenOutputTarget->desc.cbOutputBuffer, u32),
                                               VERR_SSM_DATA_UNIT_FORMAT_CHANGED);
 
-                        pHlp->pfnSSMGetMem(pSSM, pScreen->pScreenOutputTarget->desc.pvOutputBuffer, u32);
+                        rc = pHlp->pfnSSMGetMem(pSSM, pScreen->pScreenOutputTarget->desc.pvOutputBuffer, u32);
+                        AssertLogRelRCReturn(rc, rc);
                     }
                 }
             }
@@ -7335,6 +7342,11 @@ int vmsvgaR3LoadExec(PPDMDEVINS pDevIns, PSSMHANDLE pSSM, uint32_t uVersion, uin
     rc = pHlp->pfnSSMGetStructEx(pSSM, &pThis->svga, sizeof(pThis->svga), 0, g_aVGAStateSVGAFields, NULL);
     AssertRCReturn(rc, rc);
 
+    if (!pThis->svga.f3DEnabled && (pThis->svga.u32DeviceCaps & (SVGA_CAP_3D | SVGA_CAP_DX)))
+    {
+        LogRel(("VMSVGA: Saved capabilities require an unavailable 3D backend\n"));
+        return VERR_SSM_DATA_UNIT_FORMAT_CHANGED;
+    }
     if (pThis->svga.fVMSVGA2dGBO)
     {
         if (pThis->svga.u32DeviceCaps & SVGA_CAP_GBOBJECTS)
@@ -7514,17 +7526,20 @@ int vmsvgaR3LoadExec(PPDMDEVINS pDevIns, PSSMHANDLE pSSM, uint32_t uVersion, uin
     }
 
 #  ifdef RT_OS_DARWIN  /** @todo r=bird: this is normally done on the EMT, so for DARWIN we do that when loading saved state too now. See DevVGA-SVGA3d-shared.h. */
-    vmsvgaR3PowerOnDevice(pDevIns, pThis, pThisCC, /*fLoadState=*/ true);
+    rc = vmsvgaR3PowerOnDevice(pDevIns, pThis, pThisCC, /*fLoadState=*/ true);
+    if (RT_FAILURE(rc))
+        return rc;
 #  endif
 
     VMSVGA_STATE_LOAD LoadState;
     LoadState.pSSM     = pSSM;
     LoadState.uVersion = uVersion;
     LoadState.uPass    = uPass;
+    LoadState.rc       = VERR_INVALID_STATE;
     rc = vmsvgaR3RunExtCmdOnFifoThread(pDevIns, pThis, pThisCC, VMSVGA_FIFO_EXTCMD_LOADSTATE, &LoadState, RT_INDEFINITE_WAIT);
     AssertLogRelRCReturn(rc, rc);
 
-    return VINF_SUCCESS;
+    return LoadState.rc;
 }
 
 /**
@@ -9015,7 +9030,7 @@ int vmsvgaR3Init(PPDMDEVINS pDevIns)
  * @param   pThisCC    The VGA/VMSVGA state for ring-3.
  * @param   fLoadState Whether saved state is being loaded.
  */
-static void vmsvgaR3PowerOnDevice(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, bool fLoadState)
+static int vmsvgaR3PowerOnDevice(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, bool fLoadState)
 {
 # ifdef VBOX_WITH_VMSVGA3D
     if (pThis->svga.f3DEnabled || pThis->svga.fVMSVGA2dGBO)
@@ -9026,6 +9041,9 @@ static void vmsvgaR3PowerOnDevice(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATE
         {
             LogRel(("VMSVGA3d: 3D support disabled! (vmsvga3dInit -> %Rrc)\n", rc));
             pThis->svga.f3DEnabled = false;
+            pThis->svga.fVMSVGA2dGBO = false;
+            if (fLoadState)
+                return rc;
         }
     }
 # endif
@@ -9089,19 +9107,19 @@ static void vmsvgaR3PowerOnDevice(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATE
             /* Cold boot published capabilities before pfnPowerOn. Do not
              * leave the guest selecting a screen target on a failed device.
              * Saved-state capabilities belong to the running guest. */
-            if (!fLoadState)
-            {
-                RT_ZERO(pThis->svga.au32DevCaps);
-                vmsvgaR3GetCaps(pThis, pThisCC, &pThis->svga.u32DeviceCaps, &pThis->svga.u32DeviceCaps2,
-                                &pThisCC->svga.pau32FIFO[SVGA_FIFO_CAPABILITIES]);
-                LogRel(("VMSVGA: Using fallback display capabilities %#x/%#x\n",
-                        pThis->svga.u32DeviceCaps, pThis->svga.u32DeviceCaps2));
-            }
+            if (fLoadState)
+                return rc;
+            RT_ZERO(pThis->svga.au32DevCaps);
+            vmsvgaR3GetCaps(pThis, pThisCC, &pThis->svga.u32DeviceCaps, &pThis->svga.u32DeviceCaps2,
+                            &pThisCC->svga.pau32FIFO[SVGA_FIFO_CAPABILITIES]);
+            LogRel(("VMSVGA: Using fallback display capabilities %#x/%#x\n",
+                    pThis->svga.u32DeviceCaps, pThis->svga.u32DeviceCaps2));
         }
     }
 # else  /* !VBOX_WITH_VMSVGA3D */
     RT_NOREF(pDevIns);
 # endif /* !VBOX_WITH_VMSVGA3D */
+    return VINF_SUCCESS;
 }
 
 

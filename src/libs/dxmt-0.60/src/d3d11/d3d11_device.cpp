@@ -1269,13 +1269,23 @@ public:
                       *this->device.get()) {
   }
 
-  ~MTLD3D11DXGIDevice() override {}
+  ~MTLD3D11DXGIDevice() override {
+#ifdef DXMT_NATIVE
+    // FinalRelase runs off the queue workers. Retire submitted chunks before
+    // destroying any state referenced by their command lists.
+    cmd_queue_.WaitCPUFence(cmd_queue_.CurrentSeqId() - 1);
+    // Drop unsubmitted commands before their shader cache is destroyed.
+    cmd_queue_.CurrentChunk()->reset();
+#endif
+  }
 
   bool FinalRelase() override {
-    // FIXME: doesn't reliably work
+    // A final reference can be released on a queue worker itself.
     auto t = std::thread([this]() {
       delete this;
-      ExitThread(0); 
+#ifndef DXMT_NATIVE
+      ExitThread(0);
+#endif
     });
     t.detach();
     return true;

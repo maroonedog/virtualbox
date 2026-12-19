@@ -270,6 +270,7 @@ typedef struct VMSVGAHWSCREEN
     bool                        fReadingBack;
 #ifdef VBOX_WITH_DXMT
     uint64_t                    nsReadbackStarted;
+    bool                        fReadbackRetried;
     bool                        fScreenInitialized;    /* A full-screen draw has initialized every texel. */
 #endif
     uint64_t                    u64ReadbackFence;      /* Incremented on each readback. */
@@ -519,7 +520,12 @@ static int dxLoadD3D11Library(RTLDRMOD *phD3D11)
 {
 #if defined(VBOX_DX_LIBRARY)
     RTERRINFOSTATIC ErrInfo;
-    int rc = SUPR3HardenedLdrLoadAppPriv(VBOX_DX_LIBRARY, phD3D11, RTLDRLOAD_FLAGS_LOCAL, RTErrInfoInitStatic(&ErrInfo));
+    uint32_t fFlags = RTLDRLOAD_FLAGS_LOCAL;
+# ifdef VBOX_WITH_DXMT
+    /* DXMT may retire its last COM reference on a worker after Release returns. */
+    fFlags |= RTLDRLOAD_FLAGS_NO_UNLOAD;
+# endif
+    int rc = SUPR3HardenedLdrLoadAppPriv(VBOX_DX_LIBRARY, phD3D11, fFlags, RTErrInfoInitStatic(&ErrInfo));
     if (RT_FAILURE(rc))
     {
         LogRel(("VMSVGA: Failed to load %s: %Rrc\n", VBOX_DX_LIBRARY, rc));
@@ -1501,6 +1507,10 @@ static int dxDeviceCreate(PVMSVGA3DBACKEND pBackend, DXDEVICE *pDXDevice)
                          D3D_RELEASE(pImmediateContext); D3D_RELEASE(pDXDevice->pDevice); D3D_RELEASE(pDevice),
                          VERR_NOT_SUPPORTED);
 
+        /* QueryInterface retained both upgraded interfaces. */
+        D3D_RELEASE(pImmediateContext);
+        D3D_RELEASE(pDevice);
+
         HRESULT hr2;
 #ifdef DEBUG
         /* Break into debugger when DX runtime detects anything unusual. */
@@ -1586,8 +1596,15 @@ static int dxDeviceCreate(PVMSVGA3DBACKEND pBackend, DXDEVICE *pDXDevice)
     }
 
     if (SUCCEEDED(hr))
-        BlitInit(&pDXDevice->Blitter, pDXDevice->pDevice, pDXDevice->pImmediateContext);
-    else
+    {
+        hr = BlitInit(&pDXDevice->Blitter, pDXDevice->pDevice, pDXDevice->pImmediateContext);
+        if (FAILED(hr))
+        {
+            LogRel(("VMSVGA: BlitInit failed: %#x\n", (unsigned)hr));
+            BlitRelease(&pDXDevice->Blitter);
+        }
+    }
+    if (FAILED(hr))
         rc = VERR_NOT_SUPPORTED;
 
     RTListInit(&pDXDevice->listPendingQueries);
@@ -1628,7 +1645,7 @@ static void dxDeviceDestroy(PVMSVGA3DBACKEND pBackend, DXDEVICE *pDevice)
 #ifdef DEBUG
     HRESULT hr2;
     ID3D11Debug *pDebug = 0;
-    hr2 = pDevice->pDevice->QueryInterface(__uuidof(ID3D11Debug), (void**)&pDebug);
+    hr2 = pDevice->pDevice ? pDevice->pDevice->QueryInterface(__uuidof(ID3D11Debug), (void**)&pDebug) : E_FAIL;
     if (SUCCEEDED(hr2))
     {
         /// @todo Use this to see whether all resources have been properly released.
@@ -3435,6 +3452,7 @@ static DECLCALLBACK(int) vmsvga3dBackInit(PPDMDEVINS pDevIns, PVGASTATE pThis, P
     AssertReturn(pBackend, VERR_NO_MEMORY);
     pThisCC->svga.p3dState->pBackend = pBackend;
 
+    pBackend->hD3D11 = NIL_RTLDRMOD;
     rc = dxLoadD3D11Library(&pBackend->hD3D11);
     AssertRC(rc);
     if (RT_SUCCESS(rc))
@@ -3453,6 +3471,15 @@ static DECLCALLBACK(int) vmsvga3dBackInit(PPDMDEVINS pDevIns, PVGASTATE pThis, P
         Log6Func(("Load D3DDisassemble: %Rrc\n", rc2));
     }
 #endif
+
+    if (RT_FAILURE(rc))
+    {
+        if (pBackend->hD3D11 != NIL_RTLDRMOD)
+            RTLdrClose(pBackend->hD3D11);
+        pThisCC->svga.p3dState->pBackend = NULL;
+        RTMemFree(pBackend);
+        return rc;
+    }
 
 #ifndef DX_STATE_TRACKER
     vmsvga3dDXInitContextMobData(&pBackend->svgaDXContext);
@@ -3733,6 +3760,7 @@ static int vmsvga3dHwScreenCreate(PVMSVGA3DSTATE pState, uint32_t cWidth, uint32
 
     p->fReadingBack = false;
 #ifdef VBOX_WITH_DXMT
+    p->fReadbackRetried = false;
     p->fScreenInitialized = false;
 #endif
     p->u64ReadbackFence = 1;
@@ -4129,6 +4157,27 @@ static uint32_t dxCollectCompletedRects(VMSVGAHWSCREEN const *p, SVGASignedRect 
 }
 
 
+#ifdef VBOX_WITH_DXMT
+/* Keep dirty rectangles across a stalled event or staging map. Issue at most
+ * one automatic retry per batch, even if no new draws arrive. */
+static bool dxReadbackTimedOut(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevice)
+{
+    VMSVGAHWSCREEN *p = pScreen->pHwScreen;
+    if (RTTimeNanoTS() - p->nsReadbackStarted < UINT64_C(5000000000))
+        return false;
+
+    LogRelMax(16, ("VMSVGA: screen readback timed out (retry=%RTbool)\n", p->fReadbackRetried));
+    dxRequeueScreenUpdates(p);
+    if (!p->fReadbackRetried && p->cUpdates && SUCCEEDED(pDXDevice->pDevice->GetDeviceRemovedReason()))
+    {
+        p->fReadbackRetried = true;
+        dxStartScreenReadback(pScreen, pDXDevice);
+        p->fReadingBack = true;
+    }
+    return true;
+}
+#endif
+
 static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen)
 {
     PVMSVGA3DSTATE pState = pThisCC->svga.p3dState;
@@ -4152,6 +4201,10 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
             dxRequeueScreenUpdates(p);
             return;
         }
+#ifdef VBOX_WITH_DXMT
+        if (hr == S_FALSE && dxReadbackTimedOut(pScreen, pDXDevice))
+            return;
+#endif
         if (hr == S_OK)
         {
             SVGASignedRect aRects[RT_ELEMENTS(p->aUpdates)];
@@ -4166,7 +4219,12 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
                 AssertContinue(pOutputTarget->pHwOutputTarget);
                 int const rc = dxHwOutputTargetReadback(pOutputTarget, pDXDevice->pImmediateContext, aRects, cRects);
                 if (rc == VINF_TRY_AGAIN)
-                    return; /* Leave the fence, submitted entries and next batch intact. */
+                {
+#ifdef VBOX_WITH_DXMT
+                    dxReadbackTimedOut(pScreen, pDXDevice);
+#endif
+                    return;
+                }
                 if (rc != VINF_SUCCESS)
                 {
                     if (RT_FAILURE(rc))
@@ -4199,6 +4257,9 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
                 --p->cUpdates;
             }
 
+#ifdef VBOX_WITH_DXMT
+            p->fReadbackRetried = false;
+#endif
             if (p->cUpdates > 0)
                 dxStartScreenReadback(pScreen, pDXDevice); /* There were screen updates since the last readback. */
             else

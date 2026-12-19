@@ -847,7 +847,13 @@ static uint32_t vbe_read_cfg(PVGASTATE pThis)
     {
         case VBE_DISPI_CFG_ID_VERSION:   val = 1; break;
         case VBE_DISPI_CFG_ID_VRAM_SIZE: val = pThis->vram_size; break;
-        case VBE_DISPI_CFG_ID_3D:        val = pThis->f3DEnabled; break;
+        case VBE_DISPI_CFG_ID_3D:
+            val = pThis->f3DEnabled;
+# if defined(VBOX_WITH_VMSVGA) && defined(VBOX_WITH_VMSVGA3D)
+            if (pThis->fVMSVGAEnabled)
+                val = pThis->svga.f3DEnabled;
+# endif
+            break;
 # ifdef VBOX_WITH_VMSVGA
         case VBE_DISPI_CFG_ID_VMSVGA:    val = pThis->fVMSVGAEnabled; break;
         case VBE_DISPI_CFG_ID_VMSVGA_DX: val = pThis->fVMSVGA10; break;
@@ -4827,6 +4833,24 @@ static DECLCALLBACK(void) vgaR3InfoPlanar(PPDMDEVINS pDevIns, PCDBGFINFOHLP pHlp
 
 /* -=-=-=-=-=- Ring 3: IBase -=-=-=-=-=- */
 
+/** The configured acceleration flag can remain set after the SVGA backend failed. */
+static DECLCALLBACK(bool) vgaR3PortIs3DEnabled(PPDMIBASE pBase)
+{
+    PVGASTATECC pThisCC = RT_FROM_MEMBER(pBase, VGASTATECC, IBase);
+    PVGASTATE   pThis   = PDMDEVINS_2_DATA(pThisCC->pDevIns, PVGASTATE);
+#ifdef VBOX_WITH_VMSVGA
+    if (pThis->fVMSVGAEnabled)
+    {
+# ifdef VBOX_WITH_VMSVGA3D
+        return pThis->svga.f3DEnabled && pThisCC->svga.p3dState != NULL;
+# else
+        return false;
+# endif
+    }
+#endif
+    return pThis->f3DEnabled;
+}
+
 /**
  * @interface_method_impl{PDMIBASE,pfnQueryInterface}
  */
@@ -4835,6 +4859,8 @@ static DECLCALLBACK(void *) vgaR3PortQueryInterface(PPDMIBASE pInterface, const 
     PVGASTATECC pThisCC = RT_FROM_MEMBER(pInterface, VGASTATECC, IBase);
     PDMIBASE_RETURN_INTERFACE(pszIID, PDMIBASE, &pThisCC->IBase);
     PDMIBASE_RETURN_INTERFACE(pszIID, PDMIDISPLAYPORT, &pThisCC->IPort);
+    static PDMIDISPLAY3DSTATUS s_Status = { vgaR3PortIs3DEnabled };
+    PDMIBASE_RETURN_INTERFACE(pszIID, PDMIDISPLAY3DSTATUS, &s_Status);
     /* pThisCC->IVBVACallbacks not used currently. */
     PDMIBASE_RETURN_INTERFACE(pszIID, PDMILEDPORTS, &pThisCC->ILeds);
     return NULL;

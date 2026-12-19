@@ -199,6 +199,18 @@ def verify(app):
                            ("Resources/VirtualBoxVM.app/Contents/MacOS/VirtualBoxVM", "--help")):
         run(app / "Contents" / binary, option, env=env, cwd=app.parent, timeout=45)
 
+    # Run against the extracted, signed binary in an isolated process.
+    probe = app.parent / "dxmt-startup"
+    test = Path(__file__).resolve().parents[2] / "src/VBox/Devices/Graphics/testcase/tstDxmtDevice.m"
+    run("xcrun", "--sdk", "macosx", "clang", "-framework", "Foundation", "-framework", "Metal",
+        test, "-o", probe)
+    result = subprocess.run([probe, app / "Contents/MacOS/VBoxDxMt.dylib"], env=env,
+                            cwd=app.parent, timeout=60)
+    if result.returncode == 77:
+        print("::warning::No Metal device on this runner. DXMT device creation is UNVERIFIED.")
+    else:
+        result.check_returncode()
+
     # Exercise the actual GUI entry point, including the Cocoa plugin.
     log = app.parent / "gui.log"
     with log.open("wb") as stream:

@@ -619,7 +619,7 @@ create_present_buffer( struct NineSwapChain9 *This,
         tmplt.bind |= PIPE_BIND_LINEAR;
     *resource = nine_resource_create_with_retry(This->base.device, This->screen, &tmplt);
 
-    *present_handle = D3DWindowBuffer_create(This, *resource, 24, true);
+    *present_handle = *resource ? D3DWindowBuffer_create(This, *resource, 24, true) : NULL;
 
     if (!*present_handle) {
         pipe_resource_reference(resource, NULL);
@@ -1111,9 +1111,9 @@ NineSwapChain9_GetFrontBufferData( struct NineSwapChain9 *This,
     struct NineSurface9 *dest_surface = NineSurface9(pDestSurface);
     struct NineDevice9 *pDevice = This->base.device;
     unsigned int width, height;
-    struct pipe_resource *temp_resource;
+    struct pipe_resource *temp_resource = NULL;
     struct NineSurface9 *temp_surface;
-    D3DWindowBuffer *temp_handle;
+    D3DWindowBuffer *temp_handle = NULL;
     D3DSURFACE_DESC desc;
     HRESULT hr;
 
@@ -1131,6 +1131,9 @@ NineSwapChain9_GetFrontBufferData( struct NineSwapChain9 *This,
     create_present_buffer(This, width, height, &temp_resource, &temp_handle);
 
     if (!temp_resource || !temp_handle) {
+        if (temp_handle)
+            ID3DPresent_DestroyD3DWindowBuffer(This->present, temp_handle);
+        pipe_resource_reference(&temp_resource, NULL);
         return D3DERR_INVALIDCALL;
     }
 
@@ -1147,18 +1150,19 @@ NineSwapChain9_GetFrontBufferData( struct NineSwapChain9 *This,
                           0, 0, &desc, &temp_surface);
     pipe_resource_reference(&temp_resource, NULL);
     if (FAILED(hr)) {
+        ID3DPresent_DestroyD3DWindowBuffer(This->present, temp_handle);
         DBG("Failed to create temp FrontBuffer surface.\n");
         return hr;
     }
 
-    ID3DPresent_FrontBufferCopy(This->present, temp_handle);
-
-    NineSurface9_CopyDefaultToMem(dest_surface, temp_surface);
+    hr = ID3DPresent_FrontBufferCopy(This->present, temp_handle);
+    if (SUCCEEDED(hr))
+        hr = NineSurface9_CopyDefaultToMem(dest_surface, temp_surface);
 
     ID3DPresent_DestroyD3DWindowBuffer(This->present, temp_handle);
     NineUnknown_Destroy(NineUnknown(temp_surface));
 
-    return D3D_OK;
+    return hr;
 }
 
 HRESULT NINE_WINAPI

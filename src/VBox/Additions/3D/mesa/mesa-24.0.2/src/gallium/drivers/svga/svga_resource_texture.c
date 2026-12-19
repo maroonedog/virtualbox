@@ -243,9 +243,23 @@ svga_texture_readback_ready(struct svga_texture *tex, unsigned usage)
    struct pipe_screen *screen = tex->b.screen;
    if (!tex->readback_fence)
       return true;
-   if (!screen->fence_finish(screen, NULL, tex->readback_fence,
-                             (usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE))
+   struct svga_winsys_screen *sws = svga_screen(screen)->sws;
+   /* A failed fence cannot become signalled later. Do not keep polling it
+    * or publish its contents. Limit synchronous waits to five seconds. */
+   int status = sws->fence_signalled(sws, tex->readback_fence, 0);
+   if (status > 0 && !(usage & PIPE_MAP_DONTBLOCK)) {
+      if (screen->fence_finish(screen, NULL, tex->readback_fence, UINT64_C(5000000000)))
+         status = 0;
+      else
+         status = sws->fence_signalled(sws, tex->readback_fence, 0);
+   }
+   if (status > 0)
       return false;
+   if (status < 0) {
+      screen->fence_reference(screen, &tex->readback_fence, NULL);
+      svga_set_texture_rendered_to(tex);
+      return false;
+   }
    screen->fence_reference(screen, &tex->readback_fence, NULL);
    return true;
 }
@@ -381,8 +395,15 @@ svga_texture_transfer_map_direct(struct svga_context *svga,
     * Do not reissue it or access guest storage while it is pending. */
    if (!svga_texture_readback_ready(tex, usage))
       return NULL;
-#endif
+   /* External writers cannot invalidate our local retry marker. */
+   const bool completed_retry = tex->readback_retry && !tex->imported && !tex->exported;
+   tex->readback_retry = false;
+   if (completed_retry)
+      svga_clear_texture_rendered_to(tex);
+   if (!completed_retry && need_tex_readback(st)) {
+#else
    if (need_tex_readback(st)) {
+#endif
       svga_surfaces_flush(svga);
 
       if (!svga->swc->force_coherent || tex->imported) {
@@ -390,14 +411,19 @@ svga_texture_transfer_map_direct(struct svga_context *svga,
          if (!readback_texture_surface(svga, surf))
             return NULL;
 #ifdef VBOX_WITH_MESA3D_NINE_SVGA
-         if (svga_can_reuse_readback(tex)) {
+         if (svga_can_reuse_readback(tex) || (usage & PIPE_MAP_DONTBLOCK)) {
             svga_context_flush(svga, &tex->readback_fence);
             if (!tex->readback_fence)
                return NULL;
             /* All direct maps check this fence before using the guest copy. */
-            tex->surface_state = SVGA_SURFACE_STATE_UPDATED;
-            if (!svga_texture_readback_ready(tex, usage))
+            if (svga_can_reuse_readback(tex))
+               tex->surface_state = SVGA_SURFACE_STATE_UPDATED;
+            if (!svga_texture_readback_ready(tex, usage)) {
+               /* Keep the fence across DONOTWAIT retries. A new GPU write
+                * cancels reuse without dropping the outstanding fence. */
+               tex->readback_retry = tex->readback_fence && (usage & PIPE_MAP_DONTBLOCK);
                return NULL;
+            }
          }
          else
 #endif
@@ -407,7 +433,12 @@ svga_texture_transfer_map_direct(struct svga_context *svga,
             svga_context_flush(svga, &fence);
             if (!fence)
                return NULL;
-            bool ready = screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
+            bool ready = screen->fence_finish(screen, NULL, fence,
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+                                              UINT64_C(5000000000));
+#else
+                                              OS_TIMEOUT_INFINITE);
+#endif
             screen->fence_reference(screen, &fence, NULL);
             if (!ready)
                return NULL;

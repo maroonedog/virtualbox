@@ -200,8 +200,8 @@ class DxmtTransfers(unittest.TestCase):
             self.assertIn("if (pThis->svga.f3DEnabled && pThisCC->svga.pSvgaR3State->" + iface + ")", caps)
         self.assertIn("(pThis->svga.f3DEnabled || pThis->svga.fVMSVGA2dGBO) && pThisCC->svga.pSvgaR3State->pFuncsGBO", caps)
         failed = body(svga, "vmsvgaR3PowerOnDevice").split("->pfnPowerOn(", 1)[1].split("3D support disabled!", 1)[1]
-        self.assertLess(failed.index("f3DEnabled = false"), failed.index("if (!fLoadState)"))
-        self.assertLess(failed.index("if (!fLoadState)"), failed.index("RT_ZERO(pThis->svga.au32DevCaps)"))
+        self.assertLess(failed.index("f3DEnabled = false"), failed.index("if (fLoadState)"))
+        self.assertLess(failed.index("if (fLoadState)"), failed.index("RT_ZERO(pThis->svga.au32DevCaps)"))
         self.assertIn("vmsvgaR3GetCaps(pThis, pThisCC, &pThis->svga.u32DeviceCaps, &pThis->svga.u32DeviceCaps2,", failed)
 
     def test_encoder_heap_growth(self):

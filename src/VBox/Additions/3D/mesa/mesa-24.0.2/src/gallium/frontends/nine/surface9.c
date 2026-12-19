@@ -538,7 +538,7 @@ NineSurface9_LockRect( struct NineSurface9 *This,
                                                 &This->transfer);
         if (no_refs)
             nine_context_get_pipe_release(This->base.base.device);
-        if (!This->transfer) {
+        if (!pLockedRect->pBits || !This->transfer) {
             DBG("texture_map failed\n");
             if (Flags & D3DLOCK_DONOTWAIT)
                 return D3DERR_WASSTILLDRAWING;
@@ -747,13 +747,13 @@ NineSurface9_CopyMemToDefault( struct NineSurface9 *This,
     NineSurface9_MarkContainerDirty(This);
 }
 
-void
+HRESULT
 NineSurface9_CopyDefaultToMem( struct NineSurface9 *This,
                                struct NineSurface9 *From )
 {
     struct pipe_context *pipe;
     struct pipe_resource *r_src = From->base.resource;
-    struct pipe_transfer *transfer;
+    struct pipe_transfer *transfer = NULL;
     struct pipe_box src_box;
     uint8_t *p_dst;
     const uint8_t *p_src;
@@ -774,9 +774,15 @@ NineSurface9_CopyDefaultToMem( struct NineSurface9 *This,
     p_src = pipe->texture_map(pipe, r_src, From->level,
                                PIPE_MAP_READ,
                                &src_box, &transfer);
+    if (!p_src || !transfer)
+        return D3DERR_INVALIDCALL;
+
     p_dst = nine_get_pointer(This->base.base.device->allocator, This->data);
 
-    assert (p_src && p_dst);
+    if (!p_dst) {
+        pipe->texture_unmap(pipe, transfer);
+        return E_OUTOFMEMORY;
+    }
 
     util_copy_rect(p_dst, This->base.info.format,
                    This->stride, 0, 0,
@@ -787,6 +793,7 @@ NineSurface9_CopyDefaultToMem( struct NineSurface9 *This,
     pipe->texture_unmap(pipe, transfer);
 
     nine_pointer_weakrelease(This->base.base.device->allocator, This->data);
+    return D3D_OK;
 }
 
 

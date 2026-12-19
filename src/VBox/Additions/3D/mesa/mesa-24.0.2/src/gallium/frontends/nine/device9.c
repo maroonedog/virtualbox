@@ -1694,9 +1694,7 @@ NineDevice9_GetRenderTargetData( struct NineDevice9 *This,
 
     user_assert(src->desc.Format != D3DFMT_NULL, D3DERR_INVALIDCALL);
 
-    NineSurface9_CopyDefaultToMem(dst, src);
-
-    return D3D_OK;
+    return NineSurface9_CopyDefaultToMem(dst, src);
 }
 
 HRESULT NINE_WINAPI

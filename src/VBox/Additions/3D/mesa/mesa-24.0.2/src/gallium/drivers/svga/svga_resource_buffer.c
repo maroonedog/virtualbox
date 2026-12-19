@@ -107,9 +107,23 @@ svga_buffer_readback_ready(struct svga_buffer *sbuf, unsigned usage)
    struct pipe_screen *screen = sbuf->b.screen;
    if (!sbuf->readback_fence)
       return true;
-   if (!screen->fence_finish(screen, NULL, sbuf->readback_fence,
-                             (usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE))
+   struct svga_winsys_screen *sws = svga_screen(screen)->sws;
+   /* A failed fence cannot become signalled later. Do not keep polling it
+    * or publish its contents. Limit synchronous waits to five seconds. */
+   int status = sws->fence_signalled(sws, sbuf->readback_fence, 0);
+   if (status > 0 && !(usage & PIPE_MAP_DONTBLOCK)) {
+      if (screen->fence_finish(screen, NULL, sbuf->readback_fence, UINT64_C(5000000000)))
+         status = 0;
+      else
+         status = sws->fence_signalled(sws, sbuf->readback_fence, 0);
+   }
+   if (status > 0)
       return false;
+   if (status < 0) {
+      screen->fence_reference(screen, &sbuf->readback_fence, NULL);
+      sbuf->dirty = true;
+      return false;
+   }
    screen->fence_reference(screen, &sbuf->readback_fence, NULL);
    return true;
 }

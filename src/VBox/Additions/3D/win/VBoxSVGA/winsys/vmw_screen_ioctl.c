@@ -508,11 +508,11 @@ vmw_ioctl_fence_signalled(struct vmw_winsys_screen *vws,
 
    ret = vws_wddm->pEnv->pfnFenceQuery(vws_wddm->pEnv->pvEnv, handle, &FenceQuery);
 
-   if (ret != 0)
-      return ret;
-
-   /* A missing or failed fence is not proof of completion. */
-   return FenceQuery.u32FenceStatus == GA_FENCE_STATUS_SIGNALED ? 0 : -1;
+   /* The winsys returns zero only for success. Preserve the distinction
+    * between pending and terminal failure for nonblocking direct maps. */
+   if (ret != 0 || FenceQuery.u32FenceStatus == GA_FENCE_STATUS_NULL)
+      return -1;
+   return FenceQuery.u32FenceStatus == GA_FENCE_STATUS_SIGNALED ? 0 : 1;
 }
 
 int

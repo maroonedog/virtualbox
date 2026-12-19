@@ -807,7 +807,7 @@ try_resolve_copy(struct svga_context *svga,
    }
 
    /* Mark surface state as RENDERED */
-   dst_tex->surface_state = SVGA_SURFACE_STATE_RENDERED;
+   svga_set_texture_rendered_to(dst_tex);
 
    return (ret == PIPE_OK);
 }

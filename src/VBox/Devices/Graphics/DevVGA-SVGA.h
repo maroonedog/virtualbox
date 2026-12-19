@@ -251,6 +251,7 @@ typedef struct
     PSSMHANDLE      pSSM;
     uint32_t        uVersion;
     uint32_t        uPass;
+    int             rc; /**< Restore result from the FIFO thread. */
 } VMSVGA_STATE_LOAD;
 typedef VMSVGA_STATE_LOAD *PVMSVGA_STATE_LOAD;
 

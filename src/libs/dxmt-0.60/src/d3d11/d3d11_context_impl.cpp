@@ -1193,7 +1193,9 @@ public:
         //   buffer->didModifyRange(NS::Range::Make(copy_offset, copy_len));
         //   return;
         // }
-        auto [ptr, staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
+        auto [ptr, staging_buffer, offset] = TryAllocateUpload(copy_len);
+        if (!ptr)
+          return;
         memcpy(ptr, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
@@ -2932,6 +2934,15 @@ public:
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
 
   std::tuple<void *, WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
+
+  std::tuple<void *, WMT::Buffer, uint64_t> TryAllocateUpload(size_t size) {
+    try {
+      return AllocateStagingBuffer(size, 16);
+    } catch (const std::bad_alloc &) {
+      ERR("DXMT: unable to allocate staging buffer for ", size, " bytes");
+      return {nullptr, WMT::Buffer{}, 0};
+    }
+  }
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
 
@@ -3809,8 +3820,12 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto dst = GetTexture(cmd.pDst)) {
-      auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
-      auto [ptr, staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+      const uint64_t bytes_per_depth_slice = uint64_t(cmd.EffectiveRows) * cmd.EffectiveBytesPerRow;
+      if (!bytes_per_depth_slice || !cmd.DstSize.depth || bytes_per_depth_slice > SIZE_MAX / cmd.DstSize.depth)
+        return;
+      auto [ptr, staging_buffer, offset] = TryAllocateUpload(size_t(bytes_per_depth_slice * cmd.DstSize.depth));
+      if (!ptr)
+        return;
       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           char *dst = ((char *)ptr) + depthSlice * bytes_per_depth_slice;

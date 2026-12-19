@@ -58,7 +58,7 @@ class NineRendering(unittest.TestCase):
     def test_readback_poll(self):
         path = SVGA / "svga_resource_texture.c"
         ready = function(path, "svga_texture_readback_ready")
-        self.assertIn("(usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE", ready)
+        self.assertIn("status > 0 && !(usage & PIPE_MAP_DONTBLOCK)", ready)
         direct = function(path, "svga_texture_transfer_map_direct")
         self.assertLess(direct.index("svga_texture_readback_ready("), direct.index("need_tex_readback("))
         self.assertIn("svga_context_flush(svga, &tex->readback_fence);", direct)
@@ -75,7 +75,7 @@ class NineRendering(unittest.TestCase):
         path = SVGA / "svga_resource_buffer.c"
         mapping = function(path, "svga_buffer_transfer_map")
         self.assertIn("st->usage & PIPE_MAP_READ", function(path, "need_buf_readback"))
-        self.assertIn("(usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE",
+        self.assertIn("status > 0 && !(usage & PIPE_MAP_DONTBLOCK)",
                       function(path, "svga_buffer_readback_ready"))
         self.assertLess(mapping.index("svga_buffer_readback_ready("), mapping.index("need_buf_readback("))
         readback = mapping.split("if (need_buf_readback")[1].split("if (usage & PIPE_MAP_WRITE)")[0]
@@ -94,7 +94,7 @@ class NineRendering(unittest.TestCase):
         self.assertNotIn("SVGA_SURFACE_STATE_UPDATED", download)
         direct = function(path, "svga_texture_transfer_map_direct")
         self.assertLess(direct.index("if (!tex->readback_fence)"), direct.index("SVGA_SURFACE_STATE_UPDATED"))
-        self.assertLess(direct.index("if (!ready)"), direct.index("svga_clear_texture_rendered_to"))
+        self.assertLess(direct.index("if (!ready)"), direct.rindex("svga_clear_texture_rendered_to"))
         # A retry polls the existing download. Only a later write needs a new one.
         for rewrite in (False, True):
             dirty, pending, submissions = True, False, 0
