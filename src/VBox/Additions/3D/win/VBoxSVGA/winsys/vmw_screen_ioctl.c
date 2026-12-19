@@ -308,27 +308,28 @@ vmw_ioctl_surface_destroy(struct vmw_winsys_screen *vws, uint32 sid)
 
 bool
 vmw_ioctl_command(struct vmw_winsys_screen *vws, int32_t cid,
-                  void *commands, uint32_t size, struct pipe_fence_handle *fence)
+                  void *commands, uint32_t size, struct pipe_fence_handle **pfence)
 {
    struct vmw_winsys_screen_wddm *vws_wddm = (struct vmw_winsys_screen_wddm *)vws;
    GAFENCEQUERY query;
    memset(&query, 0, sizeof(query));
    query.u32FenceStatus = GA_FENCE_STATUS_NULL;
 
-   /* Never submit work without storage for the completion handle. Both
-    * render callbacks own and release their kernel handle on failure. */
-   if (!fence || vws_wddm->pEnv->pfnRender(vws_wddm->pEnv->pvEnv, cid, commands, size, &query))
+   if (!pfence || !*pfence)
       return false;
+   const int rc = vws_wddm->pEnv->pfnRender(vws_wddm->pEnv->pvEnv, cid, commands, size, &query);
 
-   /* A failed initial query still carries a live handle. Only a synchronous
-    * submission or this handle's own completion can bypass the wait. */
-   const bool synced = query.u32FenceStatus == GA_FENCE_STATUS_NULL && !query.u32FenceHandle;
-   if (!synced && !query.u32FenceHandle)
+   /* No accepted commands: drop only the unused wrapper. A failed split
+    * with a handle still owns the fence protecting its accepted prefix. */
+   if (!query.u32FenceHandle && (rc || query.u32FenceStatus != GA_FENCE_STATUS_NULL)) {
+      vmw_fence_reference(vws, pfence, NULL);
       return false;
-   const uint32_t mask = synced || query.u32FenceStatus == GA_FENCE_STATUS_SIGNALED
+   }
+   /* A failed initial query still carries a live handle. */
+   const uint32_t mask = !query.u32FenceHandle || query.u32FenceStatus == GA_FENCE_STATUS_SIGNALED
                        ? SVGA_FENCE_FLAG_EXEC : 0;
-   vmw_fence_bind_wddm(fence, query.u32FenceHandle, query.u32SubmittedSeqNo, mask);
-   return true;
+   vmw_fence_bind_wddm(*pfence, query.u32FenceHandle, query.u32SubmittedSeqNo, mask);
+   return rc == 0;
 }
 
 

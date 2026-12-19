@@ -1032,7 +1032,10 @@ svga_end_query(struct pipe_context *pipe, struct pipe_query *q)
    case PIPE_QUERY_GPU_FINISHED:
       /* Flush pending commands. */
       svga_context_flush(svga, &sq->fence);
-      assert(sq->fence);
+      if (!sq->fence) {
+         sq->active = false;
+         return false;
+      }
       break;
 #endif
    case SVGA_QUERY_NUM_DRAW_CALLS:
@@ -1206,6 +1209,10 @@ svga_get_query_result(struct pipe_context *pipe,
 #ifdef VBOX_WITH_MESA3D_SVGA_GPU_FINISHED
    case PIPE_QUERY_GPU_FINISHED: {
       struct svga_winsys_screen *sws = svga_screen(svga->pipe.screen)->sws;
+      /* The winsys treats NULL as already signalled. A failed end_query
+       * has no event to poll, even when the caller ignores its return. */
+      if (!sq->fence)
+         return false;
       /* Nine polls D3DQUERYTYPE_EVENT from GetData. Only a caller asking
        * to wait may block here. Never publish a failed wait as completion. */
       int status = wait

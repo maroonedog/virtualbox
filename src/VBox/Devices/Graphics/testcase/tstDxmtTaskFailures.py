@@ -101,8 +101,12 @@ def pipelines():
     for table in ("pipelines_", "pipelines_ts_", "pipelines_gs_"):
         assert "PopulatePipeline(" + table + ", it," in cache
     assert device.count("return TryCreatePipeline(ppPipeline,") == 4
+    creation = source("d3d11/d3d11.cpp")
+    assert creation.count("return TryCreateDevice([&]") == 2
+    guard = between(creation, "template <typename Create>\nstatic HRESULT TryCreateDevice", "static HRESULT\nCreateCoreDevice")
     return r"""
 namespace dxmt {
+""" + guard + r"""
 constexpr int E_POINTER = -3;
 struct PipelineProbe {
 """ + populate + boundary + r"""
@@ -206,6 +210,11 @@ void exercise_cache() {
 }
 """ + pipelines() + r"""
 int main() {
+    using namespace dxmt;
+    assert(TryCreateDevice([]() -> HRESULT { throw bad_alloc(); }) == E_OUTOFMEMORY);
+    assert(TryCreateDevice([]() -> HRESULT { throw MTLD3DError("queue"); }) == E_FAIL);
+    assert(TryCreateDevice([]() -> HRESULT { throw 1; }) == E_FAIL);
+    assert(TryCreateDevice([] { return S_FALSE; }) == S_FALSE);
     dxmt::PipelineProbe{}.test();
     dxmt::exercise_cache();
     assert(dxmt::releases == 2);

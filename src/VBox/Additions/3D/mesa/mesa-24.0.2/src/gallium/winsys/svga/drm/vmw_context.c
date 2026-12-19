@@ -100,7 +100,7 @@ struct vmw_svga_winsys_context
 
 #if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
    struct pipe_fence_handle *reserved_fence;
-   bool submission_failed;
+   enum pipe_error batch_error;
 #endif
 
 #ifdef DEBUG
@@ -186,8 +186,11 @@ vmw_translate_to_pb_flags(unsigned flags)
 static bool
 vmw_swc_prepare_fence(struct vmw_svga_winsys_context *vswc)
 {
-   if (vswc->submission_failed)
-      return false;
+   if (!vswc->validate) {
+      vswc->validate = pb_validate_create();
+      if (!vswc->validate)
+         return false;
+   }
    if (!vswc->reserved_fence)
       vswc->reserved_fence = vmw_fence_create(vswc->vws->fence_ops, 0, 0, 0, -1);
    return vswc->reserved_fence != NULL;
@@ -213,11 +216,12 @@ vmw_swc_flush(struct svga_winsys_context *swc,
 
 #if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
    /* A fence-only flush need not have gone through command reservation. */
-   if (vswc->submission_failed ||
-       ((vswc->command.used || pfence) && !vmw_swc_prepare_fence(vswc))) {
+   if (!vswc->validate && !vswc->command.used && !pfence)
+      return PIPE_OK;
+   if ((vswc->command.used || pfence) && !vmw_swc_prepare_fence(vswc)) {
       if (pfence)
          vmw_fence_reference(vws, pfence, NULL);
-      return vswc->submission_failed ? PIPE_ERROR : PIPE_ERROR_OUT_OF_MEMORY;
+      return PIPE_ERROR_OUT_OF_MEMORY;
    }
 #endif
 
@@ -231,7 +235,13 @@ vmw_swc_flush(struct svga_winsys_context *swc,
     * pb_validate_validate releases validated buffers in its error path.
     */
 
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+   /* Relocation callbacks cannot return errors. Never dereference a
+    * relocation whose buffer could not be retained by the validation list. */
+   ret = vswc->batch_error != PIPE_OK ? vswc->batch_error : pb_validate_validate(vswc->validate);
+#else
    ret = pb_validate_validate(vswc->validate);
+#endif
    if (ret != PIPE_OK) {
       mtx_lock(&vws->cs_mutex);
       while (ret == PIPE_ERROR_RETRY) {
@@ -246,7 +256,6 @@ vmw_swc_flush(struct svga_winsys_context *swc,
       mtx_unlock(&vws->cs_mutex);
    }
 
-   assert(ret == PIPE_OK);
    if(ret == PIPE_OK) {
    
       /* Apply relocations */
@@ -275,27 +284,12 @@ vmw_swc_flush(struct svga_winsys_context *swc,
       if (vswc->reserved_fence) {
          fence = vswc->reserved_fence;
          vswc->reserved_fence = NULL;
-         if (!vmw_ioctl_command(vws, swc->cid, vswc->command.buffer, vswc->command.used, fence)) {
+         if (!vmw_ioctl_command(vws, swc->cid, vswc->command.buffer, vswc->command.used, &fence)) {
             ret = PIPE_ERROR;
-            /* A split submission may have queued a prefix. Only submit a
-             * retirement fence, never replay the commands or report success. */
-            if (!vswc->command.used ||
-                !vmw_ioctl_command(vws, swc->cid, vswc->command.buffer, 0, fence)) {
-               vmw_fence_reference(vws, &fence, NULL);
-               /* A NULL fence would discard prior GPU protection. Release
-                * validation ownership but retain references until teardown. */
+            /* Without a submitted prefix, cancel validation without
+             * pb_fence(NULL), which would remove an earlier GPU fence. */
+            if (!fence)
                pb_validate_foreach(vswc->validate, vmw_swc_unvalidate, NULL);
-               /* A failed empty flush has no submitted prefix. Its caller
-                * can request another fence without losing the context. */
-               vswc->submission_failed = vswc->command.used || vswc->region.used ||
-                                         vswc->surface.used || vswc->shader.used;
-               mtx_lock(&vws->cs_mutex);
-               cnd_broadcast(&vws->cs_cond);
-               mtx_unlock(&vws->cs_mutex);
-               if (pfence)
-                  vmw_fence_reference(vws, pfence, NULL);
-               return ret;
-            }
          }
       }
 #else
@@ -310,12 +304,23 @@ vmw_swc_flush(struct svga_winsys_context *swc,
                            vswc->base.hints);
 #endif
 
-      pb_validate_fence(vswc->validate, fence);
+      /* A split failure can still have an accepted, GPU-visible prefix. */
+      if (ret == PIPE_OK || fence)
+         pb_validate_fence(vswc->validate, fence);
       mtx_lock(&vws->cs_mutex);
       cnd_broadcast(&vws->cs_cond);
       mtx_unlock(&vws->cs_mutex);
    }
 
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+   if (ret != PIPE_OK && !fence) {
+      /* Release unsubmitted references. Recreate the empty list lazily,
+       * so even repeated allocation failures cannot poison the context. */
+      pb_validate_destroy(vswc->validate);
+      vswc->validate = NULL;
+   }
+   vswc->batch_error = PIPE_OK;
+#endif
    vswc->command.used = 0;
    vswc->command.reserved = 0;
 
@@ -447,7 +452,15 @@ vmw_swc_add_validate_buffer(struct vmw_svga_winsys_context *vswc,
    translated_flags = vmw_translate_to_pb_flags(flags);
    ret = pb_validate_add_buffer(vswc->validate, pb_buf, translated_flags,
                                 vswc->hash, &already_present);
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+   if (ret != PIPE_OK) {
+      vswc->batch_error = ret;
+      vswc->preemptive_flush = true;
+      return false;
+   }
+#else
    assert(ret == PIPE_OK);
+#endif
    return !already_present;
 }
 
@@ -732,10 +745,6 @@ vmw_swc_destroy(struct svga_winsys_context *swc)
 
 #if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
    vmw_fence_reference(vswc->vws, &vswc->reserved_fence, NULL);
-   /* Retire a failed context before dropping references to a possible
-    * submitted prefix for which no recovery fence could be obtained. */
-   if (vswc->submission_failed)
-      vmw_ioctl_context_destroy(vswc->vws, swc->cid);
 #endif
    for(i = 0; i < vswc->surface.used; ++i) {
       struct vmw_ctx_validate_item *isurf = &vswc->surface.items[i];
@@ -752,11 +761,9 @@ vmw_swc_destroy(struct svga_winsys_context *swc)
    }
 
    _mesa_hash_table_destroy(vswc->hash, NULL);
-   pb_validate_destroy(vswc->validate);
-#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
-   if (!vswc->submission_failed)
-#endif
-      vmw_ioctl_context_destroy(vswc->vws, swc->cid);
+   if (vswc->validate)
+      pb_validate_destroy(vswc->validate);
+   vmw_ioctl_context_destroy(vswc->vws, swc->cid);
 #ifdef DEBUG
    debug_flush_ctx_destroy(vswc->fctx);
 #endif

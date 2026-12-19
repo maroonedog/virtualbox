@@ -187,7 +187,7 @@ vmw_fence_bind_wddm(struct pipe_fence_handle *fence, uint32_t handle,
 
 bool
 vmw_ioctl_command(struct vmw_winsys_screen *vws, int32_t cid,
-                  void *commands, uint32_t size, struct pipe_fence_handle *fence);
+                  void *commands, uint32_t size, struct pipe_fence_handle **pfence);
 #else
 void
 vmw_ioctl_command(struct vmw_winsys_screen *vws,

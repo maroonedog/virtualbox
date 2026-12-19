@@ -191,7 +191,7 @@ class DxmtTransfers(unittest.TestCase):
         self.assertIn("[buffer contents]", bridge)
         self.assertIn("std::memset(dummy_cbuffer_info_.memory.get(), 0, dummy_cbuffer_info_.length)", ctx)
         self.assertIn("posix_memalign(&ptr, alignment, size)", read("util/wsi_platform_darwin.cpp"))
-        self.assertIn('Failed to create D3D11 device: ", e.what()', read("d3d11/d3d11.cpp"))
+        self.assertIn(r'DXMT: device creation failed: %s\n", e.what()', read("d3d11/d3d11.cpp"))
 
     def test_power_on_failure_revokes_acceleration(self):
         svga = (GRAPHICS / "DevVGA-SVGA.cpp").read_text(encoding="utf-8")
@@ -244,6 +244,8 @@ class DxmtTransfers(unittest.TestCase):
         self.assertNotIn("cpu_coherent.signal", close)
         finish = body(queue, "WaitForFinishThread")
         self.assertLess(finish.index("!retirement_.wait(internal_seq)"), finish.index("chunk.reset()"))
+        self.assertLess(finish.index("QueueDiagnostic([&]"), finish.index("logs.elements()"))
+        self.assertLess(finish.index("logs.elements()"), finish.index("cpu_coherent.signal("))
         self.assertIn("retirement_.worker_done()", finish)
         self.assertIn("retirement_.worker_done()", body(queue, "EncodingThread"))
         self.assertIn("cmd_queue_.Retire(this", read("d3d11/d3d11_device.cpp"))

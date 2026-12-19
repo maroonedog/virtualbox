@@ -32,6 +32,7 @@ code = r"""
 namespace dxmt {
 using clock = std::chrono::steady_clock;
 
+""" + part("dxmt/dxmt_command_queue.cpp", "template <typename F> static void QueueDiagnostic", "void *\nCommandChunk::") + r"""
 void *deny(size_t) { return nullptr; }
 #define malloc deny
 """ + part("dxmt/dxmt_ring_bump_allocator.hpp", "class HostBufferBlockAllocator", "template <typename Allocator") + r"""
@@ -194,6 +195,15 @@ void exercise() {
   assert(staging.allocations == 1);
   exercise_blocks();
   exercise_retirement();
+
+  std::atomic_uint retired{0};
+  std::thread worker([&] {
+    QueueDiagnostic([] { throw std::bad_alloc(); });
+    QueueDiagnostic([&] { ++retired; });
+    ++retired;
+  });
+  worker.join();
+  assert(retired == 2);
 
   SubmissionEvents events;
   Query early, late, before, next;

@@ -15,6 +15,16 @@ extern "C" void VBoxDxmtObserveCompletion(obj_handle_t, void *, void (*)(void *)
 
 namespace dxmt {
 
+// A diagnostic must never prevent a worker from signalling its fences or
+// leaving the queue. Even log formatting can allocate under memory pressure.
+template <typename F> static void QueueDiagnostic(F &&write) noexcept {
+  try {
+    write();
+  } catch (...) {
+    std::fputs("DXMT: command queue diagnostics unavailable\n", stderr);
+  }
+}
+
 void *
 CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
   return queue->AllocateCommandData(size, alignment);
@@ -90,7 +100,7 @@ void CommandQueue::Retire(void *owner, void (*schedule)(void *)) {
 #endif
 
 CommandQueue::~CommandQueue() {
-  TRACE("Destructing command queue");
+  QueueDiagnostic([] { TRACE("Destructing command queue"); });
   stopped.store(true);
   ready_for_encode++;
   ready_for_encode.notify_one();
@@ -102,7 +112,7 @@ CommandQueue::~CommandQueue() {
     auto &chunk = chunks[i];
     chunk.reset();
   };
-  TRACE("Destructed command queue");
+  QueueDiagnostic([] { TRACE("Destructed command queue"); });
 }
 
 void
@@ -144,35 +154,37 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
 
   auto pool = WMT::MakeAutoreleasePool();
 
-  switch (capture_state.getNextAction(chunk.frame_)) {
-  case CaptureState::NextAction::StartCapture: {
-    WMTCaptureInfo info;
-    auto capture_mgr = WMT::CaptureManager::sharedCaptureManager();
-    info.capture_object = device;
-    info.destination = WMTCaptureDestinationGPUTraceDocument;
-    char filename[1024];
-    std::time_t now;
-    std::time(&now);
-    std::strftime(filename, 1024, "-capture-%H-%M-%S_%m-%d-%y.gputrace", std::localtime(&now));
-    auto fileUrl = env::getUnixPath(env::getExeBaseName() + filename);
-    WARN("A new capture will be saved to ", fileUrl);
-    info.output_url.set(fileUrl.c_str());
+  QueueDiagnostic([&] {
+    switch (capture_state.getNextAction(chunk.frame_)) {
+    case CaptureState::NextAction::StartCapture: {
+      WMTCaptureInfo info;
+      auto capture_mgr = WMT::CaptureManager::sharedCaptureManager();
+      info.capture_object = device;
+      info.destination = WMTCaptureDestinationGPUTraceDocument;
+      char filename[1024];
+      std::time_t now;
+      std::time(&now);
+      std::strftime(filename, 1024, "-capture-%H-%M-%S_%m-%d-%y.gputrace", std::localtime(&now));
+      auto fileUrl = env::getUnixPath(env::getExeBaseName() + filename);
+      WARN("A new capture will be saved to ", fileUrl);
+      info.output_url.set(fileUrl.c_str());
 
-    capture_mgr.startCapture(info);
-    break;
-  }
-  case CaptureState::NextAction::StopCapture: {
-    auto capture_mgr = WMT::CaptureManager::sharedCaptureManager();
-    capture_mgr.stopCapture();
-    break;
-  }
-  case CaptureState::NextAction::Nothing: {
-    if (CaptureState::shouldCaptureNextFrame()) {
-      capture_state.scheduleNextFrameCapture(chunk.frame_ + 1);
+      capture_mgr.startCapture(info);
+      break;
     }
-    break;
-  }
-  }
+    case CaptureState::NextAction::StopCapture: {
+      auto capture_mgr = WMT::CaptureManager::sharedCaptureManager();
+      capture_mgr.stopCapture();
+      break;
+    }
+    case CaptureState::NextAction::Nothing: {
+      if (CaptureState::shouldCaptureNextFrame()) {
+        capture_state.scheduleNextFrameCapture(chunk.frame_ + 1);
+      }
+      break;
+    }
+    }
+  });
 
   // Once encoding aborts, partially recorded state must not be reused.
   // Still hand every chunk to the finish thread to retire CPU and frame fences.
@@ -201,7 +213,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
 uint32_t
 CommandQueue::EncodingThread() {
 #if ASYNC_ENCODING
-  env::setThreadName("dxmt-encode-thread");
+  QueueDiagnostic([] { env::setThreadName("dxmt-encode-thread"); });
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
@@ -217,7 +229,7 @@ CommandQueue::EncodingThread() {
     CommitChunkInternal(chunk, internal_seq);
     internal_seq++;
   }
-  TRACE("encoder thread gracefully terminates");
+  QueueDiagnostic([] { TRACE("encoder thread gracefully terminates"); });
 #if defined(__APPLE__) && defined(DXMT_NATIVE)
   retirement_.worker_done();
 #endif
@@ -227,7 +239,7 @@ CommandQueue::EncodingThread() {
 
 uint32_t
 CommandQueue::WaitForFinishThread() {
-  env::setThreadName("dxmt-finish-thread");
+  QueueDiagnostic([] { env::setThreadName("dxmt-finish-thread"); });
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
@@ -251,16 +263,18 @@ CommandQueue::WaitForFinishThread() {
       FailRecording();
     if (chunk.visibility_readback)
       chunk.visibility_readback->complete(succeeded);
-    if (status == WMTCommandBufferStatusError) {
-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
-    }
-    if (chunk.attached_cmdbuf) {
-      if (auto logs = chunk.attached_cmdbuf.logs()) {
-        for (auto &log : logs.elements()) {
-          ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+    QueueDiagnostic([&] {
+      if (status == WMTCommandBufferStatusError) {
+        ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+      }
+      if (chunk.attached_cmdbuf) {
+        if (auto logs = chunk.attached_cmdbuf.logs()) {
+          for (auto &log : logs.elements()) {
+            ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+          }
         }
       }
-    }
+    });
 
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
@@ -276,7 +290,7 @@ CommandQueue::WaitForFinishThread() {
 
     internal_seq++;
   }
-  TRACE("finishing thread gracefully terminates");
+  QueueDiagnostic([] { TRACE("finishing thread gracefully terminates"); });
 #if defined(__APPLE__) && defined(DXMT_NATIVE)
   retirement_.worker_done();
 #endif

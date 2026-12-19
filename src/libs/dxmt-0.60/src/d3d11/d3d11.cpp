@@ -6,16 +6,34 @@
 #include "util_string.hpp"
 #include "dxmt_capture.hpp"
 #include <exception>
+#include <cstdio>
+#include <new>
 
 namespace dxmt {
 #ifndef VBOX
 Logger Logger::s_instance("d3d11.log");
 #endif
 
-extern "C" HRESULT WINAPI
-D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
-                      UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels,
-                      UINT FeatureLevels, ID3D11Device **ppDevice) {
+// No C++ exception may escape through the host's D3D entry points.
+// In particular, do not allocate another formatted log message on failure.
+template <typename Create>
+static HRESULT TryCreateDevice(Create &&create) noexcept {
+  try {
+    return create();
+  } catch (const std::bad_alloc &) {
+    return E_OUTOFMEMORY;
+  } catch (const MTLD3DError &e) {
+    std::fprintf(stderr, "DXMT: device creation failed: %s\n", e.what());
+    return E_FAIL;
+  } catch (...) {
+    return E_FAIL;
+  }
+}
+
+static HRESULT
+CreateCoreDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
+                 UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels,
+                 UINT FeatureLevels, ID3D11Device **ppDevice) {
   InitReturnPtr(ppDevice);
 
   Com<IMTLDXGIAdapter> dxgi_adapter;
@@ -63,21 +81,25 @@ D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
     return E_INVALIDARG;
   }
 
-  try {
-    Logger::info(str::format("Using feature level ", devFeatureLevel));
+  Logger::info(str::format("Using feature level ", devFeatureLevel));
 
-    auto device = CreateD3D11Device(
-        CreateDXMTDevice({.device = dxgi_adapter->GetMTLDevice()}),
-        dxgi_adapter.ptr(), devFeatureLevel, Flags);
+  auto device = CreateD3D11Device(
+      CreateDXMTDevice({.device = dxgi_adapter->GetMTLDevice()}),
+      dxgi_adapter.ptr(), devFeatureLevel, Flags);
 
-    return device->QueryInterface(IID_PPV_ARGS(ppDevice));
-  } catch (const MTLD3DError &e) {
-    Logger::err(str::format("D3D11CoreCreateDevice: Failed to create D3D11 device: ", e.what()));
-    return E_FAIL;
-  }
+  return device->QueryInterface(IID_PPV_ARGS(ppDevice));
 }
 
-extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
+extern "C" HRESULT WINAPI
+D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
+                      UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels,
+                      UINT FeatureLevels, ID3D11Device **ppDevice) {
+  return TryCreateDevice([&] {
+    return CreateCoreDevice(pFactory, pAdapter, Flags, pFeatureLevels, FeatureLevels, ppDevice);
+  });
+}
+
+static HRESULT CreateDeviceAndSwapChain(
     IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software,
     UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels,
     UINT SDKVersion, const DXGI_SWAP_CHAIN_DESC *pSwapChainDesc,
@@ -142,16 +164,21 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
   if (FAILED(hr))
     return hr;
 
+  // Stage outputs until all calls that could throw have succeeded.
+  Com<IDXGISwapChain> swapChain;
+  Com<ID3D11DeviceContext> immediate;
   // Create the swap chain, if requested
   if (ppSwapChain) {
     DXGI_SWAP_CHAIN_DESC desc = *pSwapChainDesc;
-    hr = dxgiFactory->CreateSwapChain(device.ptr(), &desc, ppSwapChain);
+    hr = dxgiFactory->CreateSwapChain(device.ptr(), &desc, &swapChain);
 
     if (FAILED(hr)) {
       Logger::err("D3D11CreateDevice: Failed to create swap chain");
       return hr;
     }
   }
+  if (ppImmediateContext)
+    device->GetImmediateContext(&immediate);
   // Write back whatever info the application requested
   if (pFeatureLevel)
     *pFeatureLevel = device->GetFeatureLevel();
@@ -160,7 +187,9 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
     *ppDevice = device.ref();
 
   if (ppImmediateContext)
-    device->GetImmediateContext(ppImmediateContext);
+    *ppImmediateContext = immediate.takeOwnership();
+  if (ppSwapChain)
+    *ppSwapChain = swapChain.takeOwnership();
 
   // If we were unable to write back the device and the
   // swap chain, the application has no way of working
@@ -169,6 +198,19 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
     return S_FALSE;
 
   return S_OK;
+}
+
+extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
+    IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software,
+    UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels,
+    UINT SDKVersion, const DXGI_SWAP_CHAIN_DESC *pSwapChainDesc,
+    IDXGISwapChain **ppSwapChain, ID3D11Device **ppDevice,
+    D3D_FEATURE_LEVEL *pFeatureLevel,
+    ID3D11DeviceContext **ppImmediateContext) {
+  return TryCreateDevice([&] {
+    return CreateDeviceAndSwapChain(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels,
+                                    SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
+  });
 }
 
 #ifdef VBOX
