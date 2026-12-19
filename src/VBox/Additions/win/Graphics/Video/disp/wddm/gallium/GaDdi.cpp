@@ -3784,7 +3784,9 @@ HRESULT APIENTRY GaDdiIssueQuery(HANDLE hDevice, const D3DDDIARG_ISSUEQUERY *pDa
 
     DWORD const d3dQueryFlags = vboxDDI2D3DIssueQueryFlags(pData->Flags);
     HRESULT hr = pQuery->pQueryIf->Issue(d3dQueryFlags);
-    Assert(hr == S_OK);
+    /* An event can fail to acquire a submission fence. Propagate that
+       failure to the runtime in both debug and release drivers. */
+    Assert(hr == S_OK || (pQuery->enmType == D3DDDIQUERYTYPE_EVENT && hr == D3DERR_DRIVERINTERNALERROR));
 
     vboxVDbgPrintF(("<== " __FUNCTION__ ", hDevice(0x%p)\n", hDevice));
     return hr;
@@ -3819,7 +3821,8 @@ HRESULT APIENTRY GaDdiGetQueryData(HANDLE hDevice, const D3DDDIARG_GETQUERYDATA 
 #endif
 
     HRESULT hr = pQuery->pQueryIf->GetData(pData->pData, cbData, 0);
-    Assert(hr == S_OK || hr == S_FALSE);
+    Assert(hr == S_OK || hr == S_FALSE
+           || (pQuery->enmType == D3DDDIQUERYTYPE_EVENT && hr == D3DERR_DRIVERINTERNALERROR));
 
 #ifdef DEBUG
     /* GetData leaves the result untouched when a nonblocking poll is pending. */

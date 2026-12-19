@@ -196,6 +196,12 @@ void check_retries() {
 
 
 def event_query():
+    ddi = (Path(__file__).resolve().parents[4] / "win/Graphics/Video/disp/wddm/gallium/GaDdi.cpp").read_text(encoding="utf-8")
+    def debug_check(name):
+        body = ddi.split("HRESULT APIENTRY " + name + "(", 1)[1].split("\n}", 1)[0]
+        start = body.index("Assert(hr ==")
+        return body[start:body.index(";", start) + 1]
+
     # Use the real Issue/GetData entry points and the event branches of the
     # SVGA driver. A fake winsys rejects any attempt to poll a missing fence.
     src = (NINE / "query9.c").read_text(encoding="utf-8")
@@ -287,6 +293,17 @@ void check() {
     assert(NineQuery9_Issue(&event, D3DISSUE_END) == D3DERR_DRIVERINTERNALERROR);
     assert(NineQuery9_GetData(&event, nullptr, 0, 0) == D3DERR_DRIVERINTERNALERROR);
     assert(!q.fence && polls == 3);
+    // Exercise the DDI debug assertions with the actual Nine HRESULTs.
+    constexpr int D3DDDIQUERYTYPE_EVENT = 8;
+    struct { int enmType; } query{D3DDDIQUERYTYPE_EVENT};
+    auto pQuery = &query;
+#define Assert assert
+    HRESULT hr = NineQuery9_Issue(&event, D3DISSUE_END);
+    """ + debug_check("GaDdiIssueQuery") + r"""
+    hr = NineQuery9_GetData(&event, &value, sizeof(value), 0);
+    """ + debug_check("GaDdiGetQueryData") + r"""
+#undef Assert
+    assert(hr == D3DERR_DRIVERINTERNALERROR && value == 1);
 }
 }
 """
