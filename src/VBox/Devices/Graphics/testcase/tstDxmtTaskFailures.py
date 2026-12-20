@@ -109,9 +109,9 @@ def pipelines():
 namespace dxmt {
 struct Logger { static void deviceCreationFailed(const char *) noexcept; };
 static char diagnostic[128];
-static unsigned messages;
+static unsigned deviceCreationLogCount;
 void capture(const char *format, const char *reason) {
-    ++messages;
+    ++deviceCreationLogCount;
     std::snprintf(diagnostic, sizeof(diagnostic), format, reason);
 }
 #define LogRel(args) capture args
@@ -355,14 +355,14 @@ void exercise_cache() {
 """ + pipelines() + staging() + r"""
 int main() {
     using namespace dxmt;
-    assert(TryCreateDevice([] { return S_OK; }) == S_OK && !messages);
+    assert(TryCreateDevice([] { return S_OK; }) == S_OK && !deviceCreationLogCount);
     assert(TryCreateDevice([]() -> HRESULT { throw bad_alloc(); }) == E_OUTOFMEMORY);
     assert(string(diagnostic) == "DXMT: device creation failed: out of memory\n");
     assert(TryCreateDevice([]() -> HRESULT { throw MTLD3DError("queue: 100%"); }) == E_FAIL);
     assert(string(diagnostic) == "DXMT: device creation failed: queue: 100%\n");
     assert(TryCreateDevice([]() -> HRESULT { throw 1; }) == E_FAIL);
     assert(string(diagnostic) == "DXMT: device creation failed: unknown exception\n");
-    assert(TryCreateDevice([] { return S_FALSE; }) == S_FALSE && messages == 3);
+    assert(TryCreateDevice([] { return S_FALSE; }) == S_FALSE && deviceCreationLogCount == 3);
     staging_test::exercise();
     dxmt::PipelineProbe{}.test();
     dxmt::exercise_cache();
