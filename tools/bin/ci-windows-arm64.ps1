@@ -85,10 +85,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Guest Additions installer regression tests fai
 
 # The CD must run the installer built from this revision, not the stock
 # helper embedded in the signed Oracle base package.
-& kmk.exe @options VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxDrvInstGuest
-if ($LASTEXITCODE -ne 0) { throw "ARM64 driver installer build failed ($LASTEXITCODE)" }
+# VBoxDrvInstGuest_NAME is VBoxDrvInst. Request the installed file listed
+# in VBOX_WINDOWS_ADDITIONS_OTHER_FILES, not the internal program variable.
+$installer = "$prefix/out/win.arm64/release/bin/additions/VBoxDrvInst.exe"
+& kmk.exe @options VBOX_WDDM_ARM64_PACKAGE_X86=1 $installer
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $installer -PathType Leaf)) {
+    & kmk.exe @options -pn $installer 2>&1 | Select-String 'VBoxDrvInst(Guest)?(\.exe)?:|^VBoxDrvInstGuest_0_|^PATH_STAGE_BIN ' | Select-Object -First 30
+    throw 'ARM64 driver installer build failed'
+}
 
-# Build the modified driver targets first. Keep their output separate from a complete package.
+# Build the modified driver targets. Keep their output separate from a complete package.
 & kmk.exe @options VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxWddm VBoxDispD3D VBoxDX VBoxWddm-inf
 if ($LASTEXITCODE -ne 0) { throw "WDDM build failed ($LASTEXITCODE)" }
 $null = New-Item -ItemType Directory -Force verified-components
