@@ -1,0 +1,39 @@
+; Test fixture for tstVBoxWinDrvInstInf. No driver binary is distributed.
+[Version]
+Signature="$Windows NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider="VirtualBox Test"
+
+[DefaultInstall]
+CopyFiles=@VBoxTest.sys
+
+[DefaultInstall.Services]
+AddService=VBoxTest,0x00000002,VBoxTest_Service
+
+[DefaultInstall.NTAMD64]
+CopyFiles=@VBoxTest.sys
+
+[DefaultInstall.NTAMD64.Services]
+AddService=VBoxTest,0x00000002,VBoxTest_Service
+
+[VBoxTest_Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\VBoxTest.sys
+
+[FilesOnly]
+CopyFiles=@VBoxTest.sys
+
+[DefaultUninstall]
+DelFiles=VBoxTest.Files
+
+[DefaultUninstall.Services]
+DelService=VBoxTest
+
+[VBoxTest.Files]
+VBoxTest.sys
+
+[DestinationDirs]
+DefaultDestDir=12

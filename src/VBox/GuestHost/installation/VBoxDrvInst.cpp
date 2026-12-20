@@ -696,8 +696,10 @@ static DECLCALLBACK(RTEXITCODE) vboxDrvInstCmdInstallMain(PRTGETOPTSTATE pGetSta
     if (RT_FAILURE(rc))
         return RTEXITCODE_FAILURE;
 
-    if (!pszInfFile)
+    if (!pszInfFile || !*pszInfFile)
         return RTMsgErrorExit(RTEXITCODE_SYNTAX, "No INF file specified!\n");
+    if (pszInfSection && (!*pszInfSection || pszModel || pszPnpId || (fInstall & VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM)))
+        return RTMsgErrorExit(RTEXITCODE_SYNTAX, "Specify a non-empty --inf-section without --model, --pnp or --require-wddm");
 
     RTEXITCODE rcExit = RTEXITCODE_SUCCESS;
 
@@ -711,7 +713,10 @@ static DECLCALLBACK(RTEXITCODE) vboxDrvInstCmdInstallMain(PRTGETOPTSTATE pGetSta
         if (g_fDryrun)
             fInstall |= VBOX_WIN_DRIVERINSTALL_F_DRYRUN;
 
-        rc = VBoxWinDrvInstInstallEx(hWinDrvInst, pszInfFile, pszModel, pszPnpId, fInstall);
+        if (pszInfSection)
+            rc = VBoxWinDrvInstInstallExecuteInf(hWinDrvInst, pszInfFile, pszInfSection, fInstall);
+        else
+            rc = VBoxWinDrvInstInstallEx(hWinDrvInst, pszInfFile, pszModel, pszPnpId, fInstall);
         if (RT_SUCCESS(rc))
         {
             if (   rc == VINF_REBOOT_NEEDED
@@ -918,6 +923,9 @@ static DECLCALLBACK(RTEXITCODE) vboxDrvInstCmdUninstallMain(PRTGETOPTSTATE pGetS
     if (RT_FAILURE(rc))
         return RTEXITCODE_FAILURE;
 
+    if (pszInfSection && (!*pszInfSection || !pszInfFile || !*pszInfFile || fVBoxHost || pszModel || pszPnpId))
+        return RTMsgErrorExit(RTEXITCODE_SYNTAX, "Specify a non-empty --inf-section with only --inf-file as the target");
+
     RTEXITCODE rcExit = RTEXITCODE_SUCCESS;
 
     VBOXWINDRVINST hWinDrvInst;
@@ -932,6 +940,8 @@ static DECLCALLBACK(RTEXITCODE) vboxDrvInstCmdUninstallMain(PRTGETOPTSTATE pGetS
 
         if (fVBoxHost)
             rc = vboxDrvInstCmdUninstallVBoxHost(hWinDrvInst, fInstall);
+        else if (pszInfSection)
+            rc = VBoxWinDrvInstUninstallExecuteInf(hWinDrvInst, pszInfFile, pszInfSection, fInstall);
         else
             rc = VBoxWinDrvInstUninstall(hWinDrvInst, pszInfFile, pszModel, pszPnpId, fInstall);
         if (RT_SUCCESS(rc))
@@ -945,6 +955,8 @@ static DECLCALLBACK(RTEXITCODE) vboxDrvInstCmdUninstallMain(PRTGETOPTSTATE pGetS
 
         VBoxWinDrvInstDestroy(hWinDrvInst);
     }
+    else
+        rcExit = RTMsgErrorExit(RTEXITCODE_FAILURE, "Cannot initialize driver installer: %Rrc", rc);
 
     RTStrFree(pszInfFile);
     RTStrFree(pszInfSection);

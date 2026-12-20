@@ -30,6 +30,8 @@
 #include <iprt/err.h>
 #include <iprt/path.h>
 #include <iprt/process.h>
+#include <iprt/string.h>
+#include <iprt/system.h>
 #include <iprt/test.h>
 
 #include <VBox/err.h>
@@ -265,6 +267,186 @@ static void tstVBoxWddmInstall(RTTEST hTest, const char *pszPath)
     RTTestSubDone(hTest);
 }
 
+/** Use real INF discovery and public entry points. Only OS writes are substituted. */
+static void tstVBoxGenericInf(RTTEST hTest, const char *pszPath)
+{
+    RTTestSub(hTest, "Generic INF failures and optional services");
+    char szInf[RTPATH_MAX];
+    char szPnp[RTPATH_MAX];
+    int rc = RTPathJoin(szInf, sizeof(szInf), pszPath, "testInstallGenericSections.inf");
+    if (RT_SUCCESS(rc))
+        rc = RTPathJoin(szPnp, sizeof(szPnp), pszPath, "testInstallWddm.inf");
+    VBOXWINDRVINST hInst;
+    if (RT_SUCCESS(rc))
+        rc = VBoxWinDrvInstCreateEx(&hInst, 0, NULL, NULL);
+    RTTEST_CHECK_RC_OK(hTest, rc);
+    if (RT_FAILURE(rc))
+        return;
+
+    /* A failed SetupOpenInfFileW must not publish success with an invalid handle. */
+    PRTUTF16 pwszInf = NULL;
+    rc = RTStrToUtf16(szInf, &pwszInf);
+    RTTEST_CHECK_RC_OK(hTest, rc);
+    if (RT_SUCCESS(rc))
+    {
+        RTUTF16 wszWrongClass[] = L"Display";
+        HINF hInf = INVALID_HANDLE_VALUE;
+        RTTEST_CHECK_RC(hTest, VBoxWinDrvInfOpenEx(pwszInf, wszWrongClass, &hInf), VERR_INSTALLATION_FAILED);
+        RTTEST_CHECK(hTest, hInf == INVALID_HANDLE_VALUE);
+        if (hInf != INVALID_HANDLE_VALUE)
+            VBoxWinDrvInfClose(hInf);
+        SetLastError(ERROR_ACCESS_DENIED);
+        RTTEST_CHECK_RC(hTest, VBoxWinDrvInfOpenEx(pwszInf, NULL, &hInf), VINF_SUCCESS);
+        RTTEST_CHECK(hTest, hInf != INVALID_HANDLE_VALUE);
+        if (hInf != INVALID_HANDLE_VALUE)
+            VBoxWinDrvInfClose(hInf);
+        RTUtf16Free(pwszInf);
+    }
+
+    VBOXWINDRVINFTEST Ops;
+    VBoxWinDrvInstTestInfOps(hInst, &Ops);
+    static const struct
+    {
+        unsigned iFail;
+        uint32_t dwError;
+    } s_aFailures[] =
+    {
+        { 1, ERROR_NOT_ENOUGH_MEMORY },
+        { 2, ERROR_FILE_NOT_FOUND },
+        { 2, ERROR_INVALID_FLAGS },
+        { 2, ERROR_SUCCESS }, /* FALSE without a last error is still failure. */
+        { 3, ERROR_BADKEY },
+        { 3, ERROR_ACCESS_DENIED },
+        { 4, ERROR_SECTION_NOT_FOUND }, /* A referenced service section is missing. */
+        { 4, ERROR_FILE_NOT_FOUND },
+        { 4, ERROR_SERVICE_MARKED_FOR_DELETE },
+        { 4, ERROR_SERVICE_CANNOT_ACCEPT_CTRL },
+        { 4, ERROR_ACCESS_DENIED }
+    };
+    for (size_t i = 0; i < RT_ELEMENTS(s_aFailures); ++i)
+    {
+        RT_ZERO(Ops);
+        Ops.iFail = s_aFailures[i].iFail;
+        Ops.dwError = s_aFailures[i].dwError;
+        /* A second valid decorated section must not hide an execution failure. */
+        RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInf, 0), VERR_INSTALLATION_FAILED);
+        RTTEST_CHECK(hTest, Ops.cCopies == 1 && Ops.cUpdates == 0 && Ops.cSteps == Ops.iFail);
+        RTTEST_CHECK(hTest, Ops.cTerminated == (Ops.iFail == 1 ? 0U : 1U));
+    }
+
+    RT_ZERO(Ops);
+    Ops.dwCopyError = (uint32_t)CERT_E_UNTRUSTEDROOT;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInf, 0), VERR_INSTALLATION_FAILED);
+    RTTEST_CHECK(hTest, Ops.cCopies == 1 && Ops.cSteps == 0);
+    RT_ZERO(Ops);
+    Ops.dwCopyError = ERROR_WRONG_INF_TYPE;
+    Ops.iFail = 3;
+    Ops.dwError = ERROR_BADKEY;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInf, 0), VERR_INSTALLATION_FAILED);
+    RTTEST_CHECK(hTest, Ops.cCopies == 1 && Ops.cSteps == 3);
+
+    RT_ZERO(Ops);
+    Ops.fReboot = true;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInf, 0), VINF_REBOOT_NEEDED);
+    RTTEST_CHECK(hTest, Ops.cSteps == 4 && Ops.cTerminated == 1);
+    RT_ZERO(Ops);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstallExecuteInf(hInst, szInf, "FilesOnly", 0), VINF_SUCCESS);
+    RTTEST_CHECK(hTest, !RTUtf16Cmp(Ops.wszMain, L"FilesOnly") && !Ops.wszServices[0]);
+    RTTEST_CHECK(hTest, Ops.cSteps == 3 && Ops.cTerminated == 1);
+    RT_ZERO(Ops);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstallExecuteInf(hInst, szInf, "Missing", 0), VERR_NOT_FOUND);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstallExecuteInf(hInst, szInf, NULL, VBOX_WIN_DRIVERINSTALL_F_DRYRUN), VINF_SUCCESS);
+    RTTEST_CHECK(hTest, !Ops.cSteps && !Ops.cTerminated);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstallExecuteInf(hInst, szInf, NULL, 0), VINF_SUCCESS);
+    RTTEST_CHECK(hTest, !RTUtf16Cmp(Ops.wszMain, L"DefaultInstall"));
+    RTTEST_CHECK(hTest, !RTUtf16Cmp(Ops.wszServices, L"DefaultInstall.Services"));
+    RTTEST_CHECK(hTest, Ops.cSteps == 4 && Ops.cTerminated == 1);
+
+    RT_ZERO(Ops);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstallExecuteInf(hInst, szInf, "", 0), VERR_INVALID_PARAMETER);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstallExecuteInf(hInst, szInf, "FilesOnly",
+                                                           VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM), VERR_INVALID_PARAMETER);
+    RTTEST_CHECK(hTest, !Ops.cCopies && !Ops.cUpdates && !Ops.cSteps);
+
+    char szOther[RTPATH_MAX];
+    RTTEST_CHECK_RC_OK(hTest, RTPathJoin(szOther, sizeof(szOther), pszPath, "testInstallNoPnPId.inf"));
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szOther, 0), VERR_NOT_FOUND);
+    RTTEST_CHECK(hTest, !Ops.cCopies && !Ops.cUpdates && !Ops.cSteps);
+    RTTEST_CHECK_RC_OK(hTest, RTPathJoin(szOther, sizeof(szOther), pszPath, "testInstallFilesOnly.inf"));
+    Ops.fDelayedCopy = true;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szOther, 0), VINF_REBOOT_NEEDED);
+    RTTEST_CHECK(hTest, Ops.cCopies == 1 && Ops.cSteps == 3 && Ops.cTerminated == 1);
+    RT_ZERO(Ops);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstallExecuteInf(hInst, szOther, NULL, 0), VINF_SUCCESS);
+    RTTEST_CHECK(hTest, !RTUtf16ICmp(Ops.wszMain, L"DefaultInstall.NTAMD64") && !Ops.wszServices[0]);
+    RTTEST_CHECK(hTest, Ops.cSteps == 3 && Ops.cTerminated == 1);
+    RT_ZERO(Ops);
+    Ops.fDelayedCopy = true;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInf, 0), VINF_REBOOT_NEEDED);
+    RTTEST_CHECK(hTest, Ops.cSteps == 4);
+    RT_ZERO(Ops);
+    Ops.fDelayedCopy = true;
+    Ops.iFail = 4;
+    Ops.dwError = ERROR_FILE_NOT_FOUND;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInf, 0), VERR_INSTALLATION_FAILED);
+    RTTEST_CHECK(hTest, Ops.cSteps == 4);
+
+    RT_ZERO(Ops);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstUninstallExecuteInf(hInst, szInf, "Missing", 0), VERR_NOT_FOUND);
+    RTTEST_CHECK(hTest, !Ops.cSteps && !Ops.cTerminated);
+    Ops.iFail = 4;
+    Ops.dwError = ERROR_ACCESS_DENIED;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstUninstallExecuteInf(hInst, szInf, "DefaultUninstall", 0), VERR_INSTALLATION_FAILED);
+    RTTEST_CHECK(hTest, !RTUtf16Cmp(Ops.wszMain, L"DefaultUninstall"));
+    RTTEST_CHECK(hTest, !RTUtf16Cmp(Ops.wszServices, L"DefaultUninstall.Services"));
+    RTTEST_CHECK(hTest, Ops.cSteps == 4 && Ops.cTerminated == 1);
+    RT_ZERO(Ops);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstUninstallExecuteInf(hInst, szInf, NULL, 0), VINF_SUCCESS);
+    RTTEST_CHECK(hTest, !RTUtf16Cmp(Ops.wszMain, L"DefaultUninstall"));
+    RTTEST_CHECK(hTest, !RTUtf16Cmp(Ops.wszServices, L"DefaultUninstall.Services"));
+    RTTEST_CHECK(hTest, Ops.cSteps == 4 && Ops.cTerminated == 1);
+
+    RT_ZERO(Ops);
+    RTTEST_CHECK_RC_OK(hTest, RTPathJoin(szOther, sizeof(szOther), pszPath, "testInstallDefaultInstallWithServiceSection.inf"));
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szOther, 0), VINF_SUCCESS);
+    RTTEST_CHECK(hTest, !RTUtf16Cmp(Ops.wszMain, L"DefaultInstall"));
+    RTTEST_CHECK(hTest, !RTUtf16ICmp(Ops.wszServices, L"DefaultInstall.NTAMD64.Services") && Ops.cSteps == 4);
+
+    /* Device installs must not replay the DDInstall section without a device context. */
+    RT_ZERO(Ops);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szPnp, 0), VINF_SUCCESS);
+    RTTEST_CHECK(hTest, Ops.cUpdates == 1 && !Ops.cCopies && !Ops.cSteps);
+    RT_ZERO(Ops);
+    Ops.dwUpdateError = ERROR_NO_DRIVER_SELECTED;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szPnp, 0), VERR_INSTALLATION_FAILED);
+    RTTEST_CHECK(hTest, Ops.cUpdates == 1 && !Ops.cCopies && !Ops.cSteps);
+    RT_ZERO(Ops);
+    Ops.dwUpdateError = ERROR_NO_SUCH_DEVINST;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szPnp, 0), VINF_SUCCESS);
+    RTTEST_CHECK(hTest, Ops.cUpdates == 1 && Ops.cCopies == 1 && !Ops.cSteps);
+    RT_ZERO(Ops);
+    Ops.dwUpdateError = ERROR_NO_SUCH_DEVINST;
+    Ops.dwCopyError = ERROR_WRONG_INF_TYPE;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szPnp, 0), VERR_INSTALLATION_FAILED);
+    RTTEST_CHECK(hTest, Ops.cUpdates == 1 && Ops.cCopies == 1 && !Ops.cSteps);
+
+    VBoxWinDrvInstSetOsVersion(hInst, RTSYSTEM_MAKE_NT_VERSION(99, 0, 0));
+    RT_ZERO(Ops);
+    Ops.dwUpdateError = ERROR_LINE_NOT_FOUND;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szPnp, 0), VERR_INSTALLATION_FAILED);
+    RTTEST_CHECK(hTest, Ops.cUpdates == 1 && !Ops.cSteps);
+    RT_ZERO(Ops);
+    Ops.dwUpdateError = ERROR_LINE_NOT_FOUND;
+    Ops.iFail = 4;
+    Ops.dwError = ERROR_ACCESS_DENIED;
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInf, 0), VERR_INSTALLATION_FAILED);
+    RTTEST_CHECK(hTest, Ops.cUpdates == 1 && Ops.cSteps == 4);
+
+    VBoxWinDrvInstTestInfOps(hInst, NULL);
+    VBoxWinDrvInstDestroy(hInst);
+    RTTestSubDone(hTest);
+}
+
 int main(int argc, char **argv)
 {
     /*
@@ -310,6 +492,7 @@ int main(int argc, char **argv)
 
         rc = tstVBoxDrvInstTestPath(&Ctx, szTestPath);
         tstVBoxWddmInstall(hTest, szTestPath);
+        tstVBoxGenericInf(hTest, szTestPath);
 
         VBoxWinDrvInstDestroy(hWinDrvInst);
 

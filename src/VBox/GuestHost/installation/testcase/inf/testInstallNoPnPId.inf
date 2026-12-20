@@ -1,0 +1,19 @@
+; Test fixture for tstVBoxWinDrvInstInf. No driver binary is distributed.
+[Version]
+Signature="$Windows NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider="VirtualBox Test"
+
+[Manufacturer]
+%Vendor%=VBoxTest,NTAMD64
+
+[VBoxTest.NTAMD64]
+%Device%=VBoxTest_Install
+
+[VBoxTest_Install]
+CopyFiles=@VBoxTest.sys
+
+[Strings]
+Vendor="VirtualBox Test"
+Device="Missing device ID"

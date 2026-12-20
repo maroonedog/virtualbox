@@ -642,8 +642,11 @@ int VBoxWinDrvInfOpenEx(PCRTUTF16 pwszInfFile, PRTUTF16 pwszClassName, HINF *phI
 {
     HINF hInf = SetupOpenInfFileW(pwszInfFile, pwszClassName, INF_STYLE_WIN4, NULL /*__in PUINT ErrorLine */);
     *phInf = hInf;
-    if (hInf != INVALID_HANDLE_VALUE)
-        return VBoxWinDrvInstErrorFromWin32(GetLastError());
+    if (hInf == INVALID_HANDLE_VALUE)
+    {
+        DWORD const dwErr = GetLastError();
+        return dwErr ? VBoxWinDrvInstErrorFromWin32(dwErr) : VERR_INSTALLATION_FAILED;
+    }
     return VINF_SUCCESS;
 }
 
@@ -661,10 +664,14 @@ int VBoxWinDrvInfOpen(PCRTUTF16 pwszInfFile, HINF *phInf)
     int     rc;
     GUID    guid = {};
     RTUTF16 wszClassName[MAX_CLASS_NAME_LEN] = {};
+    *phInf = INVALID_HANDLE_VALUE;
     if (SetupDiGetINFClassW(pwszInfFile, &guid, wszClassName, RT_ELEMENTS(wszClassName), NULL))
         rc = VBoxWinDrvInfOpenEx(pwszInfFile, wszClassName, phInf);
     else
-        rc = VBoxWinDrvInstErrorFromWin32(GetLastError());
+    {
+        DWORD const dwErr = GetLastError();
+        rc = dwErr ? VBoxWinDrvInstErrorFromWin32(dwErr) : VERR_INSTALLATION_FAILED;
+    }
     return rc;
 }
 
@@ -894,6 +901,8 @@ int VBoxWinDrvInfQueryFirstPnPId(HINF hInf, PRTUTF16 pwszModel, PRTUTF16 *ppwszP
     int rc = vboxWinDrvInfQueryContext(hInf, pwszModel, NULL, &InfCtx);
     if (RT_SUCCESS(rc))
     {
+        if (SetupGetFieldCount(&InfCtx) < 2)
+            return VERR_NOT_FOUND;
         rc = VBoxWinDrvInfQueryKeyValue(&InfCtx, 2, &pwszPnPId, NULL);
         if (RT_SUCCESS(rc))
             *ppwszPnPId = pwszPnPId;
@@ -941,10 +950,11 @@ static DECLCALLBACK(int) vboxWinDrvInfQuerySvcNameCallback(HINF hInf, PCRTUTF16 
  * @param   hInf                INF file handle to query parameters from.
  * @param   pParms              Where to store the determined parameters on success.
  * @param   fForce              Whether to overwrite already set parameters or not.
+ * @param   fInstalling         Require a device ID for device installs. Allow service-free primitive sections.
  *
  * @note    Only can deal with primitive drivers or, for normal drivers, with the first model / PnP ID found for now.
  */
-int VBoxWinDrvInfQueryParms(HINF hInf, PVBOXWINDRVINFPARMS pParms, bool fForce)
+int VBoxWinDrvInfQueryParms(HINF hInf, PVBOXWINDRVINFPARMS pParms, bool fForce, bool fInstalling)
 {
     /* Get the INF type first. */
     PRTUTF16 pwszMainSection;
@@ -952,11 +962,16 @@ int VBoxWinDrvInfQueryParms(HINF hInf, PVBOXWINDRVINFPARMS pParms, bool fForce)
     if (enmType == VBOXWINDRVINFTYPE_INVALID)
         return VERR_INVALID_PARAMETER;
 
+    if (!pwszMainSection)
+        return VERR_NO_MEMORY;
     int rc = VINF_SUCCESS;
 
     if (enmType == VBOXWINDRVINFTYPE_PRIMITIVE)
     {
-        pParms->pwszSection = RTUtf16Dup(pwszMainSection);
+        RTUtf16Free(pParms->pwszSection);
+        pParms->pwszSection = pwszMainSection;
+        if (fInstalling && pParms->pwszPnpId)
+            return VERR_INVALID_PARAMETER;
 
         /*
          * Primitive drivers don't have a model, so we need to use the service (driver) name instead.
@@ -988,7 +1003,11 @@ int VBoxWinDrvInfQueryParms(HINF hInf, PVBOXWINDRVINFPARMS pParms, bool fForce)
                         rc = VERR_NO_MEMORY;
                 }
             }
-            else /* No services found; INF is invalid. */
+            else if (   fInstalling && rc == VERR_NOT_FOUND
+                     && SetupGetLineCountW(hInf, L"DefaultInstall.Services") < 0
+                     && SetupGetLineCountW(hInf, L"DefaultInstall" VBOXWINDRVINF_DOT_NT_NATIVE_ARCH_STR ".Services") < 0)
+                rc = VINF_SUCCESS; /* File/registry directives only, no service to model. */
+            else
                 rc = VERR_INVALID_PARAMETER;
         }
     }
@@ -1031,11 +1050,19 @@ int VBoxWinDrvInfQueryParms(HINF hInf, PVBOXWINDRVINFPARMS pParms, bool fForce)
                     RTUtf16Free(pParms->pwszPnpId);
                     pParms->pwszPnpId = NULL;
                 }
-                /* ignore rc */ VBoxWinDrvInfQueryFirstPnPId(hInf,
-                                                             pParms->pwszModel, &pParms->pwszPnpId);
+                /* Store enumeration tolerates missing IDs. An installation must
+                   never treat a device INF as a primitive after a lookup failure. */
+                if (RT_SUCCESS(rc))
+                {
+                    int const rcId = VBoxWinDrvInfQueryFirstPnPId(hInf, pParms->pwszModel, &pParms->pwszPnpId);
+                    if (fInstalling && RT_FAILURE(rcId))
+                        rc = rcId;
+                }
             }
         }
 
+        if (fInstalling && RT_SUCCESS(rc) && (!pParms->pwszPnpId || !*pParms->pwszPnpId))
+            rc = VERR_INVALID_PARAMETER;
         RTUtf16Free(pwszMainSection);
     }
 

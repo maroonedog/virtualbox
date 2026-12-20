@@ -76,6 +76,23 @@ typedef struct VBOXWINDRVINSTPARMS
 typedef VBOXWINDRVINSTPARMS *PVBOXWINDRVINSTPARMS;
 
 #ifdef TESTCASE
+/** Per-installer SetupAPI fault injection. A test build never executes INF directives. */
+typedef struct VBOXWINDRVINFTEST
+{
+    unsigned iFail;       /**< 1 = queue, 2 = files, 3 = registry, 4 = services. Zero for success. */
+    uint32_t dwError;
+    uint32_t dwUpdateError;
+    uint32_t dwCopyError;
+    unsigned cUpdates;
+    unsigned cCopies;
+    unsigned cSteps;
+    unsigned cTerminated;
+    RTUTF16  wszMain[VBOXWINDRVINF_MAX_SECTION_NAME_LEN + 1];
+    RTUTF16  wszServices[VBOXWINDRVINF_MAX_SECTION_NAME_LEN + 1];
+    bool     fDelayedCopy;
+    bool     fReboot;
+} VBOXWINDRVINFTEST;
+void VBoxWinDrvInstTestInfOps(VBOXWINDRVINST hDrvInst, VBOXWINDRVINFTEST *pOps);
 void VBoxWinDrvInstTestWddmResult(VBOXWINDRVINST hDrvInst, uint32_t dwUpdate, uint32_t dwService, bool fReboot,
                                   uint32_t dwType = SERVICE_KERNEL_DRIVER, uint32_t dwState = SERVICE_RUNNING,
                                   uint32_t dwStart = SERVICE_DEMAND_START,
