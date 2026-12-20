@@ -891,13 +891,49 @@ DECLCALLBACK(void) vmsvgaR3PortSetViewport(PPDMIDISPLAYPORT pInterface, uint32_t
 }
 
 
+/** Replay an update which may have preceded the definition of a 2D screen. */
+static void vmsvgaR3Refresh2DMode(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen)
+{
+    if (   !pThis->svga.fEnabled
+        || pThis->svga.f3DEnabled
+        || !pScreen->fDefined
+        || (pScreen->fuScreen & (SVGA_SCREEN_DEACTIVATE | SVGA_SCREEN_BLANKING))
+        || pScreen->idScreen >= pThis->cMonitors
+        || !pScreen->cWidth || pScreen->cWidth > UINT16_MAX
+        || !pScreen->cHeight || pScreen->cHeight > UINT16_MAX
+        || pScreen->xOrigin < INT16_MIN || pScreen->xOrigin > INT16_MAX
+        || pScreen->yOrigin < INT16_MIN || pScreen->yOrigin > INT16_MAX
+        || !pScreen->cBpp || pScreen->cBpp > 32
+        || pScreen->cbPitch < pScreen->cWidth * ((pScreen->cBpp + 7) / 8))
+        return;
+
+    if (pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET)
+    {
+        /* DEFINE allocates an empty target. BIND/UPDATE publishes its first
+         * image. Only replay a target that already has a saved bitmap. */
+        VMSVGAOUTPUTTARGET * const pTarget = pScreen->pScreenOutputTarget;
+        if (   !pThis->svga.fVMSVGA2dGBO || !pTarget
+            || !pTarget->desc.pvOutputBuffer || !ASMAtomicReadU64(&pTarget->u64UpdateSequenceNumber)
+            || pScreen->cBpp != 32 || pScreen->cbPitch != pScreen->cWidth * 4
+            || pScreen->cHeight > pTarget->desc.cbOutputBuffer / pScreen->cbPitch)
+            return;
+    }
+    else if (   !pThisCC->pbVRam || pScreen->offVRAM >= pThis->vram_size
+             || pScreen->cHeight > (pThis->vram_size - pScreen->offVRAM) / pScreen->cbPitch)
+        return;
+
+    vmsvgaR3UpdateScreen(pThisCC, pScreen, 0, 0, pScreen->cWidth, pScreen->cHeight);
+}
+
+
 /**
  * Updating screen information in API
  *
- * @param   pThis       The The shared VGA/VMSVGA instance data.
+ * @param   pThis       The shared VGA/VMSVGA instance data.
  * @param   pThisCC     The VGA/VMSVGA state for ring-3.
+ * @param   fModeChange FIFO mode change, not a monitor position report.
  */
-static void vmsvgaR3VBVAResize(PVGASTATE pThis, PVGASTATECC pThisCC)
+static void vmsvgaR3VBVAResize(PVGASTATE pThis, PVGASTATECC pThisCC, bool fModeChange)
 {
     int rc;
 
@@ -957,6 +993,8 @@ static void vmsvgaR3VBVAResize(PVGASTATE pThis, PVGASTATECC pThisCC)
         void *pvVRAM = pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET ? NULL : pThisCC->pbVRam;
         rc = pThisCC->pDrv->pfnVBVAResize(pThisCC->pDrv, &view, &screen, pvVRAM, /*fResetInputMapping=*/ true);
         AssertRC(rc);
+        if (fModeChange && rc == VINF_SUCCESS)
+            vmsvgaR3Refresh2DMode(pThis, pThisCC, pScreen);
     }
 }
 
@@ -993,7 +1031,7 @@ DECLCALLBACK(void) vmsvgaR3PortReportMonitorPositions(PPDMIDISPLAYPORT pInterfac
         pSVGAState->aScreens[i].fModified = true;
     }
 
-    vmsvgaR3VBVAResize(pThis, pThisCC);
+    vmsvgaR3VBVAResize(pThis, pThisCC, false /* fModeChange */);
 }
 
 #endif /* IN_RING3 */
@@ -1703,7 +1741,7 @@ int vmsvgaR3ChangeMode(PVGASTATE pThis, PVGASTATECC pThisCC)
         uint32_t const cbPitch = pThis->svga.cbScanline
                                ? pThis->svga.cbScanline
                                : (uint32_t)pThis->svga.uWidth * (RT_ALIGN(pThis->svga.uBpp, 8) / 8);
-        ASSERT_GUEST_RETURN(pThis->svga.uHeight <= pThis->vram_size / cbPitch, VERR_INVALID_STATE);
+        ASSERT_GUEST_RETURN(cbPitch && pThis->svga.uHeight <= pThis->vram_size / cbPitch, VERR_INVALID_STATE);
 
         pScreen->fDefined  = true;
         pScreen->fModified = true;
@@ -1733,7 +1771,7 @@ int vmsvgaR3ChangeMode(PVGASTATE pThis, PVGASTATECC pThisCC)
             }
         }
 
-        vmsvgaR3VBVAResize(pThis, pThisCC);
+        vmsvgaR3VBVAResize(pThis, pThisCC, true /* fModeChange */);
     }
     else
     {
@@ -1745,7 +1783,7 @@ int vmsvgaR3ChangeMode(PVGASTATE pThis, PVGASTATECC pThisCC)
         pThis->svga.uHeight = VMSVGA_VAL_UNINITIALIZED;
         pThis->svga.uBpp    = pThis->svga.uHostBpp;
 
-        vmsvgaR3VBVAResize(pThis, pThisCC);
+        vmsvgaR3VBVAResize(pThis, pThisCC, true /* fModeChange */);
     }
 
     /* Last stuff. For the VGA device screenshot. */
@@ -5903,11 +5941,12 @@ static void vmsvgaR3FifoPendingActions(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGA
     {
         vmsvgaR3ChangeMode(pThis, pThisCC);
 # ifdef VBOX_WITH_VMSVGA3D
-        if (pThis->svga.f3DEnabled && pThisCC->svga.p3dState != NULL)
-        {
-            /** @todo Implement !f3DEnabled and fVMSVGA2dGBO cases to prevent an occasional blank screens on VM startup */
+        /* Software screens were notified by vmsvgaR3VBVAResize. A GBO
+         * device may have a 3D state object but no 3D backend. */
+        if (   pThis->svga.f3DEnabled && pThisCC->svga.p3dState
+            && pThisCC->svga.pSvgaR3State->pFuncs3D
+            && pThisCC->svga.pSvgaR3State->pFuncs3D->pfnChangeMode)
             vmsvga3dChangeMode(pThisCC);
-        }
 # endif
     }
 
@@ -7305,6 +7344,8 @@ static int vmsvgaR3LoadExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATE pThis, PVGASTATECC
 
                         rc = pHlp->pfnSSMGetMem(pSSM, pScreen->pScreenOutputTarget->desc.pvOutputBuffer, u32);
                         AssertLogRelRCReturn(rc, rc);
+                        if (!pThis->svga.f3DEnabled && pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET)
+                            ASMAtomicWriteU64(&pScreen->pScreenOutputTarget->u64UpdateSequenceNumber, 1);
                     }
                 }
             }

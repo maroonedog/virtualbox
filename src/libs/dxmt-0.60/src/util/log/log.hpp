@@ -46,6 +46,7 @@ public:
   static void info(const std::string &message);
   static void warn(const std::string &message);
   static void err(const std::string &message);
+  static void deviceCreationFailed(const char *detail) noexcept;
   static void log(LogLevel level, const std::string &message);
 
 #ifndef VBOX

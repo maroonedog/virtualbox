@@ -8,6 +8,7 @@
  * See <https://github.com/doitsujin/dxvk/blob/master/LICENSE>
  */
 
+#include <cstdio>
 #include <iostream>
 #include <utility>
 
@@ -64,6 +65,16 @@ void Logger::err(const std::string &message) {
   s_instance.emitMsg(LogLevel::Error, message);
 #else
   LogRel(("%s\n", message.c_str()));
+#endif
+}
+
+// The device factory also calls this from its out-of-memory handler.
+// Avoid constructing a std::string and keep the reason in the VM release log.
+void Logger::deviceCreationFailed(const char *detail) noexcept {
+#ifdef VBOX
+  LogRel(("DXMT: device creation failed: %s\n", detail));
+#else
+  std::fprintf(stderr, "DXMT: device creation failed: %s\n", detail);
 #endif
 }
 

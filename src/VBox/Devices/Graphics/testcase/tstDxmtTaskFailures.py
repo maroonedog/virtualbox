@@ -104,8 +104,21 @@ def pipelines():
     creation = source("d3d11/d3d11.cpp")
     assert creation.count("return TryCreateDevice([&]") == 2
     guard = between(creation, "template <typename Create>\nstatic HRESULT TryCreateDevice", "static HRESULT\nCreateCoreDevice")
+    diagnostic = between(source("util/log/log.cpp"), "void Logger::deviceCreationFailed(", "void Logger::log(")
     return r"""
 namespace dxmt {
+struct Logger { static void deviceCreationFailed(const char *) noexcept; };
+static char diagnostic[128];
+static unsigned messages;
+void capture(const char *format, const char *reason) {
+    ++messages;
+    std::snprintf(diagnostic, sizeof(diagnostic), format, reason);
+}
+#define LogRel(args) capture args
+#define VBOX
+""" + diagnostic + r"""
+#undef VBOX
+#undef LogRel
 """ + guard + r"""
 constexpr int E_POINTER = -3;
 struct PipelineProbe {
@@ -211,10 +224,14 @@ void exercise_cache() {
 """ + pipelines() + r"""
 int main() {
     using namespace dxmt;
+    assert(TryCreateDevice([] { return S_OK; }) == S_OK && !messages);
     assert(TryCreateDevice([]() -> HRESULT { throw bad_alloc(); }) == E_OUTOFMEMORY);
-    assert(TryCreateDevice([]() -> HRESULT { throw MTLD3DError("queue"); }) == E_FAIL);
+    assert(string(diagnostic) == "DXMT: device creation failed: out of memory\n");
+    assert(TryCreateDevice([]() -> HRESULT { throw MTLD3DError("queue: 100%"); }) == E_FAIL);
+    assert(string(diagnostic) == "DXMT: device creation failed: queue: 100%\n");
     assert(TryCreateDevice([]() -> HRESULT { throw 1; }) == E_FAIL);
-    assert(TryCreateDevice([] { return S_FALSE; }) == S_FALSE);
+    assert(string(diagnostic) == "DXMT: device creation failed: unknown exception\n");
+    assert(TryCreateDevice([] { return S_FALSE; }) == S_FALSE && messages == 3);
     dxmt::PipelineProbe{}.test();
     dxmt::exercise_cache();
     assert(dxmt::releases == 2);

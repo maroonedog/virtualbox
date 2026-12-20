@@ -191,7 +191,7 @@ class DxmtTransfers(unittest.TestCase):
         self.assertIn("[buffer contents]", bridge)
         self.assertIn("std::memset(dummy_cbuffer_info_.memory.get(), 0, dummy_cbuffer_info_.length)", ctx)
         self.assertIn("posix_memalign(&ptr, alignment, size)", read("util/wsi_platform_darwin.cpp"))
-        self.assertIn(r'DXMT: device creation failed: %s\n", e.what()', read("d3d11/d3d11.cpp"))
+        self.assertIn("Logger::deviceCreationFailed(e.what())", read("d3d11/d3d11.cpp"))
 
     def test_power_on_failure_revokes_acceleration(self):
         svga = (GRAPHICS / "DevVGA-SVGA.cpp").read_text(encoding="utf-8")

@@ -270,8 +270,12 @@ typedef struct VMSVGAHWSCREEN
     bool                        fReadingBack;
 #ifdef VBOX_WITH_DXMT
     uint64_t                    nsReadbackStarted;
-    bool                        fReadbackRetried;
-    bool                        fScreenInitialized;    /* A full-screen draw has initialized every texel. */
+    uint64_t                    nsReadbackRetry;
+    uint32_t                    cReadbackFailures;
+    bool                        fReadbackDeviceLost;
+    bool                        fPrimaryCopied;        /* Primary may finish before a secondary target. */
+    bool                        fOverflow;
+    SVGASignedRect              overflowRect;          /* Extra unsent slot if all ring entries are in flight. */
 #endif
     uint64_t                    u64ReadbackFence;      /* Incremented on each readback. */
     uint32_t                    idxLastUpdate;         /* Index in aUpdates where last updates start. */
@@ -1605,7 +1609,10 @@ static int dxDeviceCreate(PVMSVGA3DBACKEND pBackend, DXDEVICE *pDXDevice)
         }
     }
     if (FAILED(hr))
+    {
+        LogRel(("VMSVGA: DX device initialization failed: %#x\n", (unsigned)hr));
         rc = VERR_NOT_SUPPORTED;
+    }
 
     RTListInit(&pDXDevice->listPendingQueries);
 #ifdef VBOX_WITH_DXMT
@@ -1746,8 +1753,12 @@ static DXDEVICE *dxDeviceGet(PVMSVGA3DSTATE p3dState)
 {
     DXDEVICE *pDXDevice = &p3dState->pBackend->dxDevice;
 #ifdef DEBUG
-    HRESULT hr = pDXDevice->pDevice->GetDeviceRemovedReason();
-    Assert(SUCCEEDED(hr));
+    if (pDXDevice->pDevice)
+    {
+        HRESULT const hr = pDXDevice->pDevice->GetDeviceRemovedReason();
+        if (FAILED(hr))
+            LogRelMax(4, ("VMSVGA: DX device removed: %#x\n", (unsigned)hr));
+    }
 #endif
     return pDXDevice;
 }
@@ -3760,8 +3771,21 @@ static int vmsvga3dHwScreenCreate(PVMSVGA3DSTATE pState, uint32_t cWidth, uint32
 
     p->fReadingBack = false;
 #ifdef VBOX_WITH_DXMT
-    p->fReadbackRetried = false;
-    p->fScreenInitialized = false;
+    AssertReturn(pDXDevice->pImmediateContext, VERR_INVALID_STATE);
+    /* Dirty rectangles may be coalesced before the first full-screen draw.
+       Initialize the gaps once, in order on the same immediate context. */
+    FLOAT const aBlack[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    pDXDevice->pImmediateContext->ClearRenderTargetView(p->pScreenTextureRTV, aBlack);
+    hr = pDXDevice->pDevice->GetDeviceRemovedReason();
+    if (FAILED(hr))
+    {
+        LogRelMax(16, ("VMSVGA: device lost initializing screen: %#x\n", (unsigned)hr));
+        return VERR_NOT_AVAILABLE;
+    }
+    p->cReadbackFailures = 0;
+    p->nsReadbackRetry = 0;
+    p->fReadbackDeviceLost = false;
+    p->fOverflow = false;
 #endif
     p->u64ReadbackFence = 1;
     p->idxLastUpdate = 0;
@@ -4126,6 +4150,7 @@ static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevi
     pDXDevice->pImmediateContext->Flush();
 #ifdef VBOX_WITH_DXMT
     p->nsReadbackStarted = RTTimeNanoTS();
+    p->fPrimaryCopied = false;
 #endif
 
     ++p->u64ReadbackFence; /* vmsvga3dBackProcessPendingTasks will update rectangles with lower u64ReadbackFences. */
@@ -4134,8 +4159,40 @@ static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevi
 }
 
 
+#ifdef VBOX_WITH_DXMT
+static void dxExpandScreenRect(SVGASignedRect &r, SVGASignedRect const &updateRect)
+{
+    r.left   = RT_MIN(r.left,   updateRect.left);
+    r.top    = RT_MIN(r.top,    updateRect.top);
+    r.right  = RT_MAX(r.right,  updateRect.right);
+    r.bottom = RT_MAX(r.bottom, updateRect.bottom);
+}
+
+
+/* Called only after retiring or abandoning the submitted generation. */
+static void dxDrainScreenOverflow(VMSVGAHWSCREEN *p)
+{
+    if (p->fOverflow)
+    {
+        if (p->cUpdates)
+            dxExpandScreenRect(p->aUpdates[p->idxLastUpdate].rect, p->overflowRect);
+        else
+        {
+            p->aUpdates[p->idxLastUpdate].rect = p->overflowRect;
+            p->aUpdates[p->idxLastUpdate].u64ReadbackFence = p->u64ReadbackFence;
+            p->cUpdates = 1;
+        }
+        p->fOverflow = false;
+    }
+}
+#endif
+
+
 static void dxRequeueScreenUpdates(VMSVGAHWSCREEN *p)
 {
+#ifdef VBOX_WITH_DXMT
+    dxDrainScreenOverflow(p);
+#endif
     p->fReadingBack = false;
     for (uint32_t i = 0; i < p->cUpdates; ++i)
         p->aUpdates[(p->idxLastUpdate + i) % RT_ELEMENTS(p->aUpdates)].u64ReadbackFence = p->u64ReadbackFence;
@@ -4157,19 +4214,69 @@ static uint32_t dxCollectCompletedRects(VMSVGAHWSCREEN const *p, SVGASignedRect 
 }
 
 
-/* Preserve every dirty rectangle. On DXMT even a static screen gets one
- * automatic retry if an event or map fails, unless the device was lost. */
+#ifdef VBOX_WITH_DXMT
+static bool dxReadbackDeviceLost(VMSVGAHWSCREEN *p, DXDEVICE *pDXDevice)
+{
+    if (!p->fReadbackDeviceLost)
+    {
+        HRESULT const hr = pDXDevice->pDevice->GetDeviceRemovedReason();
+        if (FAILED(hr))
+        {
+            LogRel(("VMSVGA: screen readback stopped until device recreation: %#x\n", (unsigned)hr));
+            p->fReadbackDeviceLost = true;
+            p->nsReadbackRetry = 0;
+        }
+    }
+    return p->fReadbackDeviceLost;
+}
+#endif
+
+
+/* New draws must not bypass a failed transfer's backoff. The ordinary FIFO
+   pump also calls this for a static screen, without any new wakeups. */
+static void dxSubmitScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevice)
+{
+    VMSVGAHWSCREEN *p = pScreen->pHwScreen;
+    if (!p->cUpdates || p->fReadingBack)
+        return;
+#ifdef VBOX_WITH_DXMT
+    if (p->nsReadbackRetry && RTTimeNanoTS() < p->nsReadbackRetry)
+        return;
+    if (dxReadbackDeviceLost(p, pDXDevice))
+        return;
+    if (!pScreen->pScreenOutputTarget || !pScreen->pScreenOutputTarget->pHwOutputTarget)
+    {
+        if (!p->nsReadbackRetry)
+            LogRelMax(16, ("VMSVGA: deferring readback without a primary output target\n"));
+        p->nsReadbackRetry = RTTimeNanoTS() + UINT64_C(2000000000);
+        return;
+    }
+    p->nsReadbackRetry = 0;
+#endif
+    dxStartScreenReadback(pScreen, pDXDevice);
+    p->fReadingBack = true;
+}
+
+
+/* Requeue the whole generation, including draws received while waiting. */
 static void dxRetryScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevice)
 {
     VMSVGAHWSCREEN *p = pScreen->pHwScreen;
     dxRequeueScreenUpdates(p);
 #ifdef VBOX_WITH_DXMT
-    if (!p->fReadbackRetried && p->cUpdates && SUCCEEDED(pDXDevice->pDevice->GetDeviceRemovedReason()))
-    {
-        p->fReadbackRetried = true;
-        dxStartScreenReadback(pScreen, pDXDevice);
-        p->fReadingBack = true;
-    }
+    if (!p->cUpdates || dxReadbackDeviceLost(p, pDXDevice))
+        return;
+
+    /* Retry once immediately. Repeated transient failures back off to 2 s
+       without ever requiring a new guest draw to restart the transfer. */
+    static uint32_t const s_acMsRetry[] = { 0, 32, 128, 512, 2000 };
+    uint32_t const cMs = s_acMsRetry[p->cReadbackFailures];
+    if (p->cReadbackFailures < RT_ELEMENTS(s_acMsRetry) - 1)
+        ++p->cReadbackFailures;
+    if (cMs)
+        p->nsReadbackRetry = RTTimeNanoTS() + cMs * UINT64_C(1000000);
+    else
+        dxSubmitScreenReadback(pScreen, pDXDevice);
 #else
     RT_NOREF(pDXDevice);
 #endif
@@ -4182,7 +4289,7 @@ static bool dxReadbackTimedOut(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevice)
     if (RTTimeNanoTS() - p->nsReadbackStarted < UINT64_C(5000000000))
         return false;
 
-    LogRelMax(16, ("VMSVGA: screen readback timed out (retry=%RTbool)\n", p->fReadbackRetried));
+    LogRelMax(16, ("VMSVGA: screen readback timed out (backoff level=%u)\n", p->cReadbackFailures));
     dxRetryScreenReadback(pScreen, pDXDevice);
     return true;
 }
@@ -4198,8 +4305,22 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
 
     VMSVGAHWSCREEN *p = pScreen->pHwScreen;
 
+#ifdef VBOX_WITH_DXMT
+    if (!p->fReadingBack && p->nsReadbackRetry)
+    {
+        dxSubmitScreenReadback(pScreen, pDXDevice);
+        return;
+    }
+#endif
     if (p->fReadingBack)
     {
+#ifdef VBOX_WITH_DXMT
+        if (dxReadbackDeviceLost(p, pDXDevice))
+        {
+            dxRequeueScreenUpdates(p);
+            return;
+        }
+#endif
         BOOL queryData;
         HRESULT hr = pDXDevice->pImmediateContext->GetData(p->pScreenReadbackQuery, &queryData, sizeof(queryData),
                                                           D3D11_ASYNC_GETDATA_DONOTFLUSH);
@@ -4248,10 +4369,23 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
                     continue;
                 }
 
+#ifdef VBOX_WITH_DXMT
+                if (pOutputTarget == pScreen->pScreenOutputTarget)
+                    p->fPrimaryCopied = true;
+#endif
                 uint64_t u64 = pOutputTarget->u64UpdateSequenceNumber + 1;
                 ASMAtomicWriteU64(&pOutputTarget->u64UpdateSequenceNumber, u64 ? u64 : 1);
             }
 
+#ifdef VBOX_WITH_DXMT
+            /* A newly attached or invalid primary may have skipped this copy.
+               Do not retire its rectangles until there is real output. */
+            if (!p->fPrimaryCopied)
+            {
+                dxRetryScreenReadback(pScreen, pDXDevice);
+                return;
+            }
+#endif
             for (uint32_t i = 0; i < cRects; ++i)
             {
                 SVGASignedRect const &updateRect = aRects[i];
@@ -4267,12 +4401,11 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
             }
 
 #ifdef VBOX_WITH_DXMT
-            p->fReadbackRetried = false;
+            p->cReadbackFailures = 0;
+            dxDrainScreenOverflow(p);
 #endif
-            if (p->cUpdates > 0)
-                dxStartScreenReadback(pScreen, pDXDevice); /* There were screen updates since the last readback. */
-            else
-                p->fReadingBack = false;
+            p->fReadingBack = false;
+            dxSubmitScreenReadback(pScreen, pDXDevice);
         }
     }
 }
@@ -4283,6 +4416,7 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
     VMSVGAHWSCREEN *p = pScreen->pHwScreen;
 
 #ifdef VBOX_WITH_DXMT
+    RT_NOREF(pThisCC);
     /* Submitted entries are immutable until their staging transfer completes. */
     uint32_t cPending = 0;
     while (cPending < p->cUpdates)
@@ -4297,7 +4431,7 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
         && (uint32_t)updateRect.right == p->cHwScreenWidth && (uint32_t)updateRect.bottom == p->cHwScreenHeight)
     {
         /* This draw supersedes every pending update, including disjoint ones. */
-        p->fScreenInitialized = true;
+        p->fOverflow = false;
         p->cUpdates -= cPending;
         cPending = 0;
     }
@@ -4335,9 +4469,8 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
     }
 
     /* Beyond half a ring, expand the cheapest unsent rectangle instead of
-       blocking the FIFO. Until the first full draw, gaps can contain undefined
-       pixels, so retain exact coverage and the bounded fallback below. */
-    if (   p->fScreenInitialized && cPending
+       blocking the FIFO. The initial clear makes gaps safe to copy. */
+    if (   cPending
         && (cPending >= RT_ELEMENTS(p->aUpdates) / 2 || p->cUpdates == RT_ELEMENTS(p->aUpdates)))
     {
         uint64_t cBest = UINT64_MAX;
@@ -4360,8 +4493,21 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
         p->aUpdates[idxBest].rect = best;
         return;
     }
-#endif
 
+    /* A retry can submit the entire ring. Preserve further updates in one
+       fixed slot instead of waiting on the FIFO thread or dropping a draw. */
+    if (p->cUpdates == RT_ELEMENTS(p->aUpdates))
+    {
+        if (p->fOverflow)
+            dxExpandScreenRect(p->overflowRect, updateRect);
+        else
+        {
+            p->overflowRect = updateRect;
+            p->fOverflow = true;
+        }
+        return;
+    }
+#else
     if (p->cUpdates >= RT_ELEMENTS(p->aUpdates))
     {
         /* Overflow, usually should not happen. Wait for previous updates to complete. */
@@ -4400,6 +4546,7 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
             }
         }
     }
+#endif
 
     uint32_t const idxUpdate = (p->idxLastUpdate + p->cUpdates) % RT_ELEMENTS(p->aUpdates);
     p->aUpdates[idxUpdate].u64ReadbackFence = p->u64ReadbackFence;
@@ -4554,12 +4701,7 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VM
 
     dxUpdateScreenEnd(pDXDevice, SavedState);
 
-    if (p->cUpdates && !p->fReadingBack)
-    {
-        /* Get the screen data to the system memory. */
-        dxStartScreenReadback(pScreen, pDXDevice);
-        p->fReadingBack = true;
-    }
+    dxSubmitScreenReadback(pScreen, pDXDevice);
 
     if (RT_FAILURE(rc))
         return rc;
@@ -4570,10 +4712,13 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VM
 static DECLCALLBACK(bool) vmsvga3dBackProcessPendingTasks(PVGASTATE pThis, PVGASTATECC pThisCC)
 {
     PVMSVGA3DSTATE pState = pThisCC->svga.p3dState;
-    AssertReturn(pState, false);
-
+    /* The backend remains registered after an unsuccessful power-on.
+       Display-only guests have no DX device, context or query list to poll. */
+    if (!pThis->svga.f3DEnabled || !pState || !pState->pBackend)
+        return false;
     DXDEVICE *pDXDevice = dxDeviceGet(pState);
-    AssertReturn(pDXDevice->pDevice, false);
+    if (!pDXDevice->pDevice || !pDXDevice->pImmediateContext)
+        return false;
 
     bool fPollSoon = false;
     for (unsigned iScreen = 0; iScreen < pThis->cMonitors; ++iScreen)
@@ -5250,12 +5395,7 @@ static DECLCALLBACK(int) vmsvga3dScreenTargetUpdate(PVGASTATECC pThisCC, VMSVGAS
         return VERR_NOT_AVAILABLE;
     dxStoreScreenUpdate(pThisCC, pScreen, updateRect);
 
-    if (!pHwScreen->fReadingBack)
-    {
-        /* Get the screen data to the system memory. */
-        dxStartScreenReadback(pScreen, pDXDevice);
-        pHwScreen->fReadingBack = true;
-    }
+    dxSubmitScreenReadback(pScreen, pDXDevice);
 
     return VINF_CALLBACK_RETURN;
 }

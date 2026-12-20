@@ -16,6 +16,7 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 bin=$(dirname "$(xcrun --find clang)")
 python3 src/VBox/Devices/Graphics/testcase/tstDxReadback.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtStartup.py
+python3 src/VBox/Devices/Graphics/testcase/tstSvgaModeChange.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtSubmission.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtRecovery.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtTaskFailures.py

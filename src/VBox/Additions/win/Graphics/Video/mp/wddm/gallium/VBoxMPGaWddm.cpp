@@ -2359,44 +2359,96 @@ NTSTATUS APIENTRY GaDxgkDdiPresentDisplayOnly(const HANDLE hAdapter,
     return Status;
 }
 
-NTSTATUS GaVidPnSourceReport(PVBOXMP_DEVEXT pDevExt, VBOXWDDM_SOURCE *pSource)
+static NTSTATUS gaVidPnReportSource(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE pSource, PVBOXWDDM_TARGET paTargets,
+                                    VBOXWDDM_ADDR const *pAddr, POINT Pos, bool *pfSubmitted)
 {
-    NTSTATUS Status = STATUS_SUCCESS;
-
-    VBOXVIDEOOFFSET offVRAM = vboxWddmAddrVRAMOffset(&pSource->AllocData.Addr);
+    VBOXVIDEOOFFSET const offVRAM = vboxWddmAddrVRAMOffset(pAddr);
     if (offVRAM == VBOXVIDEOOFFSET_VOID)
-        return STATUS_SUCCESS; /* Ignore such VidPn sources. */
+        return STATUS_SUCCESS; /* The primary address may arrive after CommitVidPn. */
 
     VBOXWDDM_TARGET_ITER Iter;
-    VBoxVidPnStTIterInit(pSource, pDevExt->aTargets, VBoxCommonFromDeviceExt(pDevExt)->cDisplays, &Iter);
+    VBoxVidPnStTIterInit(pSource, paTargets, VBoxCommonFromDeviceExt(pDevExt)->cDisplays, &Iter);
     for (PVBOXWDDM_TARGET pTarget = VBoxVidPnStTIterNext(&Iter);
          pTarget;
          pTarget = VBoxVidPnStTIterNext(&Iter))
     {
-        Status = GaScreenDefine(pDevExt->pGa,
-                                (uint32_t)offVRAM,
-                                pTarget->u32Id,
-                                pSource->VScreenPos.x, pSource->VScreenPos.y,
-                                pSource->AllocData.SurfDesc.width, pSource->AllocData.SurfDesc.height,
-                                RT_BOOL(pSource->bBlankedByPowerOff));
-        AssertBreak(Status == STATUS_SUCCESS);
+        NTSTATUS Status = GaScreenDefine(pDevExt->pGa, (uint32_t)offVRAM, pTarget->u32Id, Pos.x, Pos.y,
+                                         pSource->AllocData.SurfDesc.width, pSource->AllocData.SurfDesc.height,
+                                         RT_BOOL(pSource->bBlankedByPowerOff));
+        if (!NT_SUCCESS(Status))
+            return Status;
+        *pfSubmitted = true;
     }
+    return STATUS_SUCCESS;
+}
 
+NTSTATUS GaVidPnSourceReport(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE pSource, VBOXWDDM_ADDR const *pAddr, POINT Pos)
+{
+    bool fSubmitted = false;
+    NTSTATUS Status = gaVidPnReportSource(pDevExt, pSource, pDevExt->aTargets, pAddr, Pos, &fSubmitted);
+    if (NT_SUCCESS(Status))
+        pSource->VScreenPos = Pos;
+    else if (fSubmitted)
+    {
+        /* A clone was already updated. Best-effort restore, without masking the original error. */
+        NTSTATUS rcRestore = gaVidPnReportSource(pDevExt, pSource, pDevExt->aTargets,
+                                                 &pSource->AllocData.Addr, pSource->VScreenPos, &fSubmitted);
+        if (!NT_SUCCESS(rcRestore))
+            GALOGREL(4, ("Failed to restore cloned screen: %#x\n", rcRestore));
+    }
+    return Status;
+}
+
+static NTSTATUS gaVidPnReportScreens(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE paSources, PVBOXWDDM_TARGET paTargets,
+                                     bool *pfSubmitted)
+{
+    int const cDisplays = VBoxCommonFromDeviceExt(pDevExt)->cDisplays;
+    for (int i = 0; i < cDisplays; ++i)
+    {
+        PVBOXWDDM_SOURCE pSource = &paSources[i];
+        NTSTATUS Status = gaVidPnReportSource(pDevExt, pSource, paTargets, &pSource->AllocData.Addr,
+                                              pSource->VScreenPos, pfSubmitted);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    for (int i = 0; i < cDisplays; ++i)
+    {
+        PVBOXWDDM_TARGET pTarget = &paTargets[i];
+        Assert(pTarget->u32Id == (unsigned)i);
+        if (pTarget->VidPnSourceId == D3DDDI_ID_UNINITIALIZED)
+        {
+            NTSTATUS Status = GaScreenDestroy(pDevExt->pGa, pTarget->u32Id);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            *pfSubmitted = true;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS GaVidPnReportAll(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE paSources, PVBOXWDDM_TARGET paTargets)
+{
+    bool fSubmitted = false;
+    NTSTATUS Status = gaVidPnReportScreens(pDevExt, paSources, paTargets, &fSubmitted);
+    if (!NT_SUCCESS(Status) && fSubmitted)
+    {
+        /* Restore the last committed topology once if submission failed partway through. */
+        NTSTATUS rcRestore = gaVidPnReportScreens(pDevExt, pDevExt->aSources, pDevExt->aTargets, &fSubmitted);
+        if (!NT_SUCCESS(rcRestore))
+            GALOGREL(4, ("Failed to restore VidPn screens: %#x\n", rcRestore));
+    }
     return Status;
 }
 
 NTSTATUS GaVidPnSourceCheckPos(PVBOXMP_DEVEXT pDevExt, UINT iSource)
 {
     POINT Pos = {0};
-    NTSTATUS Status = vboxWddmDisplaySettingsQueryPos(pDevExt, iSource, &Pos);
-    if (NT_SUCCESS(Status))
+    /* Display settings may not exist yet during startup. Keep the last position. */
+    if (NT_SUCCESS(vboxWddmDisplaySettingsQueryPos(pDevExt, iSource, &Pos)))
     {
         PVBOXWDDM_SOURCE pSource = &pDevExt->aSources[iSource];
         if (memcmp(&pSource->VScreenPos, &Pos, sizeof(Pos)))
-        {
-            pSource->VScreenPos = Pos;
-            Status = GaVidPnSourceReport(pDevExt, pSource);
-        }
+            return GaVidPnSourceReport(pDevExt, pSource, &pSource->AllocData.Addr, Pos);
     }
-    return Status;
+    return STATUS_SUCCESS;
 }

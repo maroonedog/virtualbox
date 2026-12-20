@@ -60,7 +60,8 @@ struct VMSVGAHWSCREEN {
     struct Entry { SVGASignedRect rect; uint64_t u64ReadbackFence; };
 #ifdef VBOX_WITH_DXMT
     Entry aUpdates[32];
-    bool fScreenInitialized;
+    bool fOverflow;
+    SVGASignedRect overflowRect;
     uint32_t cHwScreenWidth, cHwScreenHeight;
 #else
     Entry aUpdates[8];
@@ -124,6 +125,10 @@ struct VMSVGAOUTPUTTARGET {
 '''
 code += function(dx, 'static HRESULT dxUpdateScreenRect(')
 code += function(dx, 'static bool dxClipBlitAxis(')
+code += '#ifdef VBOX_WITH_DXMT\n'
+code += function(dx, 'static void dxExpandScreenRect(')
+code += function(dx, 'static void dxDrainScreenOverflow(')
+code += '#endif\n'
 code += function(dx, 'static void dxRequeueScreenUpdates(')
 code += function(dx, 'static SVGASignedRect dxReadbackBounds(')
 code += function(dx, 'DECLINLINE(int) dxFenceCmp64(')
@@ -250,6 +255,48 @@ int main() {
     }
     dxStoreScreenUpdate(nullptr,&s,{0,0,1920,1080});
     assert(hw.cUpdates==2 && dxCollectCompletedRects(&hw,ready)==1);
+
+    // Before any full draw, fill two disjoint generations and fail the transfer.
+    hw = {};
+    hw.idxLastUpdate = capacity - 3;
+    hw.u64ReadbackFence = 1;
+    hw.cHwScreenWidth = 1920;
+    hw.cHwScreenHeight = 1080;
+    for (int y : {1, 5}) {
+        for (int x=0; x<1000; x+=5)
+            dxStoreScreenUpdate(nullptr,&s,{x,y,x+2,y+2});
+        ++hw.u64ReadbackFence;
+        hw.fReadingBack=true;
+    }
+    assert(hw.cUpdates==capacity);
+    dxRequeueScreenUpdates(&hw);
+    ++hw.u64ReadbackFence;
+    hw.fReadingBack=true;
+    assert(dxCollectCompletedRects(&hw,ready)==capacity);
+    for (int y : {1, 5})
+        for (int x=0; x<1000; x+=5) {
+            bool found=false;
+            for (auto &r : ready)
+                if (r.left<=x && r.right>=x+2 && r.top<=y && r.bottom>=y+2) found=true;
+            assert(found);
+        }
+    // All entries submitted, no sleep, no polling and no lost update.
+    auto submitted = hw;
+    for (int x=0; x<1000; x+=5)
+        dxStoreScreenUpdate(nullptr,&s,{x,20,x+2,22});
+    assert(hw.fOverflow && hw.cUpdates==capacity);
+    assert(!memcmp(hw.aUpdates,submitted.aUpdates,sizeof(hw.aUpdates)));
+    auto retry=hw;
+    dxRequeueScreenUpdates(&retry);
+    assert(!retry.fOverflow && dxCollectCompletedRects(&retry,ready)==0);
+    auto &merged=retry.aUpdates[retry.idxLastUpdate].rect;
+    assert(merged.left==0 && merged.right>=997 && merged.bottom==22);
+    hw.cUpdates=0;
+    dxDrainScreenOverflow(&hw);
+    assert(!hw.fOverflow && hw.cUpdates==1);
+    auto &extra=hw.aUpdates[hw.idxLastUpdate];
+    assert(extra.u64ReadbackFence==hw.u64ReadbackFence && extra.rect.left==0 && extra.rect.right==997);
+    assert(extra.rect.top==20 && extra.rect.bottom==22);
 #endif
     // Compare the clipped interval with a pixel-by-pixel reference.
     for (int a=-6; a<=8; ++a)

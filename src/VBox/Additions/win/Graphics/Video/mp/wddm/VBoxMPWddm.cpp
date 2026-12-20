@@ -4017,12 +4017,15 @@ DxgkDdiEscape(
             {
                 LOG(("=> VBOXESC_GUEST_DISPLAYCHANGED"));
 
+                Status = STATUS_SUCCESS;
                 for (int i = 0; i < VBoxCommonFromDeviceExt(pDevExt)->cDisplays; ++i)
                 {
 #ifdef VBOX_WITH_VMSVGA
                     if (pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA)
                     {
-                        GaVidPnSourceCheckPos(pDevExt, i);
+                        NTSTATUS rcPos = GaVidPnSourceCheckPos(pDevExt, i);
+                        if (!NT_SUCCESS(rcPos) && NT_SUCCESS(Status))
+                            Status = rcPos;
                         continue;
                     }
 #endif
@@ -4033,7 +4036,6 @@ DxgkDdiEscape(
                     AssertFailed();
 #endif
                 }
-                Status = STATUS_SUCCESS;
                 break;
             }
             default:
@@ -4212,47 +4214,41 @@ DxgkDdiSetVidPnSourceAddress(
     Assert(pSetVidPnSourceAddress->hAllocation || pSource->pPrimaryAllocation);
     Assert (pSetVidPnSourceAddress->Flags.Value < 2); /* i.e. 0 or 1 (ModeChange) */
 
-    if (pSetVidPnSourceAddress->hAllocation)
+    pAllocation = pSetVidPnSourceAddress->hAllocation
+                ? (PVBOXWDDM_ALLOCATION)pSetVidPnSourceAddress->hAllocation : pSource->pPrimaryAllocation;
+
+    VBOXWDDM_ADDR Addr = pSource->AllocData.Addr;
+    VBOXVIDEOOFFSET const offVram = g_VBoxDisplayOnly && !pAllocation
+                                   ? vboxWddmVramAddrToOffset(pDevExt, pSetVidPnSourceAddress->PrimaryAddress)
+                                   : (VBOXVIDEOOFFSET)pSetVidPnSourceAddress->PrimaryAddress.QuadPart;
+    vboxWddmAddrSetVram(&Addr, pSetVidPnSourceAddress->PrimarySegment, offVram);
+
+#ifdef VBOX_WITH_VMSVGA
+    if (pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA)
     {
-        pAllocation = (PVBOXWDDM_ALLOCATION)pSetVidPnSourceAddress->hAllocation;
-        vboxWddmAssignPrimary(pSource, pAllocation, pSetVidPnSourceAddress->VidPnSourceId);
+        /* Keep the previous primary and its address if submission fails. */
+        POINT Pos = pSource->VScreenPos;
+        vboxWddmDisplaySettingsQueryPos(pDevExt, pSetVidPnSourceAddress->VidPnSourceId, &Pos);
+        Status = GaVidPnSourceReport(pDevExt, pSource, &Addr, Pos);
+        if (!NT_SUCCESS(Status))
+            return Status;
     }
-    else
-        pAllocation = pSource->pPrimaryAllocation;
+#endif
+
+    if (pSetVidPnSourceAddress->hAllocation)
+        vboxWddmAssignPrimary(pSource, pAllocation, pSetVidPnSourceAddress->VidPnSourceId);
 
     if (pAllocation)
     {
         vboxWddmAddrSetVram(&pAllocation->AllocData.Addr, pSetVidPnSourceAddress->PrimarySegment, (VBOXVIDEOOFFSET)pSetVidPnSourceAddress->PrimaryAddress.QuadPart);
     }
 
-    if (g_VBoxDisplayOnly && !pAllocation)
-    {
-        /* the VRAM here is an absolute address, nto an offset!
-         * convert to offset since all internal VBox functionality is offset-based */
-        vboxWddmAddrSetVram(&pSource->AllocData.Addr, pSetVidPnSourceAddress->PrimarySegment,
-                vboxWddmVramAddrToOffset(pDevExt, pSetVidPnSourceAddress->PrimaryAddress));
-    }
-    else
-    {
-        Assert(!g_VBoxDisplayOnly);
-        vboxWddmAddrSetVram(&pSource->AllocData.Addr, pSetVidPnSourceAddress->PrimarySegment,
-                                                    pSetVidPnSourceAddress->PrimaryAddress.QuadPart);
-    }
-
+    pSource->AllocData.Addr = Addr;
     pSource->u8SyncState &= ~VBOXWDDM_HGSYNC_F_SYNCED_LOCATION;
 
-    /*
-     * Report the source.
-     */
 #ifdef VBOX_WITH_VMSVGA
     if (pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA)
-    {
-        /* Query the position of the screen to make sure it is up to date. */
-        vboxWddmDisplaySettingsQueryPos(pDevExt, pSetVidPnSourceAddress->VidPnSourceId, &pSource->VScreenPos);
-
-        GaVidPnSourceReport(pDevExt, pSource);
         return STATUS_SUCCESS;
-    }
 #endif
 
 #if defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86)
@@ -4296,6 +4292,15 @@ DxgkDdiSetVidPnSourceVisibility(
 #endif /* defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86) */
 
     NTSTATUS Status = STATUS_SUCCESS;
+#ifdef VBOX_WITH_VMSVGA
+    if (pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA)
+    {
+        Status = GaVidPnSourceCheckPos(pDevExt, pSetVidPnSourceVisibility->VidPnSourceId);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+#endif
+
     PVBOXWDDM_SOURCE pSource = &pDevExt->aSources[pSetVidPnSourceVisibility->VidPnSourceId];
     PVBOXWDDM_ALLOCATION pAllocation = pSource->pPrimaryAllocation;
     if (pAllocation)
@@ -4313,13 +4318,6 @@ DxgkDdiSetVidPnSourceVisibility(
 //            vboxWddmGhDisplayCheckSetInfoFromSource(pDevExt, pSource);
 //        }
     }
-
-#ifdef VBOX_WITH_VMSVGA
-    if (pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA)
-    {
-        GaVidPnSourceCheckPos(pDevExt, pSetVidPnSourceVisibility->VidPnSourceId);
-    }
-#endif
 
     LOGF(("LEAVE, status(0x%x), context(0x%x)", Status, hAdapter));
 
@@ -4400,6 +4398,25 @@ DxgkDdiCommitVidPn(
             }
         }
 
+#ifdef VBOX_WITH_VMSVGA
+        if (pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA)
+        {
+            for (int i = 0; i < VBoxCommonFromDeviceExt(pDevExt)->cDisplays; ++i)
+            {
+                VBOXWDDM_SOURCE *pSource = &paSources[i];
+                LogRel2(("Source [%d]: visible %d, blanked %d\n", i, pSource->bVisible, pSource->bBlankedByPowerOff));
+                vboxWddmDisplaySettingsQueryPos(pDevExt, i, &pSource->VScreenPos);
+                if (paTargets[i].VidPnSourceId == D3DDDI_ID_UNINITIALIZED)
+                    paTargets[i].fBlankedByPowerOff = false;
+            }
+
+            /* Report the proposed topology before publishing it to the display driver. */
+            Status = GaVidPnReportAll(pDevExt, paSources, paTargets);
+            if (!NT_SUCCESS(Status))
+                break;
+        }
+#endif
+
         Assert(NT_SUCCESS(Status));
         pDevExt->u.primary.hCommittedVidPn = pCommitVidPnArg->hFunctionalVidPn;
         VBoxVidPnSourcesCopy(pDevExt->aSources, paSources, VBoxCommonFromDeviceExt(pDevExt)->cDisplays);
@@ -4409,33 +4426,7 @@ DxgkDdiCommitVidPn(
 
 #ifdef VBOX_WITH_VMSVGA
         if (pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA)
-        {
-            for (int i = 0; i < VBoxCommonFromDeviceExt(pDevExt)->cDisplays; ++i)
-            {
-                VBOXWDDM_SOURCE *pSource = &pDevExt->aSources[i];
-
-                LogRel2(("Source [%d]: visible %d, blanked %d\n", i, pSource->bVisible, pSource->bBlankedByPowerOff));
-
-                /* Update positions of all screens. */
-                vboxWddmDisplaySettingsQueryPos(pDevExt, i, &pSource->VScreenPos);
-
-                GaVidPnSourceReport(pDevExt, pSource);
-            }
-
-            for (int i = 0; i < VBoxCommonFromDeviceExt(pDevExt)->cDisplays; ++i)
-            {
-                VBOXWDDM_TARGET *pTarget = &pDevExt->aTargets[i];
-                Assert(pTarget->u32Id == (unsigned)i);
-
-                if (pTarget->VidPnSourceId == D3DDDI_ID_UNINITIALIZED)
-                {
-                    pTarget->fBlankedByPowerOff = false;
-                    GaScreenDestroy(pDevExt->pGa, pTarget->u32Id);
-                }
-            }
-
             break;
-        }
 #endif
 #if defined(RT_ARCH_AMD64) || defined(RT_ARCH_X86)
         vboxWddmGhDisplayCheckSetInfo(pDevExt);
@@ -4443,6 +4434,16 @@ DxgkDdiCommitVidPn(
         AssertFailed();
 #endif
     } while (0);
+
+#ifdef VBOX_WITH_VMSVGA
+    if (!NT_SUCCESS(Status) && pDevExt->enmHwType == VBOXVIDEO_HWTYPE_VMSVGA && !g_VBoxDisplayOnly)
+    {
+        /* The staged sources share allocation objects with the live topology.
+         * Undo assignment flags changed by vboxVidPnSetupSourceInfo. */
+        for (int i = 0; i < VBoxCommonFromDeviceExt(pDevExt)->cDisplays; ++i)
+            vboxWddmAssignPrimary(&paSources[i], pDevExt->aSources[i].pPrimaryAllocation, i);
+    }
+#endif
 
     RTMemFree(paSources);
     RTMemFree(paTargets);

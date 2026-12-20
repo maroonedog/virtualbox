@@ -5,13 +5,15 @@ import shutil
 import subprocess
 import tempfile
 
+from svga_display_baseline import check_display
+
 
 src = Path(__file__).resolve().parents[4]
 gfx = src / "VBox/Devices/Graphics"
 source = (gfx / "DevVGA-SVGA.cpp").read_text(encoding="utf-8")
 
 
-def run(code):
+def run(code, capture=False):
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "probe.cpp"
         path.write_text("#include <initializer_list>\n" + code, encoding="utf-8")
@@ -19,7 +21,8 @@ def run(code):
         compiler = (["cl", "/nologo", "/std:c++17", "/EHsc", str(path)] if shutil.which("cl")
                     else ["c++", "-std=c++17", str(path), "-o", str(exe)])
         subprocess.run(compiler, cwd=work, check=True)
-        subprocess.run([str(exe)], cwd=work, timeout=15, check=True)
+        return subprocess.run([str(exe)], cwd=work, timeout=15, check=True,
+                              stdout=subprocess.PIPE if capture else None).stdout
 
 
 def extract(name):
@@ -60,6 +63,7 @@ for prefix in ['SVGA_CAP_', 'SVGA_CAP2_', 'SVGA_FIFO_CAP_']:
     assert len(names)<32
     for bit,name in enumerate(names):
         code+=f'#define {name} (1u<<{bit})\n'
+check_display(run, code)
 code+=caps+'\n'+pwr+r"""
 int main(){
  for(bool v3 : {true,false}) {
@@ -225,49 +229,164 @@ run(r"""
 #include <cstdint>
 #include <cstdio>
 #include <cassert>
+#include <algorithm>
 #define VBOX_WITH_DXMT
-#define SUCCEEDED(hr) ((hr)>=0)
-#define LogRelMax(n,args)
-struct VMSVGAHWSCREEN {
-    bool fReadingBack=true,fReadbackRetried=false;
-    uint64_t nsReadbackStarted=0,u64ReadbackFence=2;
-    unsigned cUpdates=1,idxLastUpdate=0;
-    struct {uint64_t u64ReadbackFence;} aUpdates[2]={{1},{0}};
-};
+#define FAILED(hr) ((hr)<0)
+#define RT_SUCCESS(rc) ((rc)>=0)
+#define RT_FAILURE(rc) ((rc)<0)
+#define RT_MIN std::min
+#define RT_MAX std::max
 #define RT_ELEMENTS(a) (sizeof(a)/sizeof(a[0]))
-struct VMSVGASCREENOBJECT { VMSVGAHWSCREEN *pHwScreen; };
+#define RTListForEach(head,it,T,link) for (it=*(head); it; it=it->next)
+#define LogRelMax(n,args)
+#define LogRel(args)
+#define Assert assert
+#define AssertReturnVoid assert
+#define AssertContinue assert
+#define DECLINLINE(t) inline t
+#define S_OK 0
+#define S_FALSE 1
+#define VINF_SUCCESS 0
+#define VINF_TRY_AGAIN 1
+#define VINF_CALLBACK_RETURN 2
+#define D3D11_ASYNC_GETDATA_DONOTFLUSH 1
+#define PDMDISPLAYOUTPUTTARGETFORMAT_B8G8R8X8_I 1
+using HRESULT=int;
+using BOOL=int;
+struct SVGASignedRect { int left,top,right,bottom; };
+struct VMSVGAHWSCREEN {
+    bool fReadingBack=false,fReadbackDeviceLost=false,fOverflow=false,fPrimaryCopied=false;
+    uint64_t nsReadbackStarted=0,nsReadbackRetry=0,u64ReadbackFence=1;
+    unsigned cUpdates=1,idxLastUpdate=0,cReadbackFailures=0,cHwScreenWidth=10,cHwScreenHeight=10;
+    struct { SVGASignedRect rect; uint64_t u64ReadbackFence; } aUpdates[2]={{{2,3,5,7},1},{}};
+    SVGASignedRect overflowRect{};
+    void *pScreenTextureSRV=nullptr,*pScreenReadbackQuery=nullptr;
+};
+struct VMSVGAHWOUTPUTTARGET {};
+struct VMSVGAOUTPUTTARGET {
+    VMSVGAHWOUTPUTTARGET *pHwOutputTarget;
+    struct {unsigned enmFormat,cWidth,cHeight;} desc{1,10,10};
+    uint64_t u64UpdateSequenceNumber=0;
+    VMSVGAOUTPUTTARGET *next=nullptr;
+    int result=0;
+};
+struct VMSVGASCREENOBJECT {
+    VMSVGAHWSCREEN *pHwScreen;
+    VMSVGAOUTPUTTARGET *pScreenOutputTarget,*listOutputTargets;
+};
 struct Device {int reason=0;int GetDeviceRemovedReason(){return reason;}};
-struct DXDEVICE { Device *pDevice; };
+struct Context {
+    int submissions=0, queries=0, result=S_OK;
+    void End(void*) {}
+    void Flush() {++submissions;}
+    int GetData(void*,BOOL*,unsigned,unsigned flags) {
+        assert(flags==D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        ++queries;
+        return result;
+    }
+};
+struct DXDEVICE {Device *pDevice;Context *pImmediateContext;};
+using PVMSVGA3DSTATE=DXDEVICE*;
+struct State {struct {DXDEVICE *p3dState;} svga;};
+using PVGASTATECC=State*;
+DXDEVICE *dxDeviceGet(DXDEVICE *dx){return dx;}
 uint64_t now;
-int submissions;
 uint64_t RTTimeNanoTS(){return now;}
-void dxStartScreenReadback(VMSVGASCREENOBJECT *screen, DXDEVICE*){
-    screen->pHwScreen->nsReadbackStarted=now;
-    ++submissions;
+int notifications;
+int dxHwOutputTargetConvert(VMSVGAOUTPUTTARGET*,Context*,void*,unsigned,unsigned,SVGASignedRect){return 0;}
+int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *target,Context*,SVGASignedRect*,unsigned){return target->result;}
+void ASMAtomicWriteU64(uint64_t *p,uint64_t v){*p=v;}
+void vmsvgaR3UpdateScreen(State*,VMSVGASCREENOBJECT*,int x,int y,int w,int h){
+    assert(x==2 && y==3 && w==3 && h==4);
+    ++notifications;
 }
-""" + function(dx, "static void dxRequeueScreenUpdates(") +
-    function(dx, "static void dxRetryScreenReadback(") +
-    function(dx, "static bool dxReadbackTimedOut(") + r"""
+""" + "".join(function(dx, marker) for marker in (
+    "DECLINLINE(int) dxFenceCmp64(", "static SVGASignedRect dxReadbackBounds(",
+    "static uint64_t dxRectArea(", "static bool dxUseSparseReadback(",
+    "static void dxStartScreenReadback(", "static void dxExpandScreenRect(",
+    "static void dxDrainScreenOverflow(", "static void dxRequeueScreenUpdates(",
+    "static uint32_t dxCollectCompletedRects(", "static bool dxReadbackDeviceLost(",
+    "static void dxSubmitScreenReadback(", "static void dxRetryScreenReadback(",
+    "static bool dxReadbackTimedOut(", "static void dxProcessPendingUpdates(")) + r"""
 int main(){
     Device device;
-    DXDEVICE dx{&device};
+    Context ctx;
+    DXDEVICE dx{&device,&ctx};
+    State state{{&dx}};
     VMSVGAHWSCREEN hw;
-    VMSVGASCREENOBJECT screen{&hw};
+    VMSVGAHWOUTPUTTARGET target;
+    VMSVGAOUTPUTTARGET primary{&target}, secondary{&target};
+    VMSVGASCREENOBJECT screen{&hw,&primary,&primary};
+    auto pump=[&](){dxProcessPendingUpdates(&state,&screen);};
+    auto submit=[&](){dxSubmitScreenReadback(&screen,&dx);};
+    submit();
+    ctx.result=S_FALSE;
     now=4999999999ULL;
-    assert(!dxReadbackTimedOut(&screen,&dx));
+    pump();
+    assert(ctx.submissions==1);
     ++now;
-    assert(dxReadbackTimedOut(&screen,&dx) && hw.fReadingBack && submissions==1);
+    pump();
+    assert(hw.fReadingBack && ctx.submissions==2);
     now+=5000000000ULL;
-    assert(dxReadbackTimedOut(&screen,&dx) && !hw.fReadingBack && submissions==1);
-    assert(hw.cUpdates==1 && hw.aUpdates[0].u64ReadbackFence==2);
-    hw={}; device.reason=-1;
-    assert(dxReadbackTimedOut(&screen,&dx) && !hw.fReadingBack && submissions==1);
-    hw={}; device.reason=0;
-    dxRetryScreenReadback(&screen,&dx);
-    assert(hw.fReadingBack && submissions==2);
-    dxRetryScreenReadback(&screen,&dx);
-    assert(!hw.fReadingBack && submissions==2 && hw.cUpdates==1);
-    puts("Readback timeout, transient failure, bounded retry, removed device and dirty rectangles passed");
+    ctx.result=S_OK;
+    primary.result=VINF_TRY_AGAIN;
+    pump();
+    assert(!hw.fReadingBack && ctx.submissions==2 && hw.nsReadbackRetry>now);
+    assert(hw.cUpdates==1 && hw.aUpdates[0].u64ReadbackFence==hw.u64ReadbackFence);
+    // Neither incoming draws nor the normal FIFO tick may bypass backoff.
+    for(int i=0;i<20;++i){
+        int before=ctx.submissions, queries=ctx.queries;
+        assert(hw.nsReadbackRetry>now && hw.nsReadbackRetry-now<=2000000000ULL);
+        if(i>=3) assert(hw.nsReadbackRetry-now==2000000000ULL);
+        now=hw.nsReadbackRetry-1;
+        for(int j=0;j<50;++j){pump();submit();}
+        assert(ctx.submissions==before && ctx.queries==queries && !notifications);
+        ++now;
+        pump();
+        assert(hw.fReadingBack && ctx.submissions==before+1);
+        ctx.result=i%2 ? -1 : S_OK;
+        primary.result=i%4 ? -1 : VINF_CALLBACK_RETURN;
+        pump();
+        assert(!hw.fReadingBack && hw.cUpdates==1 && !primary.u64UpdateSequenceNumber);
+    }
+    // No more guest draws. The next successful FIFO tick must publish once.
+    now=hw.nsReadbackRetry;
+    ctx.result=S_OK;
+    primary.result=0;
+    pump();pump();pump();
+    assert(notifications==1 && primary.u64UpdateSequenceNumber==1);
+    assert(!hw.cUpdates && !hw.cReadbackFailures && !hw.nsReadbackRetry);
+    // A secondary still mapping must not force a second primary copy.
+    hw={}; primary.next=&secondary; secondary.result=VINF_TRY_AGAIN;
+    submit();pump();
+    assert(notifications==1 && primary.u64UpdateSequenceNumber==2);
+    primary.result=VINF_CALLBACK_RETURN; secondary.result=0;
+    pump();
+    assert(notifications==2 && primary.u64UpdateSequenceNumber==2 && secondary.u64UpdateSequenceNumber==1);
+    // Loss in flight or during backoff latches until the screen is recreated.
+    for(bool delayed : {false,true}){
+        hw={}; primary.next=nullptr; primary.result=0;
+        ctx.result=-1; device.reason=0;
+        submit();
+        if(delayed){pump();pump();assert(hw.nsReadbackRetry);now=hw.nsReadbackRetry;}
+        device.reason=-1; ctx.result=S_OK;
+        int before=ctx.submissions,queries=ctx.queries;
+        pump();
+        device.reason=0;
+        for(int j=0;j<100;++j){pump();submit();}
+        assert(hw.fReadbackDeviceLost && hw.cUpdates==1 && !hw.nsReadbackRetry && !hw.fReadingBack);
+        assert(ctx.submissions==before && ctx.queries==queries && notifications==2);
+    }
+    // Missing primary: no empty GPU batches, no false completion.
+    hw={};screen.pScreenOutputTarget=nullptr;
+    int before=ctx.submissions;
+    submit();pump();
+    assert(hw.nsReadbackRetry && ctx.submissions==before && notifications==2);
+    screen.pScreenOutputTarget=&primary;
+    now=hw.nsReadbackRetry;
+    pump();pump();
+    assert(notifications==3);
+    puts("Readback timeouts, static recovery, bounded backoff, secondary map and device loss passed");
 }
 """)
 

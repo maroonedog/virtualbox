@@ -21,11 +21,16 @@ static HRESULT TryCreateDevice(Create &&create) noexcept {
   try {
     return create();
   } catch (const std::bad_alloc &) {
+    Logger::deviceCreationFailed("out of memory");
     return E_OUTOFMEMORY;
   } catch (const MTLD3DError &e) {
-    std::fprintf(stderr, "DXMT: device creation failed: %s\n", e.what());
+    Logger::deviceCreationFailed(e.what());
+    return E_FAIL;
+  } catch (const std::exception &e) {
+    Logger::deviceCreationFailed(e.what());
     return E_FAIL;
   } catch (...) {
+    Logger::deviceCreationFailed("unknown exception");
     return E_FAIL;
   }
 }
