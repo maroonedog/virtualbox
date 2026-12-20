@@ -1323,11 +1323,17 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
         ? transformationMode(scalingOptimizationType(), m_pMachineView->visualStateType() == UIVisualStateType_Scale
                                                        ? 0.0 : scaleFactor())
         : Qt::FastTransformation;
-#ifndef VBOX_WS_MAC
     QImage scaled;
+#ifdef VBOX_WS_MAC
+    /* Only nearest-neighbour 2x draws have identical sample positions on
+     * the Qt raster and QImage::scaled paths. Preserve the original filter
+     * and rounding for fractional scaling and smooth HiDPI output. */
+    const bool fDirect = enmMode == Qt::FastTransformation && effectiveSize == m_image.size() * 2;
+    if (fScale && !fDirect)
+#else
     if (fScale)
-        scaled = m_image.scaled(effectiveSize, Qt::IgnoreAspectRatio, enmMode);
 #endif
+        scaled = m_image.scaled(effectiveSize, Qt::IgnoreAspectRatio, enmMode);
 
     /* Prepare the base and hidpi paint rectangles: */
     QRect paintRect = pEvent->rect();
@@ -1361,13 +1367,12 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
         case UIVisualStateType_Scale:
         {
 #ifdef VBOX_WS_MAC
-            /* The scaled path replaces every dirty pixel with opaque RGB. */
-            if (!fScale)
-            {
-                painter.setCompositionMode(QPainter::CompositionMode_Source);
-                painter.fillRect(paintRect, QColor(Qt::black));
-                painter.setCompositionMode(QPainter::CompositionMode_SourceAtop);
-            }
+            /* The X byte in guest BGRX may be zero. Copying it with Source
+             * into an ARGB backing store makes the whole viewport transparent.
+             * Preserve opaque destination alpha even for scaled updates. */
+            painter.setCompositionMode(QPainter::CompositionMode_Source);
+            painter.fillRect(paintRect, QColor(Qt::black));
+            painter.setCompositionMode(QPainter::CompositionMode_SourceAtop);
 #endif /* VBOX_WS_MAC */
 
             break;
@@ -1406,28 +1411,23 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
     /* Keep the mapping anchored to the complete screen. Scaling each dirty
      * rectangle independently rounds fractional edges and leaves seams. */
 #ifdef VBOX_WS_MAC
-    if (fScale)
+    if (fScale && scaled.isNull())
     {
-        /* The guest owns the pixels. Paint synchronously under the existing
-         * frame-buffer lock, without allocating a scaled full-screen image. */
+        /* Fast integer scaling, or bounded fallback on allocation failure.
+         * Keep the composition mode selected for this window above. */
         const qreal dDpr = devicePixelRatio();
         painter.save();
         painter.setClipRegion(pEvent->region(), Qt::IntersectClip);
         painter.scale(1.0 / dDpr, 1.0 / dDpr);
-        if (m_pMachineView->visualStateType() != UIVisualStateType_Seamless)
-            painter.setCompositionMode(QPainter::CompositionMode_Source); /* The framebuffer is opaque RGB32. */
         drawScaledGuestImage(painter, m_image, effectiveSize, paintRectHiDPI,
                              QPoint(m_pMachineView->contentsX(), m_pMachineView->contentsY()),
                              enmMode == Qt::SmoothTransformation);
         painter.restore();
     }
     else
-        drawImageRect(painter, m_image, paintRectHiDPI,
-                      m_pMachineView->contentsX(), m_pMachineView->contentsY(), devicePixelRatio());
-#else
-    drawImageRect(painter, fScale ? scaled : m_image, paintRectHiDPI,
-                  m_pMachineView->contentsX(), m_pMachineView->contentsY(), devicePixelRatio());
 #endif
+        drawImageRect(painter, fScale ? scaled : m_image, paintRectHiDPI,
+                      m_pMachineView->contentsX(), m_pMachineView->contentsY(), devicePixelRatio());
 
     /* Paint cursor if it has valid shape and position.
      * Also, please take into account, we are not currently painting

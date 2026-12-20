@@ -2,6 +2,7 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -303,6 +304,90 @@ int main() {
 """
 
 
+# Replay the mode sequence seen on Windows ARM64. Keep the real FIFO
+# dispatch, clipping, mode switch, connector notifications and surface copy.
+REPLAY = r"""
+int main() {
+    VGA v{};
+    State state{};
+    Worker thread{1};
+    Connector out;
+    static uint8_t vram[1440*814*4];
+    R3 cc{{&state,&state,&thread},&out,vram,&v};
+    auto &s=state.aScreens[0];
+    auto &mode=v.svga;
+    v.cMonitors=1; v.vram_size=sizeof(vram);
+    mode.uBpp=mode.uHostBpp=32;
+    mode.u32MaxWidth=mode.u32MaxHeight=4096;
+    mode.f3DEnabled=mode.fEnabled=mode.fGFBRegisters=true;
+    Backend backend{true};
+    state.pFuncs3D=&backend;
+    const unsigned modes[][2]={{640,480},{800,600},{1024,768},{1439,814},{800,600}};
+    for (auto &size : modes) {
+        out.calls.clear();
+        mode.uWidth=size[0]; mode.uHeight=size[1]; mode.cbScanline=size[0]*4;
+        mode.u32ActionFlags=1;
+        vmsvgaR3FifoPendingActions(nullptr,&v,&cc);
+        assert(out.calls=="LR3" && out.vram==vram);
+        assert(s.cWidth==size[0] && s.cHeight==size[1] && s.cbPitch==size[0]*4);
+        printf("resize %u %u %u %u %u %s\n",out.screen,s.cWidth,s.cHeight,s.cbPitch,s.cBpp,out.calls.c_str());
+        SVGAFifoCmdUpdate commands[]={{0,0,size[0],size[1]}, {size[0]-5,size[1]-7,15,17},
+                                      {size[0],size[1],1,1}, {9,11,29,31}};
+        for (auto &cmd : commands) {
+            out.calls.clear();
+            out.update={};
+            vmsvgaR3CmdUpdate(&v,&cc,&cmd);
+            const auto &r=out.update;
+            assert(cmd.x==size[0] ? out.calls.empty() : out.calls=="BPE");
+            printf("update %s %d %d %d %d\n",out.calls.c_str(),r.x,r.y,r.w,r.h);
+        }
+    }
+
+    // Include untouched pixels and row padding in the comparison.
+    s.cWidth=8; s.cHeight=4; s.cbPitch=40; s.offVRAM=0;
+    SVGASignedRect full{0,0,8,4}, clips[]={{0,1,2,3},{5,0,8,4}};
+    for (unsigned i=0;i<sizeof(srcPixels);++i) srcPixels[i]=(uint8_t)(11+13*i);
+    for (unsigned format=0;format<=2;format+=2) {
+        surface.format=format;
+        for (int count : {0,2}) {
+            memset(vram,0xa5,160);
+            out.calls.clear();
+            int rc=vmsvga3dScreenUpdate(&v,&cc,&s,full,{1},full,count,count ? clips : nullptr);
+            assert(rc==VINF_SUCCESS && out.calls=="BPE");
+            printf("copy %u %d %s ",format,count,out.calls.c_str());
+            for (int i=0;i<160;++i) printf("%02x",unsigned(vram[i]));
+            puts("");
+        }
+    }
+}
+"""
+
+
+def replay(old):
+    from svga_display_baseline import reference
+
+    def read(name):
+        p = ROOT / name
+        return reference(p.relative_to(ROOT.parents[3])) if old else p.read_text(encoding='utf-8')
+
+    svga = read("DevVGA-SVGA.cpp")
+    cmd = read("DevVGA-SVGA-cmd.cpp")
+    display = read("DevVGA-SVGA3d.cpp")
+    code = "\n".join((STUBS, BITMAP,
+        function(cmd, "void vmsvgaR3ClipBox"),
+        function(cmd, "void vmsvgaR3ClipRect"),
+        function(cmd, "VMSVGASCREENOBJECT *vmsvgaR3GetScreenObject"),
+        function(svga, "int vmsvgaR3UpdateScreen"),
+        function(cmd, "void vmsvgaR3CmdUpdate"),
+        "" if old else function(svga, "static void vmsvgaR3Refresh2DMode"),
+        function(svga, "static void vmsvgaR3VBVAResize"),
+        "" if old else function(svga, "void vmsvgaR3RecoverScreenOutputTarget"),
+        function(svga, "int vmsvgaR3ChangeMode"),
+        function(svga, "static void vmsvgaR3FifoPendingActions"),
+        function(display, "static int vmsvga3dScreenUpdate"), REPLAY))
+    return execute(code, ["-DVBOX_WITH_VMSVGA3D"])
+
+
 def main():
     svga = (ROOT / "DevVGA-SVGA.cpp").read_text(encoding="utf-8")
     cmd = (ROOT / "DevVGA-SVGA-cmd.cpp").read_text(encoding="utf-8")
@@ -321,17 +406,26 @@ def main():
         function(display, "static int vmsvga3dScreenUpdate"),
         function(svga, "static int vmsvgaR3SaveExecFifo"),
         function(svga, "static int vmsvgaR3LoadExecFifo"), CASES))
+    for flags in ([], ["-DVBOX_WITH_VMSVGA3D"]):
+        print(execute(code, flags).decode().strip())
+    if "--compare-baseline" in sys.argv:
+        before, after = replay(True), replay(False)
+        if before != after:
+            raise AssertionError(f"FIFO traces or pixel bytes differ from #17:\n{before!r}\n{after!r}")
+        print("SVGA vs #17: 5 mode changes, 20 update events and 4 software copies including padding match")
+
+
+def execute(code, flags):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         (work / "probe.cpp").write_text(code, encoding="utf-8")
-        for flags in ([], ["-DVBOX_WITH_VMSVGA3D"]):
-            if shutil.which("cl.exe"):
-                command = ["cl.exe", "/nologo", "/EHsc", "/std:c++17", "/UNDEBUG", *flags, "probe.cpp"]
-            else:
-                command = [shutil.which("clang++") or "c++", "-std=c++17", "-UNDEBUG",
-                           *flags, "probe.cpp", "-o", "probe.exe"]
-            subprocess.run(command, cwd=work, check=True, timeout=90)
-            subprocess.run([str(work / "probe.exe")], cwd=work, check=True, timeout=15)
+        if shutil.which("cl.exe"):
+            command = ["cl.exe", "/nologo", "/EHsc", "/std:c++17", "/UNDEBUG", *flags, "probe.cpp"]
+        else:
+            command = [shutil.which("clang++") or "c++", "-std=c++17", "-UNDEBUG",
+                       *flags, "probe.cpp", "-o", "probe.exe"]
+        subprocess.run(command, cwd=work, check=True, timeout=90)
+        return subprocess.check_output([str(work / "probe.exe")], cwd=work, timeout=15)
 
 
 if __name__ == "__main__":

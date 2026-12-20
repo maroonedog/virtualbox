@@ -36,7 +36,9 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           python3 src/VBox/Devices/Graphics/testcase/tstDxmtStartup.py --compare-baseline
+          python3 src/VBox/Devices/Graphics/testcase/tstSvgaModeChange.py --compare-baseline
           brew install qtbase
+          python3 tools/bin/tst-darwin-paint.py "$(brew --prefix qtbase)"
           python3 tools/bin/tst-darwin-boot.py "$(brew --prefix qtbase)"
   build:
     if: github.repository == 'maroonedog/virtualbox' && github.ref == 'refs/heads/build/arm64-7.2.22' && !startsWith(github.event.head_commit.message, 'Test(display) ')

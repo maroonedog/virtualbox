@@ -117,7 +117,7 @@ QImage draw(const QImage &src, QSize size, int dpr, bool partial, ViewType mode,
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
-    int cases = 0, differences = 0, blank = 0, incomplete = 0;
+    int cases = 0, differences = 0, blank = 0, incomplete = 0, alphaLoss = 0;
     struct Scenario { int w,h,ow,oh; ViewType mode; };
     for (Scenario s : {Scenario{640,480,640,480,UIVisualStateType_Normal},
                        {800,600,800,600,UIVisualStateType_Normal},
@@ -159,6 +159,7 @@ int main(int argc, char **argv)
                         differences += changed != 0;
                         blank += black == a.width()*a.height();
                         incomplete += missing != 0;
+                        alphaLoss += transparent != 0;
                         if (changed || missing || black || transparent)
                             std::printf("%dx%d->%dx%d DPR=%d partial=%d fast=%d X=0:%d changed=%d rgb=%d missing=%d black=%d transparent=%d->%d\n",
                                 s.w,s.h,s.ow,s.oh,dpr,partial,policy==ScalingOptimizationType_Performance,
@@ -166,9 +167,9 @@ int main(int argc, char **argv)
                     }
         }
     }
-    std::printf("Mac framebuffer vs #17: %d cases, %d pixel differences (cases), %d blank frames, %d incomplete frames\n",
-                cases,differences,blank,incomplete);
-    return differences || blank || incomplete || cases!=96;
+    std::printf("Mac framebuffer vs #17: %d cases, %d different frames, %d black, %d incomplete, %d with transparent pixels\n",
+                cases,differences,blank,incomplete,alphaLoss);
+    return differences || blank || incomplete || alphaLoss || cases!=96;
 }
 """
 
