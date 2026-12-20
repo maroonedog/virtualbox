@@ -5002,14 +5002,16 @@ int vmsvgaR3CreateScreenOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC,
 void vmsvgaR3RecoverScreenOutputTarget(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen)
 {
     PVGASTATE pThis = PDMDEVINS_2_DATA(pThisCC->pDevIns, PVGASTATE);
-    if (   !pThis->svga.f3DEnabled || pThis->svga.fGFBRegisters
+    if (   pThis->svga.fGFBRegisters
+        || (   !pThis->svga.f3DEnabled
+            && (!pThis->svga.fVMSVGA2dGBO || pScreen->offVRAM != VMSVGA_VRAM_OFFSET_SCREEN_TARGET))
         || !pScreen->fDefined || !pScreen->cWidth || !pScreen->cHeight
         || (pScreen->fuScreen & (SVGA_SCREEN_DEACTIVATE | SVGA_SCREEN_BLANKING)))
         return;
 
     if (pScreen->pScreenOutputTarget)
     {
-        if (!pScreen->pScreenOutputTarget->pHwOutputTarget)
+        if (pThis->svga.f3DEnabled && !pScreen->pScreenOutputTarget->pHwOutputTarget)
             vmsvga3dCreateOutputTarget(pThis, pThisCC, pScreen->pScreenOutputTarget);
         return;
     }

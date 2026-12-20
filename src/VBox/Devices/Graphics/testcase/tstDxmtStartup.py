@@ -319,7 +319,10 @@ run(r"""
 using HRESULT=int;
 using BOOL=int;
 struct SVGASignedRect { int left,top,right,bottom; };
+#include <cstring>
+""" + function(dx, "struct DXVramClips") + r""";
 struct VMSVGAHWSCREEN {
+    DXVramClips vramClips{};
     bool fReadingBack=false,fReadbackDeviceLost=false,fOverflow=false,fPrimaryCopied=false;
     uint64_t nsReadbackStarted=0,nsReadbackRetry=0,u64ReadbackFence=1;
     unsigned cUpdates=1,idxLastUpdate=0,cReadbackFailures=0,cHwScreenWidth=10,cHwScreenHeight=10;
@@ -339,7 +342,7 @@ struct VMSVGASCREENOBJECT {
     VMSVGAHWSCREEN *pHwScreen;
     VMSVGAOUTPUTTARGET *pScreenOutputTarget,*listOutputTargets;
     bool fDefined=true, fModified=false;
-    unsigned cWidth=10, cHeight=10, fuScreen=0;
+    unsigned cWidth=10, cHeight=10, fuScreen=0, offVRAM=0;
 };
 struct Device {int reason=0;int GetDeviceRemovedReason(){return reason;}};
 struct Context {
@@ -354,10 +357,11 @@ struct Context {
 };
 struct DXDEVICE {Device *pDevice;Context *pImmediateContext;};
 using PVMSVGA3DSTATE=DXDEVICE*;
-struct State {struct {DXDEVICE *p3dState;bool f3DEnabled=true,fGFBRegisters=false;} svga;};
+struct State {struct {DXDEVICE *p3dState;bool f3DEnabled=true,fGFBRegisters=false,fVMSVGA2dGBO=false;} svga;};
 using PVGASTATECC=State*;
 using PVGASTATE=State*;
 #define PDMDEVINS_2_DATA(ins,T) pThisCC
+#define VMSVGA_VRAM_OFFSET_SCREEN_TARGET UINT32_MAX
 #define SVGA_SCREEN_DEACTIVATE 1
 #define SVGA_SCREEN_BLANKING 2
 int allocations, refreshes, hwAllocations;
@@ -385,7 +389,11 @@ uint64_t now;
 uint64_t RTTimeNanoTS(){return now;}
 int notifications;
 int dxHwOutputTargetConvert(VMSVGAOUTPUTTARGET*,Context*,void*,unsigned,unsigned,SVGASignedRect){return 0;}
-int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *target,Context*,SVGASignedRect*,unsigned){return target->result;}
+unsigned copied;
+int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *target,Context*,SVGASignedRect const*,unsigned count){
+    copied=count;
+    return target->result;
+}
 void ASMAtomicWriteU64(uint64_t *p,uint64_t v){*p=v;}
 void vmsvgaR3UpdateScreen(State*,VMSVGASCREENOBJECT*,int x,int y,int w,int h){
     assert(x==2 && y==3 && w==3 && h==4);
@@ -493,6 +501,11 @@ int main(){
     submit();now=hw.nsReadbackRetry;pump();pump();
     assert(hwAllocations==1 && allocations==2 && refreshes==1 && notifications==4);
     assert(restored.u64UpdateSequenceNumber==2);
+    hw={};hw.vramClips.cStored=17;
+    submit();
+    hw.vramClips.cStored+=2;
+    pump();
+    assert(copied==17 && hw.vramClips.cStored==2 && !hw.vramClips.cSubmitted);
     puts("Readback timeouts, static recovery, bounded backoff, secondary map and device loss passed");
 }
 """)

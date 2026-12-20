@@ -1002,8 +1002,18 @@ public:
         return CreateStagingTexture2D(this, pDesc, pInitialData, ppTexture2D);
       }
       return S_OK;
+    } catch (const std::bad_alloc &) {
+      // The staging texture and its subresource vector allocate before
+      // publishing the texture. Let the caller tear down its output target.
+      return E_OUTOFMEMORY;
     } catch (const MTLD3DError &err) {
-      ERR(err.message());
+      try {
+        ERR(err.message());
+      } catch (...) {
+        // Formatting diagnostics can itself allocate under memory pressure.
+      }
+      return E_FAIL;
+    } catch (...) {
       return E_FAIL;
     }
   }

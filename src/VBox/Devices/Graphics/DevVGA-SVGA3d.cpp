@@ -1219,8 +1219,15 @@ static int vmsvga3dScreenUpdate(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGASCRE
     /* Update the screen from a surface. */
     /* Screen which is associated with a screen target must have a system buffer, because this function
      * writes to system memory. */
-    AssertReturn(   (pScreen->pScreenOutputTarget && pScreen->pScreenOutputTarget->desc.pvOutputBuffer)
-                 || pScreen->offVRAM != VMSVGA_VRAM_OFFSET_SCREEN_TARGET, VERR_INVALID_PARAMETER);
+    if (pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET)
+    {
+        /* A software GBO has no GPU readback timer. Retry on BIND/UPDATE
+           before mapping the surface, so a failed DEFINE is not permanent. */
+        if (!pScreen->pScreenOutputTarget && !pThis->svga.f3DEnabled && pThis->svga.fVMSVGA2dGBO)
+            vmsvgaR3RecoverScreenOutputTarget(pThisCC, pScreen);
+        if (!pScreen->pScreenOutputTarget || !pScreen->pScreenOutputTarget->desc.pvOutputBuffer)
+            return VERR_INVALID_STATE;
+    }
 
     uint32_t const cbScreenPixel = (pScreen->cBpp + 7) / 8;
     ASSERT_GUEST_RETURN(cbScreenPixel == pSurface->cbBlock,

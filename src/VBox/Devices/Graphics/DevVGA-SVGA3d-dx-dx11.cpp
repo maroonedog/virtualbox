@@ -238,6 +238,31 @@ struct HwScreenUpdateVSConstants
 };
 
 
+#ifdef VBOX_WITH_DXMT
+/* Guest VRAM also receives CPU blits. A bounding box is suitable for a
+   notification, but never for writing pixels back into those gaps. Keep
+   the precise clips on the heap-allocated screen, not the FIFO stack. */
+struct DXVramClips
+{
+    SVGASignedRect aRects[2048];
+    uint32_t cStored;
+    uint32_t cSubmitted;
+
+    bool fits(uint32_t cRects) const
+    {
+        return cRects <= RT_ELEMENTS(aRects) - cStored;
+    }
+
+    void retire()
+    {
+        cStored -= cSubmitted;
+        if (cStored && cSubmitted)
+            memmove(aRects, &aRects[cSubmitted], cStored * sizeof(aRects[0]));
+        cSubmitted = 0;
+    }
+};
+#endif
+
 typedef struct VMSVGAHWSCREEN
 {
     uint32_t                    cHwScreenWidth;        /* Width of pScreenTexture. */
@@ -269,6 +294,7 @@ typedef struct VMSVGAHWSCREEN
     ID3D11Query                *pScreenReadbackQuery;
     bool                        fReadingBack;
 #ifdef VBOX_WITH_DXMT
+    DXVramClips                 vramClips;
     uint64_t                    nsReadbackStarted;
     uint64_t                    nsReadbackRetry;
     uint32_t                    cReadbackFailures;
@@ -4149,6 +4175,7 @@ static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevi
     pDXDevice->pImmediateContext->End(p->pScreenReadbackQuery);
     pDXDevice->pImmediateContext->Flush();
 #ifdef VBOX_WITH_DXMT
+    p->vramClips.cSubmitted = p->vramClips.cStored;
     p->nsReadbackStarted = RTTimeNanoTS();
     p->fPrimaryCopied = false;
 #endif
@@ -4362,7 +4389,16 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
             RTListForEach(&pScreen->listOutputTargets, pOutputTarget, VMSVGAOUTPUTTARGET, nodeOutputTarget)
             {
                 AssertContinue(pOutputTarget->pHwOutputTarget);
-                int const rc = dxHwOutputTargetReadback(pOutputTarget, pDXDevice->pImmediateContext, aRects, cRects);
+                SVGASignedRect const *paCopy = aRects;
+                uint32_t cCopy = cRects;
+#ifdef VBOX_WITH_DXMT
+                if (pOutputTarget == pScreen->pScreenOutputTarget && p->vramClips.cSubmitted)
+                {
+                    paCopy = p->vramClips.aRects;
+                    cCopy = p->vramClips.cSubmitted;
+                }
+#endif
+                int const rc = dxHwOutputTargetReadback(pOutputTarget, pDXDevice->pImmediateContext, paCopy, cCopy);
                 if (rc == VINF_TRY_AGAIN)
                 {
 #ifdef VBOX_WITH_DXMT
@@ -4417,6 +4453,7 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
 
 #ifdef VBOX_WITH_DXMT
             p->cReadbackFailures = 0;
+            p->vramClips.retire();
             dxDrainScreenOverflow(p);
 #endif
             p->fReadingBack = false;
@@ -4432,6 +4469,12 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
 
 #ifdef VBOX_WITH_DXMT
     RT_NOREF(pThisCC);
+    if (pScreen->offVRAM != VMSVGA_VRAM_OFFSET_SCREEN_TARGET)
+    {
+        /* Capacity was reserved before the first draw of the command. */
+        AssertReturnVoid(p->vramClips.fits(1));
+        p->vramClips.aRects[p->vramClips.cStored++] = updateRect;
+    }
     /* Submitted entries are immutable until their staging transfer completes. */
     uint32_t cPending = 0;
     while (cPending < p->cUpdates)
@@ -4631,6 +4674,13 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VM
         paRects = &rect;
         cRects = 1;
     }
+
+#ifdef VBOX_WITH_DXMT
+    /* Use the caller's clipped software blit for an oversized command.
+       Decide before modifying the GPU screen or storing any rectangles. */
+    if (pScreen->offVRAM != VMSVGA_VRAM_OFFSET_SCREEN_TARGET && !p->vramClips.fits(cRects))
+        return VERR_NOT_SUPPORTED;
+#endif
 
     uint32_t texWidth  = pMipLevel->mipmapSize.width;
     uint32_t texHeight = pMipLevel->mipmapSize.height;
@@ -5355,6 +5405,10 @@ static DECLCALLBACK(int) vmsvga3dScreenTargetUpdate(PVGASTATECC pThisCC, VMSVGAS
 
     if (pHwScreen->sidScreenTarget == SVGA_ID_INVALID)
         return VINF_CALLBACK_RETURN; /* No surface bound. */
+#ifdef VBOX_WITH_DXMT
+    if (pScreen->offVRAM != VMSVGA_VRAM_OFFSET_SCREEN_TARGET && !pHwScreen->vramClips.fits(1))
+        return VERR_NOT_SUPPORTED;
+#endif
 
     PVMSVGA3DSTATE pState = pThisCC->svga.p3dState;
     AssertReturn(pState, VERR_INVALID_STATE);

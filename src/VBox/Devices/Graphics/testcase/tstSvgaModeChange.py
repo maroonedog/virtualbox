@@ -54,6 +54,7 @@ struct PDMDISPLAYOUTPUTTARGETDESC { void *pvOutputBuffer; unsigned cbOutputBuffe
 struct VMSVGAOUTPUTTARGET {
     PDMDISPLAYOUTPUTTARGETDESC desc;
     volatile uint64_t u64UpdateSequenceNumber;
+    void *pHwOutputTarget=nullptr;
 };
 struct VMSVGASCREENOBJECT {
     unsigned idScreen,fuScreen,cWidth,cHeight,cBpp,cbPitch,cDpi,offVRAM;
@@ -94,7 +95,9 @@ struct Connector {
 };
 struct Worker { int Thread; };
 struct R3 { struct { State *pSvgaR3State; void *p3dState; Worker *pFIFOIOThread; } svga;
-            Connector *pDrv; void *pbVRam; };
+            Connector *pDrv; void *pbVRam; VGA *pDevIns; };
+#define PDMDEVINS_2_DATA(ins,T) (ins)
+int vmsvga3dCreateOutputTarget(VGA*,R3*,VMSVGAOUTPUTTARGET*) { assert(false);return -1; }
 using PVGASTATECC = R3 *;
 bool ASMAtomicBitTestAndClear(unsigned *v,unsigned n) {
     bool set=(*v & (1u<<n))!=0; *v &= ~(1u<<n); return set;
@@ -121,7 +124,9 @@ enum { VGA_SAVEDSTATE_VERSION_VMSVGA_SCREENS=1, VGA_SAVEDSTATE_VERSION_VMSVGA_DX
 int g_aVMSVGASCREENOBJECTFields;
 uint8_t pixels[128];
 VMSVGAOUTPUTTARGET target{{pixels,sizeof(pixels)},0};
+bool failAllocation;
 int vmsvgaR3CreateScreenOutputTarget(VGA*,R3*,VMSVGASCREENOBJECT*,VMSVGAOUTPUTTARGET **out) {
+    if(failAllocation) return -1;
     memset(pixels,0,sizeof(pixels));
     target.u64UpdateSequenceNumber=0;
     *out=&target;
@@ -177,7 +182,7 @@ int main() {
     Worker thread{1};
     Connector out;
     uint8_t vram[512]{};
-    R3 cc{{&state,&state,&thread},&out,vram};
+    R3 cc{{&state,&state,&thread},&out,vram,&v};
     auto &s=state.aScreens[0];
     auto &mode=v.svga;
     v.cMonitors=2; v.vram_size=sizeof(vram);
@@ -265,6 +270,14 @@ int main() {
         SVGASignedRect full{0,0,8,4};
         return vmsvga3dScreenUpdate(&v,&cc,&s,full,{1},full,clip?1:0,clip);
     };
+    // A failed DEFINE has neither a buffer nor an asynchronous GPU retry.
+    s.pScreenOutputTarget=nullptr;
+    failAllocation=true;
+    assert(draw()<0 && out.calls.empty() && !s.pScreenOutputTarget);
+    failAllocation=false;
+    assert(draw()==0 && out.calls=="RBPE" && s.pScreenOutputTarget==&target);
+    assert(target.u64UpdateSequenceNumber==1);
+    target.u64UpdateSequenceNumber=0;
     mapResult=-1;assert(draw()<0 && out.calls.empty());mapResult=0;
     SVGASignedRect empty{8,0,9,1};
     assert(draw(&empty)==0 && out.calls.empty() && !target.u64UpdateSequenceNumber);
@@ -302,6 +315,7 @@ def main():
         function(cmd, "void vmsvgaR3CmdUpdate"),
         function(svga, "static void vmsvgaR3Refresh2DMode"),
         function(svga, "static void vmsvgaR3VBVAResize"),
+        function(svga, "void vmsvgaR3RecoverScreenOutputTarget"),
         function(svga, "int vmsvgaR3ChangeMode"),
         function(svga, "static void vmsvgaR3FifoPendingActions"),
         function(display, "static int vmsvga3dScreenUpdate"),

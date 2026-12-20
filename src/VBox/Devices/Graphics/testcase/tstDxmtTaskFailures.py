@@ -1,4 +1,4 @@
-"""Exercise the DXMT shader cache and task scheduler with deterministic allocation failures."""
+"""Exercise DXMT screen staging, shader cache and task scheduler with deterministic allocation failures."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -152,6 +152,137 @@ struct PipelineProbe {
 """
 
 
+def staging():
+    device = source("d3d11/d3d11_device.cpp")
+    texture = between(device, "  CreateTexture2D1(const ", "  HRESULT STDMETHODCALLTYPE\n  CreateTexture3D1(")
+    gfx = Path(__file__).resolve().parents[1]
+
+    def function(file, signature):
+        text = (gfx / file).read_text(encoding="utf-8")
+        start = text.index(signature)
+        return text[start:text.index("\n}", start) + 2] + "\n"
+
+    output = "DevVGA-SVGA3d-dx-dx11-output.cpp"
+    create = function(output, "static DECLCALLBACK(int) dxOutputTargetCreate_B8G8R8X8_I(")
+    backend = function("DevVGA-SVGA3d-dx-dx11.cpp", "static DECLCALLBACK(int) vmsvga3dBackCreateOutputTarget(")
+    destroy = function("DevVGA-SVGA.cpp", "static void vmsvgaR3DestroyOutputTarget(")
+    return r"""
+namespace staging_test {
+using namespace dxmt;
+constexpr int D3D11_USAGE_DEFAULT=0, D3D11_USAGE_IMMUTABLE=1, D3D11_USAGE_DYNAMIC=2, D3D11_USAGE_STAGING=3;
+constexpr int E_INVALIDARG=-4, D3D11_RESOURCE_MISC_TILED=1, D3D11_CPU_ACCESS_READ=1, DXGI_FORMAT_B8G8R8A8_UNORM=1;
+constexpr int VINF_SUCCESS=0, VERR_NO_MEMORY=-5, VERR_INVALID_STATE=-6;
+struct D3D11_TEXTURE2D_DESC1 {
+    int Width,Height,MipLevels,ArraySize,Format,Usage,CPUAccessFlags,BindFlags,MiscFlags;
+    struct {int Count;} SampleDesc;
+};
+using D3D11_TEXTURE2D_DESC=D3D11_TEXTURE2D_DESC1;
+struct D3D11_SUBRESOURCE_DATA {};
+struct ID3D11Texture2D1 {};
+int mode, lastHr, removed, released;
+ID3D11Texture2D1 texture;
+#define InitReturnPtr(out) (*(out)=nullptr)
+#define CreateDeviceTexture2D(...) E_INVALIDARG
+#define CreateDynamicTexture2D(...) E_INVALIDARG
+#undef ERR
+#define ERR(...) do { if(mode==3) throw std::bad_alloc(); } while(0)
+struct ID3D11Device1 {
+    HRESULT CreateStagingTexture2D(ID3D11Device1*,const D3D11_TEXTURE2D_DESC1*,
+                                   const D3D11_SUBRESOURCE_DATA*,ID3D11Texture2D1 **out) {
+        assert(!*out);
+        if(mode==1) throw std::bad_alloc();
+        if(mode==2) throw 42;
+        if(mode==3) throw MTLD3DError("Metal");
+        *out=&texture;
+        return S_OK;
+    }
+    HRESULT CreateTexture2D(const D3D11_TEXTURE2D_DESC *desc, const D3D11_SUBRESOURCE_DATA *data,
+                            ID3D11Texture2D1 **out) {
+        return lastHr=CreateTexture2D1(desc,data,out);
+    }
+    HRESULT
+""" + texture.replace(" override {", " {") + r"""
+};
+struct DXOUTPUTTARGET_B8G8R8X8_I {ID3D11Texture2D1 *pStagingTexture=&texture;};
+struct Node {int Key=17;};
+struct VMSVGAOUTPUTTARGET {
+    DXOUTPUTTARGET_B8G8R8X8_I *pHwOutputTarget=nullptr;
+    Node coreOutputTarget;
+    struct {int cWidth=32,cHeight=32;void *pvOutputBuffer=nullptr;} desc;
+    struct {void *pNext=nullptr,*pPrev=nullptr;} nodeOutputTarget;
+    int cCombinedRefs=0;
+    bool fAllocatedBuffer=false;
+};
+struct DXDEVICE {ID3D11Device1 *pDevice;};
+using PVMSVGA3DSTATE=DXDEVICE*;
+using PVGASTATE=void*;
+using PAVLU64NODECORE=Node*;
+struct Map {int critSectOutputTargets; Node *treeOutputTargets;};
+using PVMSVGAR3STATE=Map*;
+struct Fifo {void *Thread=nullptr;};
+struct State {struct {DXDEVICE *p3dState; Map *pSvgaR3State; Fifo *pFIFOIOThread;} svga;};
+using PVGASTATECC=State*;
+#define DECLCALLBACK(t) t
+#define RT_ZERO(t) ((t)={})
+#define FAILED(hr) ((hr)<0)
+#define RT_FAILURE FAILED
+#define RT_SUCCESS(rc) ((rc)>=0)
+#define RT_NOREF(x) ((void)(x))
+#define AssertReturn(c,rc) do {if(!(c))return rc;} while(0)
+#define Assert(c) assert(c)
+#define AssertRC(rc) assert((rc)==0)
+#define RTThreadSelf() nullptr
+#define LogRelMax(...)
+#define LogFunc(...)
+#define VBOX_WITH_VMSVGA3D
+
+""" + create + r"""
+DXDEVICE *dxDeviceGet(DXDEVICE *d){return d;}
+int dxHwOutputTargetCreate(VMSVGAOUTPUTTARGET *out,ID3D11Device1 *device) {
+    out->pHwOutputTarget=new DXOUTPUTTARGET_B8G8R8X8_I;
+    return dxOutputTargetCreate_B8G8R8X8_I(out,device);
+}
+void dxHwOutputTargetDestroy(VMSVGAOUTPUTTARGET *out) {
+    assert(out->pHwOutputTarget->pStagingTexture==(mode ? nullptr : &texture));
+    delete out->pHwOutputTarget;
+    out->pHwOutputTarget=nullptr;
+    ++released;
+}
+void vmsvga3dDestroyOutputTarget(State*,VMSVGAOUTPUTTARGET *out) {dxHwOutputTargetDestroy(out);}
+int RTCritSectEnter(int*) {return 0;}
+void RTCritSectLeave(int*) {}
+Node *RTAvlU64Remove(Node **map,int key) {
+    assert(*map && (*map)->Key==key);
+    auto saved=*map;
+    *map=nullptr;
+    ++removed;
+    return saved;
+}
+void RTMemFree(VMSVGAOUTPUTTARGET *out){delete out;}
+void RTMemFree(void*){assert(false);}
+""" + backend + destroy + r"""
+void exercise() {
+    ID3D11Device1 device;
+    DXDEVICE dx{&device};
+    Map map{};
+    Fifo fifo;
+    State state{{&dx,&map,&fifo}};
+    for (mode=3;mode>=0;--mode) {
+        auto out=new VMSVGAOUTPUTTARGET;
+        map.treeOutputTargets=&out->coreOutputTarget;
+        int rc=vmsvga3dBackCreateOutputTarget(nullptr,&state,out);
+        assert(lastHr==(mode==1 ? E_OUTOFMEMORY : mode ? E_FAIL : S_OK));
+        assert(rc==(mode ? VERR_NO_MEMORY : VINF_SUCCESS));
+        assert(bool(out->pHwOutputTarget)==!mode);
+        vmsvgaR3DestroyOutputTarget(&state,out);
+        assert(!map.treeOutputTargets && removed==4-mode && released==removed);
+    }
+    puts("DXMT: staging exceptions, registered target cleanup and retry passed");
+}
+}
+"""
+
+
 def shader_cache():
     text = source("d3d11/d3d11_pipeline_cache.cpp")
     cached = between(text, "class CachedSM50Shader final", "  virtual Com<CompiledShader> get_shader")
@@ -221,7 +352,7 @@ void exercise_cache() {
     assert(cache.shaders_.size() == 1 && fills == 1);
 }
 }
-""" + pipelines() + r"""
+""" + pipelines() + staging() + r"""
 int main() {
     using namespace dxmt;
     assert(TryCreateDevice([] { return S_OK; }) == S_OK && !messages);
@@ -232,6 +363,7 @@ int main() {
     assert(TryCreateDevice([]() -> HRESULT { throw 1; }) == E_FAIL);
     assert(string(diagnostic) == "DXMT: device creation failed: unknown exception\n");
     assert(TryCreateDevice([] { return S_FALSE; }) == S_FALSE && messages == 3);
+    staging_test::exercise();
     dxmt::PipelineProbe{}.test();
     dxmt::exercise_cache();
     assert(dxmt::releases == 2);

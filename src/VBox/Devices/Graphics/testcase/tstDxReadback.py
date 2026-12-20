@@ -48,6 +48,7 @@ using HRESULT = int;
 using UINT = unsigned;
 struct SVGASignedRect { int left, top, right, bottom; };
 '''
+code += function(dx, 'struct DXVramClips') + ';\n'
 code += function(dx, 'struct HwScreenUpdateVSConstants') + ';\n'
 code += r'''
 struct VMSVGAHWSCREEN {
@@ -59,6 +60,7 @@ struct VMSVGAHWSCREEN {
     bool fReadingBack;
     struct Entry { SVGASignedRect rect; uint64_t u64ReadbackFence; };
 #ifdef VBOX_WITH_DXMT
+    DXVramClips vramClips;
     Entry aUpdates[32];
     bool fOverflow;
     SVGASignedRect overflowRect;
@@ -67,7 +69,8 @@ struct VMSVGAHWSCREEN {
     Entry aUpdates[8];
 #endif
 };
-struct VMSVGASCREENOBJECT { VMSVGAHWSCREEN *pHwScreen; };
+#define VMSVGA_VRAM_OFFSET_SCREEN_TARGET UINT32_MAX
+struct VMSVGASCREENOBJECT { VMSVGAHWSCREEN *pHwScreen; uint32_t offVRAM=UINT32_MAX; };
 struct ID3D11DeviceContext1;
 struct DXDEVICE { bool pDevice; ID3D11DeviceContext1 *pImmediateContext; };
 struct Dev { struct { DXDEVICE *p3dState; } svga; };
@@ -229,6 +232,26 @@ int main() {
                 assert(cpu[8*y+x] == ((y==1 || y==2 || (y==3 && x>=6)) ? gpu[stride*y+x] : 0));
     }
 #ifdef VBOX_WITH_DXMT
+    // VRAM already contains CPU writes. Even a merged GPU copy must
+    // retain all the intervening pixels, including on a wrapped ring.
+    hw={};s.offVRAM=0;hw.cHwScreenWidth=400;hw.cHwScreenHeight=1;
+    hw.idxLastUpdate=capacity-1;hw.u64ReadbackFence=1;
+    for(int i=0;i<200;++i) dxStoreScreenUpdate(nullptr,&s,{2*i,0,2*i+1,1});
+    auto &clips=hw.vramClips;
+    assert(hw.cUpdates<200 && clips.cStored==200 && !clips.fits(UINT32_MAX));
+    clips.cSubmitted=clips.cStored;
+    ++hw.u64ReadbackFence;
+    dxStoreScreenUpdate(nullptr,&s,{1,0,2,1});
+    uint32_t black[400]={},visible[400];
+    for(auto &v:visible) v=0x11223344;
+    DXOUTPUTTARGET_B8G8R8X8_I staging={black};
+    VMSVGAOUTPUTTARGET target={&staging,{400,1,visible}};
+    ID3D11DeviceContext1 device={};device.pitch=sizeof(black);
+    assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,clips.aRects,clips.cSubmitted)==VINF_SUCCESS);
+    for(unsigned i=0;i<400;++i) assert(visible[i]==(i%2 ? 0x11223344u : 0u));
+    clips.retire();
+    assert(clips.cStored==1 && clips.aRects[0].left==1);
+    s.offVRAM=UINT32_MAX;
     hw = {};
     hw.u64ReadbackFence = UINT64_MAX;
     hw.cHwScreenWidth = 1920;
