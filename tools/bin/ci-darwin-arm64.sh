@@ -15,8 +15,14 @@ xcrun --sdk macosx --find metallib
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 bin=$(dirname "$(xcrun --find clang)")
 python3 src/VBox/Devices/Graphics/testcase/tstDxReadback.py
-python3 src/VBox/Devices/Graphics/testcase/tstDxmtStartup.py
-python3 src/VBox/Devices/Graphics/testcase/tstSvgaModeChange.py
+# Actions provides a shallow, pinned second checkout. A local developer
+# with a source tarball can still run all single-version checks.
+comparison=()
+if [[ -n "$VBOX_DISPLAY_REFERENCE" ]]; then
+    comparison=(--compare-baseline)
+fi
+python3 src/VBox/Devices/Graphics/testcase/tstDxmtStartup.py "${comparison[@]}"
+python3 src/VBox/Devices/Graphics/testcase/tstSvgaModeChange.py "${comparison[@]}"
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtSubmission.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtRecovery.py
 python3 src/VBox/Devices/Graphics/testcase/tstDxmtTaskFailures.py
@@ -35,6 +41,9 @@ zstd=$(brew --prefix zstd)/lib/libzstd.a
 qt=$(brew --prefix)
 if [[ ! -e "$qt/lib/QtCore.framework/QtCore" ]]; then qt=$(brew --prefix qtbase); fi
 python3 tools/bin/tst-darwin-paint.py "$qt"
+if [[ -n "$VBOX_DISPLAY_REFERENCE" ]]; then
+    python3 tools/bin/tst-darwin-boot.py "$(brew --prefix qtbase)"
+fi
 tools=$(dirname "$(find -L "$(brew --prefix qtbase)" -type f -name moc -print -quit)")
 lrelease=$(find -L "$(brew --prefix qttools)" -type f -name lrelease -print -quit)
 [[ -x $tools/moc && -x $tools/rcc && -x $tools/uic && -x $lrelease ]]

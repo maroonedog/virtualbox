@@ -363,7 +363,7 @@ int main() {
 """
 
 
-def replay(old):
+def probe(old, replay):
     from svga_display_baseline import reference
 
     def read(name):
@@ -373,7 +373,7 @@ def replay(old):
     svga = read("DevVGA-SVGA.cpp")
     cmd = read("DevVGA-SVGA-cmd.cpp")
     display = read("DevVGA-SVGA3d.cpp")
-    code = "\n".join((STUBS, BITMAP,
+    parts = [STUBS, BITMAP,
         function(cmd, "void vmsvgaR3ClipBox"),
         function(cmd, "void vmsvgaR3ClipRect"),
         function(cmd, "VMSVGASCREENOBJECT *vmsvgaR3GetScreenObject"),
@@ -384,32 +384,21 @@ def replay(old):
         "" if old else function(svga, "void vmsvgaR3RecoverScreenOutputTarget"),
         function(svga, "int vmsvgaR3ChangeMode"),
         function(svga, "static void vmsvgaR3FifoPendingActions"),
-        function(display, "static int vmsvga3dScreenUpdate"), REPLAY))
-    return execute(code, ["-DVBOX_WITH_VMSVGA3D"])
+        function(display, "static int vmsvga3dScreenUpdate")]
+    if replay:
+        return "\n".join(parts + [REPLAY])
+    return "\n".join(parts + [
+        function(svga, "static int vmsvgaR3SaveExecFifo"),
+        function(svga, "static int vmsvgaR3LoadExecFifo"), CASES])
 
 
 def main():
-    svga = (ROOT / "DevVGA-SVGA.cpp").read_text(encoding="utf-8")
-    cmd = (ROOT / "DevVGA-SVGA-cmd.cpp").read_text(encoding="utf-8")
-    display = (ROOT / "DevVGA-SVGA3d.cpp").read_text(encoding="utf-8")
-    code = "\n".join((STUBS, BITMAP,
-        function(cmd, "void vmsvgaR3ClipBox"),
-        function(cmd, "void vmsvgaR3ClipRect"),
-        function(cmd, "VMSVGASCREENOBJECT *vmsvgaR3GetScreenObject"),
-        function(svga, "int vmsvgaR3UpdateScreen"),
-        function(cmd, "void vmsvgaR3CmdUpdate"),
-        function(svga, "static void vmsvgaR3Refresh2DMode"),
-        function(svga, "static void vmsvgaR3VBVAResize"),
-        function(svga, "void vmsvgaR3RecoverScreenOutputTarget"),
-        function(svga, "int vmsvgaR3ChangeMode"),
-        function(svga, "static void vmsvgaR3FifoPendingActions"),
-        function(display, "static int vmsvga3dScreenUpdate"),
-        function(svga, "static int vmsvgaR3SaveExecFifo"),
-        function(svga, "static int vmsvgaR3LoadExecFifo"), CASES))
+    code = probe(old=False, replay=False)
     for flags in ([], ["-DVBOX_WITH_VMSVGA3D"]):
         print(execute(code, flags).decode().strip())
     if "--compare-baseline" in sys.argv:
-        before, after = replay(True), replay(False)
+        before, after = (execute(probe(old=old, replay=True), ["-DVBOX_WITH_VMSVGA3D"])
+                         for old in (True, False))
         if before != after:
             raise AssertionError(f"FIFO traces or pixel bytes differ from #17:\n{before!r}\n{after!r}")
         print("SVGA vs #17: 5 mode changes, 20 update events and 4 software copies including padding match")

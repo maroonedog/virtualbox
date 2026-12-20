@@ -151,8 +151,8 @@ int main(int argc, char **argv)
                                 rgb += (p[x] & 0xffffff) != (q[x] & 0xffffff);
                                 missing += q[x] == sentinel;
                                 black += !(q[x] & 0xffffff);
-                                transparent += qAlpha(q[x]) == 0;
-                                oldTransparent += qAlpha(p[x]) == 0;
+                                transparent += qAlpha(q[x]) != 255;
+                                oldTransparent += qAlpha(p[x]) != 255;
                                 if (p[x] == sentinel) return 2;
                             }
                         }
