@@ -83,6 +83,11 @@ function Save-DriverBinary([string]$name, [string]$dest, [switch]$Wow64) {
 & python.exe -B tools\bin\ga-arm64\test_install.py
 if ($LASTEXITCODE -ne 0) { throw 'Guest Additions installer regression tests failed' }
 
+# The CD must run the installer built from this revision, not the stock
+# helper embedded in the signed Oracle base package.
+& kmk.exe @options VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxDrvInstGuest
+if ($LASTEXITCODE -ne 0) { throw "ARM64 driver installer build failed ($LASTEXITCODE)" }
+
 # Build the modified driver targets first. Keep their output separate from a complete package.
 & kmk.exe @options VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxWddm VBoxDispD3D VBoxDX VBoxWddm-inf
 if ($LASTEXITCODE -ne 0) { throw "WDDM build failed ($LASTEXITCODE)" }
@@ -115,6 +120,7 @@ foreach ($target in $wowTargets) {
 if ($LASTEXITCODE -ne 0) { throw "Mesa build failed ($LASTEXITCODE)" }
 $null = New-Item -ItemType Directory -Force build-results
 Copy-Item verified-components\* build-results
+Save-DriverBinary 'VBoxDrvInst.exe' 'build-results'
 foreach ($name in 'VBoxNine.dll','VBoxSVGA.dll','VBoxGL.dll') {
     Save-DriverBinary $name 'build-results'
 }

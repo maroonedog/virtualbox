@@ -45,9 +45,12 @@ def fixture(name, case):
     if name == PREFLIGHT:
         sub(r'"%SystemBin%\choice.exe" /c YN /m "Install test WDDM driver"',
             'cmd.exe /d /c exit ' + ('2' if case == 'cancel' else '1'))
-        sub(r'"%SystemBin%\pnputil.exe" /add-driver "%~dp0Wddm\VBoxWddm.inf" /install',
+        sub(r'Get-AuthenticodeSignature -LiteralPath .\VBoxDrvInst.exe',
+            "[pscustomobject]@{Status='" + ('NotTrusted' if case == 'bad-exe' else 'Valid')
+            + "';SignerCertificate=@{Thumbprint='" + ('other' if case == 'wrong-exe' else 'test') + "'}}")
+        sub(r'"%~dp0VBoxDrvInst.exe" install --require-wddm --inf-file "%~dp0Wddm\VBoxWddm.inf"',
             'echo PNP-MOCK\ncmd.exe /d /c exit %QA_RC%')
-        if 'pnputil.exe' in text.lower() or '/add-driver' in text.lower():
+        if 'pnputil.exe' in text.lower() or '--require-wddm' in text.lower() or '/add-driver' in text.lower():
             raise AssertionError('Unsafe test fixture')
     else:
         for key, value in [('Service', 'BasicDisplay' if case == 'other' else 'VBoxWddm'),
@@ -90,6 +93,8 @@ class InstallTest(unittest.TestCase):
                 (root / name).write_bytes(fixture(name, case).replace('\n', '\r\n').encode('ascii'))
             for folder in ('System32/drivers', 'SysWOW64', 'INF'):
                 (win / folder).mkdir(parents=True)
+            if case != 'missing-exe':
+                (root / 'VBoxDrvInst.exe').touch()
             (root / 'TestOnly.cer').touch()
             (cd / 'VBoxWddm.cat').touch()
             if case != 'no-base':
@@ -119,16 +124,17 @@ class InstallTest(unittest.TestCase):
                          ('base-absent', 'service VBoxGuest'), ('base-stopped', 'service VBoxGuest'),
                          ('Root', 'LocalMachine'), ('TrustedPublisher', 'LocalMachine'),
                          ('expired', 'Outside certificate'), ('bad-cat', 'Catalog rejected'),
-                         ('wrong-signer', 'Catalog signer'), ('no-device', 'Expected one'),
+                         ('wrong-signer', 'Catalog signer'), ('missing-exe', 'Required file missing'),
+                         ('bad-exe', 'Installer signature'), ('wrong-exe', 'Installer signature'), ('no-device', 'Expected one'),
                          ('two-devices', 'Expected one'), ('cim-error', 'access denied'), ('cancel', 'TEST VM')]:
             with self.subTest(key=key):
                 self.check_case(key, 1, msg, invoked=False)
 
-    def test_pnp_result(self):
-        for rc in (-1, 5, 259, 3010):
+    def test_driver_installer_result(self):
+        for rc in (-1, 1, 2, 3, 4, 5, 6, 259, 3010):
             with self.subTest(rc=rc):
-                self.check_case('ok', 3010 if rc == 3010 else 1,
-                                'PENDING:' if rc == 3010 else 'NOT VERIFIED', code=rc)
+                self.check_case('ok', 3010 if rc == 5 else 1,
+                                'PENDING:' if rc == 5 else 'NOT VERIFIED', code=rc)
 
     def test_staged_but_not_active(self):
         for key, msg in [('other', 'did not select'), ('unregistered', 'not registered'),

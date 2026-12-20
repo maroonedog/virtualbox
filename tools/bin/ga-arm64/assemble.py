@@ -39,6 +39,11 @@ while pos < len(root):
 else:
     raise ValueError('ARM64 installer missing')
 
+# A missing or wrong-architecture installer must fail packaging.
+helper = (stage/'VBoxDrvInst.exe').read_bytes()
+pe = int.from_bytes(helper[60:64], 'little')
+if helper[:2] != b'MZ' or helper[pe:pe+6] != b'PE\x00\x00\x64\xaa':
+    raise ValueError('Expected an ARM64 VBoxDrvInst.exe')
 cert = (stage/'TestOnly.cer').read_bytes()
 guide = Path('guide.md').read_text(encoding='utf-8')
 if 'TEST_THUMBPRINT' not in guide:
@@ -65,7 +70,7 @@ for p in sorted(stage.rglob('*')):
     path = '/' + p.relative_to(stage).as_posix()
     if p.parent != stage/'Wddm' and path not in {
             '/TestOnly.cer', '/01-Readme.txt', '/02-Install.cmd', '/03-Verify.cmd',
-            '/DisplayModes.ps1', '/VBoxWindowsAdditions-arm64.exe'}:
+            '/DisplayModes.ps1', '/VBoxWindowsAdditions-arm64.exe', '/VBoxDrvInst.exe'}:
         raise ValueError(path)
     iso.add_file(str(p), iso_path=path.upper().replace('-', '_')+';1', joliet_path=path)
     files[path] = p.read_bytes()

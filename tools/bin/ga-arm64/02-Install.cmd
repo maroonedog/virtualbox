@@ -13,7 +13,7 @@ if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "Sys
   "if (!(Test-Path -LiteralPath ($env:windir+'\System32\drivers\VBoxGuest.sys') -PathType Leaf)) { throw 'Base Guest Additions driver missing.' };" ^
   "$base=Get-CimInstance Win32_SystemDriver -Filter 'Name=''VBoxGuest''' -OperationTimeoutSec 20;" ^
   "if (!$base -or $base.State -ne 'Running' -or $base.StartMode -eq 'Disabled') { throw 'Base Guest Additions service VBoxGuest is missing, disabled or stopped.' };" ^
-  "foreach ($f in '03-Verify.cmd','TestOnly.cer','Wddm\VBoxWddm.cat','Wddm\VBoxWddm.inf') {" ^
+  "foreach ($f in 'VBoxDrvInst.exe','03-Verify.cmd','TestOnly.cer','Wddm\VBoxWddm.cat','Wddm\VBoxWddm.inf') {" ^
   "  if (!(Test-Path -LiteralPath $f -PathType Leaf)) { throw ('Required file missing: '+$f) }" ^
   "};" ^
   "$c=Get-PfxCertificate -FilePath .\TestOnly.cer;" ^
@@ -27,16 +27,19 @@ if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "Sys
   "$sig=Get-AuthenticodeSignature -LiteralPath .\Wddm\VBoxWddm.cat;" ^
   "if ($sig.Status -ne 'Valid') { throw ('Catalog rejected: '+$sig.StatusMessage) };" ^
   "if ($sig.SignerCertificate.Thumbprint -ne $c.Thumbprint) { throw 'Catalog signer differs from TestOnly.cer.' };" ^
+  "$exe=Get-AuthenticodeSignature -LiteralPath .\VBoxDrvInst.exe;" ^
+  "if ($exe.Status -ne 'Valid' -or $exe.SignerCertificate.Thumbprint -ne $c.Thumbprint) { throw 'Installer signature rejected or does not match TestOnly.cer.' };" ^
   "$devices=@(Get-PnpDevice -PresentOnly -Class Display | Where-Object InstanceId -like 'PCI\VEN_80EE&DEV_BEEF*');" ^
   "if ($devices.Count -ne 1) { throw ('Expected one VBoxSVGA display device. Found: '+$devices.Count) }"
 if not "%errorlevel%"=="0" goto failed
 echo TEST VM ONLY. Confirm test signing is already active and a snapshot exists.
 "%SystemBin%\choice.exe" /c YN /m "Install test WDDM driver"
 if not "%errorlevel%"=="1" exit /b 1
-"%SystemBin%\pnputil.exe" /add-driver "%~dp0Wddm\VBoxWddm.inf" /install
+"%~dp0VBoxDrvInst.exe" install --require-wddm --inf-file "%~dp0Wddm\VBoxWddm.inf"
 set "installRC=%errorlevel%"
-echo PnPUtil exit code: %installRC%
-if "%installRC%"=="3010" goto pending
+echo VBoxDrvInst exit code: %installRC%
+rem VBoxDrvInst returns VBOXDRVINSTEXITCODE_REBOOT_NEEDED (RTEXITCODE_END = 5).
+if "%installRC%"=="5" goto pending
 if not "%installRC%"=="0" goto failed
 call .\03-Verify.cmd /after-install
 if not "%errorlevel%"=="0" goto failed
