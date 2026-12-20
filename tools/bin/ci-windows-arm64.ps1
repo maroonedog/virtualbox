@@ -79,6 +79,10 @@ function Save-DriverBinary([string]$name, [string]$dest, [switch]$Wow64) {
     Copy-Item $file.FullName $dest
 }
 
+# Check the CD entry points without elevating, installing a driver or changing trust.
+& python.exe -B tools\bin\ga-arm64\test_install.py
+if ($LASTEXITCODE -ne 0) { throw 'Guest Additions installer regression tests failed' }
+
 # Build the modified driver targets first. Keep their output separate from a complete package.
 & kmk.exe @options VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxWddm VBoxDispD3D VBoxDX VBoxWddm-inf
 if ($LASTEXITCODE -ne 0) { throw "WDDM build failed ($LASTEXITCODE)" }

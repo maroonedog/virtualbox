@@ -176,6 +176,7 @@ enum
     VBOXDRVINST_INSTALL_OPT_INF_SECTION,
     VBOXDRVINST_INSTALL_OPT_MODEL,
     VBOXDRVINST_INSTALL_OPT_PNPID,
+    VBOXDRVINST_INSTALL_OPT_REQUIRE_WDDM,
     VBOXDRVINST_INSTALL_OPT_NOT_FORCE,
     VBOXDRVINST_INSTALL_OPT_NOT_SILENT,
     VBOXDRVINST_INSTALL_OPT_IGNORE_REBOOT,
@@ -193,6 +194,7 @@ static const RTGETOPTDEF g_aCmdInstallOptions[] =
     { "--pnp",           VBOXDRVINST_INSTALL_OPT_PNPID,         RTGETOPT_REQ_STRING  },
     { "--pnpid" ,        VBOXDRVINST_INSTALL_OPT_PNPID,         RTGETOPT_REQ_STRING  },
     { "--pnp-id",        VBOXDRVINST_INSTALL_OPT_PNPID,         RTGETOPT_REQ_STRING  },
+    { "--require-wddm",  VBOXDRVINST_INSTALL_OPT_REQUIRE_WDDM,  RTGETOPT_REQ_NOTHING },
     { "--not-force",     VBOXDRVINST_INSTALL_OPT_NOT_FORCE,     RTGETOPT_REQ_NOTHING },
     { "--not-silent",    VBOXDRVINST_INSTALL_OPT_NOT_SILENT,    RTGETOPT_REQ_NOTHING },
     { "--ignore-reboot", VBOXDRVINST_INSTALL_OPT_IGNORE_REBOOT, RTGETOPT_REQ_NOTHING },
@@ -582,6 +584,7 @@ static DECLCALLBACK(const char *) vboxDrvInstCmdInstallHelp(PCRTGETOPTDEF pOpt)
         case VBOXDRVINST_INSTALL_OPT_INF_SECTION:   return "Specifies the INF section to install";
         case VBOXDRVINST_INSTALL_OPT_MODEL:         return "Specifies the driver model";
         case VBOXDRVINST_INSTALL_OPT_PNPID:         return "Specifies the PnP (device) ID";
+        case VBOXDRVINST_INSTALL_OPT_REQUIRE_WDDM:  return "Require PnP installation and registration of VBoxWddm";
         case VBOXDRVINST_INSTALL_OPT_NOT_FORCE:     return "Installation will not be forced";
         case VBOXDRVINST_INSTALL_OPT_NOT_SILENT:    return "Installation will not run in silent mode";
         case VBOXDRVINST_INSTALL_OPT_IGNORE_REBOOT: return "Ignores reboot requirements";
@@ -662,6 +665,10 @@ static DECLCALLBACK(RTEXITCODE) vboxDrvInstCmdInstallMain(PRTGETOPTSTATE pGetSta
                 DUP_ARG_TO_STR(pszPnpId);
                 break;
 
+            case VBOXDRVINST_INSTALL_OPT_REQUIRE_WDDM:
+                fInstall |= VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM;
+                break;
+
             case VBOXDRVINST_INSTALL_OPT_NOT_FORCE:
                 fInstall &= ~VBOX_WIN_DRIVERINSTALL_F_FORCE;
                 break;
@@ -716,6 +723,8 @@ static DECLCALLBACK(RTEXITCODE) vboxDrvInstCmdInstallMain(PRTGETOPTSTATE pGetSta
 
         VBoxWinDrvInstDestroy(hWinDrvInst);
     }
+    else
+        rcExit = RTMsgErrorExit(RTEXITCODE_FAILURE, "Cannot initialize driver installer: %Rrc", rc);
 
     RTStrFree(pszInfFile);
     RTStrFree(pszInfSection);

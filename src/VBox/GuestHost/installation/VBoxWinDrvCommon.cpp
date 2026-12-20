@@ -458,9 +458,10 @@ bool VBoxWinDrvInfSectionExists(HINF hInf, PCRTUTF16 pwszSection)
  * @param   pfnCallback         Callback to invoke for each found section.
  * @param   pvCtx               User-supplied pointer to pass to \a pfnCallback.
  *                              Optional and can be NULL.
+ * @param   fInstalling         Propagate failures other than an absent section.
  */
 int VBoxWinDrvInfTrySection(HINF hInf, PCRTUTF16 pwszSection, PCRTUTF16 pwszSuffix,
-                            PFNVBOXWINDRVINST_TRYINFSECTION_CALLBACK pfnCallback, void *pvCtx)
+                            PFNVBOXWINDRVINST_TRYINFSECTION_CALLBACK pfnCallback, void *pvCtx, bool fInstalling)
 {
     /* Sorted by most likely-ness. */
     PCRTUTF16 apwszTryInstallSections[] =
@@ -506,6 +507,10 @@ int VBoxWinDrvInfTrySection(HINF hInf, PCRTUTF16 pwszSection, PCRTUTF16 pwszSuff
             if (RT_SUCCESS(rc))
                 break;
 
+            /* Only an absent section permits another install attempt. In particular,
+               don't turn a missing service binary into successful uninstallation. */
+            if (fInstalling && rc != VERR_NOT_FOUND)
+                return rc;
             if (rc == VERR_FILE_NOT_FOUND) /* File gone already. */
             {
                 rc = VINF_SUCCESS;

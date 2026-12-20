@@ -183,6 +183,16 @@ typedef struct VBOXWINDRVINSTINTERNAL
     unsigned               cErrors;
     /** Whether a reboot is needed in order to perform the current (un)installation. */
     bool                   fReboot;
+#ifdef TESTCASE
+    /** Substitute only the two OS operations. Tests must never install a driver. */
+    DWORD                  dwUpdateError;
+    DWORD                  dwServiceError;
+    BOOL                   fTestReboot;
+    DWORD                  dwTestType;
+    DWORD                  dwTestState;
+    DWORD                  dwTestStart;
+    PCRTUTF16              pwszTestBinary;
+#endif
     /** OS version to use. Detected on creation. RTSYSTEM_NT_VERSION_GET_XXX style.
      *  Can be overwritten via VBoxWinDrvInstSetOsVersion(). */
     uint64_t               uOsVer;
@@ -708,7 +718,8 @@ static int vboxWinDrvTryInfSection(PVBOXWINDRVINSTINTERNAL pCtx, PCRTUTF16 pwszI
                                    pwszSection != NULL
                                  ? pwszSection
                                  :    pCtx->Parms.enmMode == VBOXWINDRVINSTMODE_INSTALL
-                                   ?  L"DefaultInstall" : L"DefaultUninstall", NULL /* Suffix */, pfnCallback, pCtx /* pvCtx */);
+                                   ?  L"DefaultInstall" : L"DefaultUninstall", NULL /* Suffix */, pfnCallback, pCtx /* pvCtx */,
+                                 pCtx->Parms.enmMode == VBOXWINDRVINSTMODE_INSTALL);
 
     VBoxWinDrvInfClose(hInf);
     vboxWinDrvInstLogVerbose(pCtx, 1, "INF file \"%ls\" closed", pwszInfPathAbs);
@@ -907,9 +918,15 @@ static int vboxWinDrvInstallInfSectionEx(PVBOXWINDRVINSTINTERNAL pCtx, HINF hInf
                 rc = VERR_NOT_FOUND;
             }
             else if (dwErr == ERROR_SERVICE_MARKED_FOR_DELETE)
-                vboxWinDrvInstLogWarn(pCtx, "Service in INF section \"%ls\" already marked for deletion, skipping", wszSection);
+            {
+                vboxWinDrvInstLogError(pCtx, "Service in INF section \"%ls\" marked for deletion", wszSection);
+                rc = VERR_INSTALLATION_FAILED;
+            }
             else if (dwErr == ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
-                vboxWinDrvInstLogWarn(pCtx, "Service in INF section \"%ls\" does not accept any control commands (probably in starting/stopping state), skipping", wszSection);
+            {
+                vboxWinDrvInstLogError(pCtx, "Service in INF section \"%ls\" cannot accept control commands", wszSection);
+                rc = VERR_INSTALLATION_FAILED;
+            }
             else
             {
                 rc = vboxWinDrvInstLogLastError(pCtx, "Could not install INF services section \"%ls\"", wszSection);
@@ -1248,6 +1265,132 @@ static int vboxWinDrvInstallWinVerifyTrustInterceptorInSetupApi(PVBOXWINDRVINSTI
 }
 #endif /* RT_ARCH_X86 */
 
+/** Accept the paths produced for DIRID 12, including the NT path used by the SCM. */
+static bool vboxWinDrvIsWddmBinary(PCRTUTF16 pwszBinary)
+{
+    if (   !RTUtf16ICmp(pwszBinary, L"\\SystemRoot\\System32\\drivers\\VBoxWddm.sys")
+        || !RTUtf16ICmp(pwszBinary, L"System32\\drivers\\VBoxWddm.sys"))
+        return true;
+    RTUTF16 wszSystem[RTPATH_MAX];
+    UINT const cwc = GetSystemDirectoryW(wszSystem, RT_ELEMENTS(wszSystem));
+    if (   !cwc || cwc >= RT_ELEMENTS(wszSystem)
+        || RT_FAILURE(RTUtf16Cat(wszSystem, RT_ELEMENTS(wszSystem), L"\\drivers\\VBoxWddm.sys")))
+        return false;
+    if (RTUtf16FindAscii(pwszBinary, "\\??\\") == 0)
+        pwszBinary += 4;
+    return !RTUtf16ICmp(pwszBinary, wszSystem);
+}
+
+/**
+ * The ARM64 Guest Additions installer promises a usable display driver.
+ * UpdateDriverForPlugAndPlayDevices installs the matching DDInstall section
+ * including .Services. Do not retry a failed binding by staging the INF or
+ * executing a section out of the device context.
+ */
+static int vboxWinDrvInstallWddm(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINSTPARMS pParms)
+{
+    if (   !pParms->u.UnInstall.pwszPnpId
+        || RTUtf16ICmp(pParms->u.UnInstall.pwszPnpId, L"PCI\\VEN_80EE&DEV_BEEF")
+        || !pParms->u.UnInstall.pwszSection
+        || RTUtf16ICmp(pParms->u.UnInstall.pwszSection, L"VBoxWDDM_Install"))
+    {
+        vboxWinDrvInstLogError(pCtx, "Expected VBoxSVGA hardware ID and VBoxWDDM_Install section");
+        return VERR_INVALID_PARAMETER;
+    }
+    if (pParms->fFlags & VBOX_WIN_DRIVERINSTALL_F_DRYRUN)
+        return VINF_SUCCESS;
+
+    BOOL fReboot = FALSE;
+    DWORD dwErr;
+#ifdef TESTCASE
+    dwErr   = pCtx->dwUpdateError;
+    fReboot = pCtx->fTestReboot;
+#else
+    if (!g_pfnUpdateDriverForPlugAndPlayDevicesW)
+        return VERR_NOT_SUPPORTED;
+    DWORD fFlags = 0;
+    if (pParms->fFlags & VBOX_WIN_DRIVERINSTALL_F_FORCE)
+        fFlags |= INSTALLFLAG_FORCE;
+    if (pParms->fFlags & VBOX_WIN_DRIVERINSTALL_F_SILENT)
+        fFlags |= INSTALLFLAG_NONINTERACTIVE;
+    BOOL const fUpdated = g_pfnUpdateDriverForPlugAndPlayDevicesW(NULL, pParms->u.UnInstall.pwszPnpId,
+                                                                 pParms->pwszInfFile, fFlags, &fReboot);
+    dwErr = fUpdated ? ERROR_SUCCESS : GetLastError();
+    if (!fUpdated && dwErr == ERROR_SUCCESS)
+        dwErr = ERROR_GEN_FAILURE;
+#endif
+    if (dwErr != ERROR_SUCCESS)
+    {
+        vboxWinDrvInstLogError(pCtx, "VBoxWddm PnP update failed (%#x). Check setupapi.dev.log", dwErr);
+        return VERR_INSTALLATION_FAILED;
+    }
+
+    DWORD dwType = 0;
+    DWORD dwState = 0;
+    DWORD dwStart = 0;
+    PCRTUTF16 pwszBinary = NULL;
+#ifdef TESTCASE
+    dwErr      = pCtx->dwServiceError;
+    dwType     = pCtx->dwTestType;
+    dwState    = pCtx->dwTestState;
+    dwStart    = pCtx->dwTestStart;
+    pwszBinary = pCtx->pwszTestBinary;
+#else
+    /* QueryServiceConfigW documents an 8 KiB maximum. Keep the buffer alive
+       until we have checked the path, which points inside this buffer. */
+    LPQUERY_SERVICE_CONFIGW pConfig = (LPQUERY_SERVICE_CONFIGW)RTMemAlloc(_8K);
+    if (!pConfig)
+        return VERR_NO_MEMORY;
+    SC_HANDLE const hScm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (hScm)
+    {
+        SC_HANDLE const hSvc = OpenServiceW(hScm, L"VBoxWddm", SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+        if (hSvc)
+        {
+            SERVICE_STATUS Status;
+            DWORD cbNeeded;
+            if (   QueryServiceConfigW(hSvc, pConfig, _8K, &cbNeeded)
+                && QueryServiceStatus(hSvc, &Status))
+            {
+                dwType     = pConfig->dwServiceType;
+                dwState    = Status.dwCurrentState;
+                dwStart    = pConfig->dwStartType;
+                pwszBinary = pConfig->lpBinaryPathName;
+            }
+            else
+                dwErr = GetLastError();
+            CloseServiceHandle(hSvc);
+        }
+        else
+            dwErr = GetLastError();
+        CloseServiceHandle(hScm);
+    }
+    else
+        dwErr = GetLastError();
+#endif
+    if (dwErr == ERROR_SUCCESS)
+    {
+        if (dwType != SERVICE_KERNEL_DRIVER || dwStart == SERVICE_DISABLED)
+            dwErr = ERROR_INVALID_DATA;
+        else if (   dwState != SERVICE_RUNNING
+                 && !(fReboot && (dwState == SERVICE_STOPPED || dwState == SERVICE_START_PENDING)))
+            dwErr = ERROR_SERVICE_NOT_ACTIVE;
+        else if (!pwszBinary || !vboxWinDrvIsWddmBinary(pwszBinary))
+            dwErr = ERROR_BAD_PATHNAME;
+    }
+#ifndef TESTCASE
+    RTMemFree(pConfig);
+#endif
+    if (dwErr != ERROR_SUCCESS)
+    {
+        vboxWinDrvInstLogError(pCtx, "VBoxWddm service verification failed (%#x, type=%u, state=%u, start=%u)",
+                               dwErr, dwType, dwState, dwStart);
+        return VERR_INSTALLATION_FAILED;
+    }
+    pCtx->fReboot = RT_BOOL(fReboot);
+    return VINF_SUCCESS;
+}
+
 /**
  * Performs the actual driver installation.
  *
@@ -1265,6 +1408,16 @@ static int vboxWinDrvInstallPerform(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINS
     {
         case VBOXWINDRVINSTMODE_INSTALL:
         {
+            if (pParms->fFlags & VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM)
+            {
+                rc = vboxWinDrvInstallWddm(pCtx, pParms);
+                break;
+            }
+
+#ifdef TESTCASE
+            /* Never let a misrouted test invoke a real installer. */
+            AssertReturn(pParms->fFlags & VBOX_WIN_DRIVERINSTALL_F_DRYRUN, VERR_INVALID_PARAMETER);
+#endif
             BOOL fRc = FALSE;
             BOOL fReboot = FALSE;
 
@@ -1439,6 +1592,7 @@ static int vboxWinDrvInstallPerform(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINS
                         else
                             fRc = TRUE;
 
+                        DWORD const dwCopyError = fRc ? ERROR_SUCCESS : GetLastError();
                         vboxWinDrvInstLogVerbose(pCtx, 1, "   INF file: %ls", wszInfFileAbs);
                         vboxWinDrvInstLogVerbose(pCtx, 1, "Source path: %ls", wszSrcPathAbs);
                         vboxWinDrvInstLogVerbose(pCtx, 1, "  Dest path: %ls", wszDstPathAbs);
@@ -1447,8 +1601,7 @@ static int vboxWinDrvInstallPerform(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINS
                             vboxWinDrvInstLogInfo(pCtx, "Copying OEM INF successful");
                         else
                         {
-                            DWORD const dwErr = GetLastError();
-                            switch (dwErr)
+                            switch (dwCopyError)
                             {
                                 /* Will happen on Windows Vista (for VBoxMouse).
                                  * Harmless and can be skipped. */
@@ -1458,6 +1611,7 @@ static int vboxWinDrvInstallPerform(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINS
                                     break;
 
                                 case CERT_E_UNTRUSTEDROOT:
+                                    rc = VERR_INSTALLATION_FAILED;
                                     vboxWinDrvInstLogError(pCtx, "Not able to copy OEM INF into the system, as the "
                                                                  "certificate chain terminated in an untrusted root "
                                                                  "certificate. If this is a custom / debug build, "
@@ -1466,6 +1620,7 @@ static int vboxWinDrvInstallPerform(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINS
                                     break;
 
                                 default:
+                                    SetLastError(dwCopyError ? dwCopyError : ERROR_GEN_FAILURE);
                                     rc = vboxWinDrvInstLogLastError(pCtx, "Installation(SetupCopyOEMInfW) failed");
                                     break;
                             }
@@ -1476,9 +1631,13 @@ static int vboxWinDrvInstallPerform(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINS
                     rc = vboxWinDrvInstLogLastError(pCtx, "GetFullPathNameW() failed");
 
                 if (RT_SUCCESS(rc))
-                    /* rc ignored, keep going */ vboxWinDrvTryInfSection(pCtx,
-                                                                         pParms->pwszInfFile, pParms->u.UnInstall.pwszSection,
-                                                                         vboxWinDrvInstallTryInfSectionCallback);
+                {
+                    int const rcSection = vboxWinDrvTryInfSection(pCtx, pParms->pwszInfFile, pParms->u.UnInstall.pwszSection,
+                                                                  vboxWinDrvInstallTryInfSectionCallback);
+                    /* Generic INFs without an optional .Services section remain valid. */
+                    if (RT_FAILURE(rcSection) && rcSection != VERR_NOT_FOUND)
+                        rc = rcSection;
+                }
             }
 
             if (RT_FAILURE(rc))
@@ -1498,10 +1657,10 @@ static int vboxWinDrvInstallPerform(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINS
             break;
     }
 
-    if (   pCtx->cErrors
-        && !(pParms->fFlags & VBOX_WIN_DRIVERINSTALL_F_DRYRUN))
+#ifndef TESTCASE
+    if (RT_FAILURE(rc) && pCtx->pfnLog && !(pParms->fFlags & VBOX_WIN_DRIVERINSTALL_F_DRYRUN))
         /* ignore rc */ vboxWinDrvInstSetupAPILog(pCtx, pCtx->uVerbosity <= 1 ? 1 : 3 /* Last sections */);
-
+#endif
     return rc;
 }
 
@@ -1652,6 +1811,7 @@ void vboxWinDrvInstSetupAPILogDestroySections(PVBOXWINDRVSETUPAPILOG pLog)
     }
 
     RTMemFree(pLog->paSections);
+    pLog->paSections = NULL;
     pLog->cSections = 0;
 }
 
@@ -1678,30 +1838,25 @@ static int vboxWinDrvInstSetupAPILogQuerySections(PVBOXWINDRVINSTINTERNAL pCtx, 
     AssertPtrReturn(pLog->paSections, VERR_NO_TMP_MEMORY);
     pLog->cSections = cLastSections;
 
-    int rc = VINF_SUCCESS;
-
-    if (RT_FAILURE(rc))
-        return rc;
-
     RTFILE hFile;
-    rc = RTFileOpen(&hFile, pszFile, RTFILE_O_OPEN | RTFILE_O_READ | RTFILE_O_DENY_WRITE);
+    int rc = RTFileOpen(&hFile, pszFile, RTFILE_O_OPEN | RTFILE_O_READ | RTFILE_O_DENY_WRITE);
     if (RT_SUCCESS(rc))
     {
-        char szLine[_1K];
+        char szLine[_1K + 1];
         for (;;)
         {
             size_t cbRead;
-            rc = RTFileRead(hFile, szLine, sizeof(szLine), &cbRead);
-            if (   !cbRead
-                || RT_FAILURE(rc))
+            rc = RTFileRead(hFile, szLine, sizeof(szLine) - 1, &cbRead);
+            if (RT_FAILURE(rc) || !cbRead)
                 break;
-            const char *pszEnd = RTStrStr(szLine, "\n");
-            size_t const cbLine = pszEnd - szLine + 1 /* Include '\n' */;
-            if (   !pszEnd
-                || !cbLine)
-                break;
-            rc = RTFileSeek(hFile, 0 - cbRead + cbLine + 0 /* Skip EOL terminator */, RTFILE_SEEK_CURRENT, NULL);
-            AssertRCBreak(rc);
+            const char *pszEnd = (const char *)memchr(szLine, '\n', cbRead);
+            size_t const cbLine = pszEnd ? (size_t)(pszEnd - szLine) + 1 : cbRead;
+            if (cbLine < cbRead)
+            {
+                rc = RTFileSeek(hFile, -(int64_t)(cbRead - cbLine), RTFILE_SEEK_CURRENT, NULL);
+                if (RT_FAILURE(rc))
+                    break;
+            }
             szLine[cbLine] = '\0';
             const char *pszSectionStart = RTStrStr(szLine, "Section start");
             if (pszSectionStart)
@@ -1714,16 +1869,23 @@ static int vboxWinDrvInstSetupAPILogQuerySections(PVBOXWINDRVINSTINTERNAL pCtx, 
 #endif
                 pLog->paSections[idxSection].offBuf = 0;
             }
-            if (pLog->paSections[idxSection].offBuf + cbLine + 0 /* Terminator */ >= pLog->paSections[idxSection].cbBuf)
+            PVBOXWINDRVSETUPAPILOGSECT pSection = &pLog->paSections[idxSection];
+            if (pSection->cbBuf - pSection->offBuf <= cbLine)
             {
-                size_t const cbGrow = _64K;
-                pLog->paSections[idxSection].pszBuf =
-                                      pLog->paSections[idxSection].pszBuf == NULL
-                                    ? (char *)RTMemAlloc(cbGrow)
-                                    : (char *)RTMemRealloc(pLog->paSections[idxSection].pszBuf, pLog->paSections[idxSection].cbBuf + cbGrow);
-                pLog->paSections[idxSection].cbBuf += cbGrow;
+                if (pSection->cbBuf > SIZE_MAX - _64K)
+                {
+                    rc = VERR_BUFFER_OVERFLOW;
+                    break;
+                }
+                char *pszNew = (char *)RTMemRealloc(pSection->pszBuf, pSection->cbBuf + _64K);
+                if (!pszNew)
+                {
+                    rc = VERR_NO_MEMORY;
+                    break;
+                }
+                pSection->pszBuf = pszNew;
+                pSection->cbBuf += _64K;
             }
-            AssertBreakStmt(pLog->paSections[idxSection].offBuf + cbLine < pLog->paSections[idxSection].cbBuf, rc = VERR_BUFFER_OVERFLOW);
             memcpy(pLog->paSections[idxSection].pszBuf + pLog->paSections[idxSection].offBuf, szLine, cbLine);
 #ifdef DEBUG
             vboxWinDrvInstLogVerbose(pCtx, 4, "Section #%u: %.*s", idxSection, cbLine - 1 /* Skip '\n' */, pLog->paSections[idxSection].pszBuf + pLog->paSections[idxSection].offBuf);
@@ -1733,10 +1895,9 @@ static int vboxWinDrvInstSetupAPILogQuerySections(PVBOXWINDRVINSTINTERNAL pCtx, 
         }
 
         RTFileClose(hFile);
-
-        if (RT_FAILURE(rc))
-            vboxWinDrvInstSetupAPILogDestroySections(pLog);
     }
+    if (RT_FAILURE(rc))
+        vboxWinDrvInstSetupAPILogDestroySections(pLog);
 
     return rc;
 }
@@ -2099,6 +2260,9 @@ static int vboxWinDrvInstMain(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINSTPARMS
         return VERR_INVALID_PARAMETER;
     }
 
+    pCtx->fReboot = false;
+    unsigned const cErrorsBefore = pCtx->cErrors;
+    unsigned const cWarningsBefore = pCtx->cWarnings;
     int rc;
     if (fInstall)
         rc = vboxWinDrvInstallPerform(pCtx, pParms);
@@ -2107,8 +2271,9 @@ static int vboxWinDrvInstMain(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINSTPARMS
 
     if (RT_SUCCESS(rc))
     {
-        vboxWinDrvInstLogInfo(pCtx, "Driver was %sinstalled successfully", fInstall ? "" : "un");
-        if (pCtx->fReboot)
+        if (!pCtx->fReboot)
+            vboxWinDrvInstLogInfo(pCtx, "Driver was %sinstalled successfully", fInstall ? "" : "un");
+        else
         {
             vboxWinDrvInstLogRebootNeeded(pCtx, "A reboot is needed in order to complete the driver %sinstallation.",
                                           fInstall ? "" : "un");
@@ -2117,12 +2282,12 @@ static int vboxWinDrvInstMain(PVBOXWINDRVINSTINTERNAL pCtx, PVBOXWINDRVINSTPARMS
     }
 
     /* Note: Call vboxWinDrvInstLogEx() to not increase the error/warn count here. */
-    if (pCtx->cErrors)
+    if (RT_FAILURE(rc) && pCtx->cErrors != cErrorsBefore)
         vboxWinDrvInstLogEx(pCtx, VBOXWINDRIVERLOGTYPE_ERROR, "%sstalling driver(s) failed with %u errors, %u warnings (rc=%Rrc)",
-                            fInstall ? "In" : "Unin", pCtx->cErrors, pCtx->cWarnings, rc);
-    else if (pCtx->cWarnings)
+                            fInstall ? "In" : "Unin", pCtx->cErrors - cErrorsBefore, pCtx->cWarnings - cWarningsBefore, rc);
+    else if (rc == VINF_SUCCESS && pCtx->cWarnings != cWarningsBefore)
         vboxWinDrvInstLogEx(pCtx, VBOXWINDRIVERLOGTYPE_WARN, "%sstalling driver(s) succeeded with %u warnings",
-                            fInstall ? "In" : "Unin", pCtx->cWarnings);
+                            fInstall ? "In" : "Unin", pCtx->cWarnings - cWarningsBefore);
     return rc;
 }
 
@@ -2214,7 +2379,6 @@ int VBoxWinDrvInstCreateEx(PVBOXWINDRVINST phDrvInst, unsigned uVerbosity, PFNVB
     else
         rc = VERR_NO_MEMORY;
 
-    VBoxWinDrvStoreDestroy(pCtx->pStore);
     VBoxWinDrvInstDestroy(pCtx);
     return rc;
 }
@@ -3239,6 +3403,18 @@ int VBoxWinDrvInstFileQueryVersionUtf16(PCRTUTF16 pwszPath, char *pszVersion, si
 }
 
 #ifdef TESTCASE
+void VBoxWinDrvInstTestWddmResult(VBOXWINDRVINST hDrvInst, uint32_t dwUpdate, uint32_t dwService, bool fReboot,
+                                  uint32_t dwType, uint32_t dwState, uint32_t dwStart, PCRTUTF16 pwszBinary)
+{
+    hDrvInst->dwUpdateError  = dwUpdate;
+    hDrvInst->dwServiceError = dwService;
+    hDrvInst->fTestReboot    = fReboot;
+    hDrvInst->dwTestType     = dwType;
+    hDrvInst->dwTestState    = dwState;
+    hDrvInst->dwTestStart    = dwStart;
+    hDrvInst->pwszTestBinary = pwszBinary;
+}
+
 /**
  * Returns the internal parameters of an (un)installation.
  *

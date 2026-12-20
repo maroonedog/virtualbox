@@ -15,6 +15,32 @@ A `components-only` artifact is for diagnosis after a failed build.
   Windows job before test signing. Catalog generation, test signing and
   assembling a Guest Additions ISO are separate from this workflow.
 
+## Windows ARM64 test CD
+
+Run `python -B tools/bin/ga-arm64/test_install.py` from the source tree on
+Windows. The tests use cmd and Windows PowerShell with simulated device,
+certificate and PnPUtil results and temporary driver files. They never call
+PnPUtil. The native `tstVBoxWinDrvInstInf` test uses the existing Windows
+test target and simulated update and service responses.
+
+Use `tools/bin/ga-arm64/assemble.py` from the separate media staging
+directory with pycdlib 1.14.0, the official 7.2.22 ISO at `../oracle.iso`,
+`guide.md` containing the TEST_THUMBPRINT placeholder, `TestCD/TestOnly.cer`
+and the test-signed package in `TestCD/Wddm`. This refreshes the two CMD
+files and DisplayModes.ps1 from the checkout. Do not reuse old CMD copies.
+The official installer in this ISO is unmodified. The native --require-wddm
+option is used only by a Guest Additions installer built from the fork.
+The driver-only workflow does not rebuild Oracle's installer.
+
+On an isolated test VM use the matching certificate and snapshot described
+in the guide. Run `02-Install.cmd` as administrator. A nonzero PnPUtil result
+other than 3010 stops installation. 3010 means pending, not verified.
+On 0 the installer checks the selected driver immediately. After a successful
+update or a pending reboot, restart Windows and double-click `03-Verify.cmd`.
+Only the standalone verification prints PASS. If it reports NOT VERIFIED,
+preserve the error and the Service, INF and VBoxWddm lines. Do not infer that
+a successful copy means the device is using the new driver.
+
 ## DXMT pipeline archives
 
 Build `4f3c05f` can crash in Metal while saving a pipeline archive. For

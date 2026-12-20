@@ -524,8 +524,13 @@ Function W2K_CallbackInstall
     ${If} $g_bWithWDDM == "true"
       ${LogVerbose} "Installing WDDM video driver..."
       SetOutPath "$INSTDIR\VBoxWddm"
+      !if $%KBUILD_TARGET_ARCH% == "arm64"
+      ${CmdExecute} "$\"$INSTDIR\Tools\VBoxDrvInst.exe$\" --logfile $\"$INSTDIR\install_drivers.log$\" \
+                    install --require-wddm --inf-file $\"$INSTDIR\VBoxWddm\VBoxWddm.inf$\" --ignore-reboot" 'non-zero-exitcode=abort'
+      !else
       ${CmdExecute} "$\"$INSTDIR\Tools\VBoxDrvInst.exe$\" --logfile $\"$INSTDIR\install_drivers.log$\" \
                     install --inf-file $\"$INSTDIR\VBoxWddm\VBoxWddm.inf$\" --ignore-reboot" 'non-zero-exitcode=abort'
+      !endif
     ${Else}
       ${LogVerbose} "Installing video driver ..."
       SetOutPath "$INSTDIR\VBoxVideo"

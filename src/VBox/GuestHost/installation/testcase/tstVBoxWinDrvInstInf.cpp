@@ -204,6 +204,67 @@ static int tstVBoxDrvInstTestPath(PVBOXWINDRVINSTTESTCTX pCtx, const char *pszPa
     return VINF_SUCCESS;
 }
 
+/** TESTCASE substitutes the device update and SCM lookup, never the INF parser or result handling. */
+static void tstVBoxWddmInstall(RTTEST hTest, const char *pszPath)
+{
+    RTTestSub(hTest, "Required WDDM device and service");
+    char szInfPath[RTPATH_MAX];
+    int rcInit = RTPathJoin(szInfPath, sizeof(szInfPath), pszPath, "testInstallWddm.inf");
+    RTTEST_CHECK_RC_OK(hTest, rcInit);
+    if (RT_FAILURE(rcInit))
+        return;
+    VBOXWINDRVINST hInst;
+    rcInit = VBoxWinDrvInstCreateEx(&hInst, 0, NULL, NULL);
+    RTTEST_CHECK_RC_OK(hTest, rcInit);
+    if (RT_FAILURE(rcInit))
+        return;
+    static const struct
+    {
+        uint32_t dwUpdate;
+        uint32_t dwService;
+        bool     fReboot;
+        int      rcExpected;
+    } s_aCases[] =
+    {
+        { ERROR_NO_SUCH_DEVINST,       0,                               false, VERR_INSTALLATION_FAILED },
+        { ERROR_NO_DRIVER_SELECTED,    0,                               false, VERR_INSTALLATION_FAILED },
+        { ERROR_NO_MORE_ITEMS,         0,                               false, VERR_INSTALLATION_FAILED },
+        { (uint32_t)CERT_E_UNTRUSTEDROOT, 0,                            false, VERR_INSTALLATION_FAILED },
+        { 0,                           ERROR_SERVICE_DOES_NOT_EXIST,    true,  VERR_INSTALLATION_FAILED },
+        { 0,                           ERROR_SERVICE_MARKED_FOR_DELETE, false, VERR_INSTALLATION_FAILED },
+        { 0,                           ERROR_SERVICE_CANNOT_ACCEPT_CTRL, false, VERR_INSTALLATION_FAILED },
+        { 0,                           ERROR_ACCESS_DENIED,             false, VERR_INSTALLATION_FAILED },
+        { 0,                           ERROR_SERVICE_NOT_ACTIVE,        false, VERR_INSTALLATION_FAILED },
+        /* Reuse one handle. Neither previous errors nor reboot requests may leak into a later call. */
+        { 0,                           0,                               true,  VINF_REBOOT_NEEDED },
+        { 0,                           0,                               false, VINF_SUCCESS }
+    };
+    for (size_t i = 0; i < RT_ELEMENTS(s_aCases); i++)
+    {
+        VBoxWinDrvInstTestWddmResult(hInst, s_aCases[i].dwUpdate, s_aCases[i].dwService, s_aCases[i].fReboot);
+        int const rc = VBoxWinDrvInstInstall(hInst, szInfPath, VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM);
+        RTTEST_CHECK_RC(hTest, rc, s_aCases[i].rcExpected);
+    }
+
+    VBoxWinDrvInstTestWddmResult(hInst, 0, 0, false, SERVICE_KERNEL_DRIVER, SERVICE_STOPPED);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInfPath, VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM), VERR_INSTALLATION_FAILED);
+    VBoxWinDrvInstTestWddmResult(hInst, 0, 0, true, SERVICE_KERNEL_DRIVER, SERVICE_STOPPED);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInfPath, VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM), VINF_REBOOT_NEEDED);
+    VBoxWinDrvInstTestWddmResult(hInst, 0, 0, true, SERVICE_KERNEL_DRIVER, SERVICE_STOP_PENDING);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInfPath, VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM), VERR_INSTALLATION_FAILED);
+    VBoxWinDrvInstTestWddmResult(hInst, 0, 0, false, SERVICE_WIN32_OWN_PROCESS);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInfPath, VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM), VERR_INSTALLATION_FAILED);
+    VBoxWinDrvInstTestWddmResult(hInst, 0, 0, true, SERVICE_KERNEL_DRIVER, SERVICE_RUNNING, SERVICE_DISABLED);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInfPath, VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM), VERR_INSTALLATION_FAILED);
+    VBoxWinDrvInstTestWddmResult(hInst, 0, 0, false, SERVICE_KERNEL_DRIVER, SERVICE_RUNNING, SERVICE_DEMAND_START,
+                                 L"\\SystemRoot\\System32\\drivers\\other.sys");
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstall(hInst, szInfPath, VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM), VERR_INSTALLATION_FAILED);
+    RTTEST_CHECK_RC(hTest, VBoxWinDrvInstInstallEx(hInst, szInfPath, NULL, "PCI\\VEN_80EE&DEV_CAFE",
+                                                   VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM), VERR_INVALID_PARAMETER);
+    VBoxWinDrvInstDestroy(hInst);
+    RTTestSubDone(hTest);
+}
+
 int main(int argc, char **argv)
 {
     /*
@@ -241,12 +302,14 @@ int main(int argc, char **argv)
 
         VBOXWINDRVINSTTESTCTX Ctx = { 0 };
         Ctx.idxTest = UINT32_MAX;
+        Ctx.hTest   = hTest;
 
         RTTEST_CHECK_RC_OK_BREAK(hTest, VBoxWinDrvInstCreateEx(&hWinDrvInst, 4 /* Verbosity */,
                                                                &tstVBoxDrvInstLogCallback, &Ctx /* pvUser */));
         Ctx.hInst   = hWinDrvInst;
 
         rc = tstVBoxDrvInstTestPath(&Ctx, szTestPath);
+        tstVBoxWddmInstall(hTest, szTestPath);
 
         VBoxWinDrvInstDestroy(hWinDrvInst);
 

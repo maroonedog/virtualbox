@@ -76,6 +76,10 @@ typedef struct VBOXWINDRVINSTPARMS
 typedef VBOXWINDRVINSTPARMS *PVBOXWINDRVINSTPARMS;
 
 #ifdef TESTCASE
+void VBoxWinDrvInstTestWddmResult(VBOXWINDRVINST hDrvInst, uint32_t dwUpdate, uint32_t dwService, bool fReboot,
+                                  uint32_t dwType = SERVICE_KERNEL_DRIVER, uint32_t dwState = SERVICE_RUNNING,
+                                  uint32_t dwStart = SERVICE_DEMAND_START,
+                                  PCRTUTF16 pwszBinary = L"\\SystemRoot\\System32\\drivers\\VBoxWddm.sys");
 PVBOXWINDRVINSTPARMS VBoxWinDrvInstTestGetParms(VBOXWINDRVINST hDrvInst);
 void VBoxWinDrvInstTestParmsDestroy(PVBOXWINDRVINSTPARMS);
 #endif
