@@ -57,7 +57,7 @@ typedef struct DXOUTPUTTARGETMETHODS
                                                         UINT srcW, UINT srcH, SVGASignedRect const &bounds));
     DECLR3CALLBACKMEMBER(int, pfnDXOutputTargetReadback,(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                          ID3D11DeviceContext1 *pDeviceContext,
-                                                         SVGASignedRect const *paRects, uint32_t cRects));
+                                                         SVGASignedRect const *paRects, uint32_t cRects, uint8_t const *pbMask));
 } DXOUTPUTTARGETMETHODS;
 
 /* Generic OT object with target specific data and virtual methods. */
@@ -173,7 +173,7 @@ static DECLCALLBACK(int) dxOutputTargetConvert_B8G8R8X8_I(VMSVGAOUTPUTTARGET *pO
 
 static DECLCALLBACK(int) dxOutputTargetReadback_B8G8R8X8_I(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                            ID3D11DeviceContext1 *pDeviceContext,
-                                                           SVGASignedRect const *paRects, uint32_t cRects)
+                                                           SVGASignedRect const *paRects, uint32_t cRects, uint8_t const *pbMask)
 {
     DXOUTPUTTARGET_B8G8R8X8_I *pThis = (DXOUTPUTTARGET_B8G8R8X8_I *)pOutputTarget->pHwOutputTarget;
 
@@ -211,6 +211,35 @@ static DECLCALLBACK(int) dxOutputTargetReadback_B8G8R8X8_I(VMSVGAOUTPUTTARGET *p
         vmsvgaR3ClipRect(&bounds, &r);
         if (r.left >= r.right || r.top >= r.bottom)
             continue;
+        if (pbMask)
+        {
+            /* Guest VRAM can also contain CPU writes. Copy only the GPU's
+               runs, skipping uniform bytes without testing each pixel. */
+            size_t const cbMaskRow = ((size_t)cWidth + 7) / 8;
+            uint32_t const xEnd = (uint32_t)r.right;
+            for (int32_t y = r.top; y < r.bottom; ++y)
+            {
+                uint8_t const *pbRow = pbMask + (size_t)y * cbMaskRow;
+                uint32_t x = (uint32_t)r.left;
+                while (x < xEnd)
+                {
+                    while (x < xEnd && !(pbRow[x / 8] & (1U << (x & 7))))
+                        x += pbRow[x / 8] == 0 ? 8 - (x & 7) : 1;
+                    if (x >= xEnd)
+                        break;
+                    uint32_t const xStart = x;
+                    while (x < xEnd && (pbRow[x / 8] & (1U << (x & 7))))
+                        x += pbRow[x / 8] == 0xff ? 8 - (x & 7) : 1;
+                    if (x > xEnd)
+                        x = xEnd;
+                    memcpy(pu8Dst + ((size_t)y * cWidth + xStart) * cbPixel,
+                           pu8Src + (size_t)y * map.RowPitch + (size_t)xStart * cbPixel,
+                           (size_t)(x - xStart) * cbPixel);
+                    fCopied = true;
+                }
+            }
+            continue;
+        }
         size_t const offDst = ((size_t)r.top * cWidth + r.left) * cbPixel;
         size_t const offSrc = (size_t)r.top * map.RowPitch + (size_t)r.left * cbPixel;
         size_t const cbRow = (size_t)(r.right - r.left) * cbPixel;
@@ -563,9 +592,9 @@ static int dxCopyPlane(ID3D11DeviceContext1 *pDeviceContext,
 
 static DECLCALLBACK(int) dxOutputTargetReadback_I420(VMSVGAOUTPUTTARGET *pOutputTarget,
                                                      ID3D11DeviceContext1 *pDeviceContext,
-                                                     SVGASignedRect const *paRects, uint32_t cRects)
+                                                     SVGASignedRect const *paRects, uint32_t cRects, uint8_t const *pbMask)
 {
-    RT_NOREF(paRects, cRects);
+    RT_NOREF(paRects, cRects, pbMask);
 
     DXOUTPUTTARGET_I420 *pHwOutputTarget = (DXOUTPUTTARGET_I420 *)pOutputTarget->pHwOutputTarget;
 
@@ -703,7 +732,7 @@ int dxHwOutputTargetConvert(VMSVGAOUTPUTTARGET *pOutputTarget,
 
 int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *pOutputTarget,
                              ID3D11DeviceContext1 *pDeviceContext,
-                             SVGASignedRect const *paRects, uint32_t cRects)
+                             SVGASignedRect const *paRects, uint32_t cRects, uint8_t const *pbMask)
 {
     VMSVGAHWOUTPUTTARGET *pHwOutputTarget = pOutputTarget->pHwOutputTarget;
     /* A target may have been attached after this transfer started. */
@@ -714,7 +743,7 @@ int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *pOutputTarget,
        I420 always reads all three planes once, independent of cRects. */
     int rc = VINF_CALLBACK_RETURN;
     if (pHwOutputTarget->methods.pfnDXOutputTargetReadback)
-        rc = pHwOutputTarget->methods.pfnDXOutputTargetReadback(pOutputTarget, pDeviceContext, paRects, cRects);
+        rc = pHwOutputTarget->methods.pfnDXOutputTargetReadback(pOutputTarget, pDeviceContext, paRects, cRects, pbMask);
     if (rc != VINF_TRY_AGAIN)
         pHwOutputTarget->fStagingValid = false;
     return rc;

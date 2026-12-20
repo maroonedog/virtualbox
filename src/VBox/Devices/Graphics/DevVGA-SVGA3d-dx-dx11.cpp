@@ -244,21 +244,112 @@ struct HwScreenUpdateVSConstants
    the precise clips on the heap-allocated screen, not the FIFO stack. */
 struct DXVramClips
 {
-    SVGASignedRect aRects[2048];
-    uint32_t cStored;
-    uint32_t cSubmitted;
-
-    bool fits(uint32_t cRects) const
+    /* Each generation owns its mask until the readback completes. Small
+       batches use exact rectangles and never have to clear a bitmap. */
+    struct Batch
     {
-        return cRects <= RT_ELEMENTS(aRects) - cStored;
+        SVGASignedRect aRects[16];
+        uint32_t cRects;
+        bool fMasked;
+        uint8_t *pbMask;
+
+        void mark(SVGASignedRect const &r, size_t cbRow)
+        {
+            for (int32_t y = r.top; y < r.bottom; ++y)
+            {
+                uint8_t *pb = pbMask + y * cbRow;
+                int32_t x = r.left;
+                for (; x < r.right && (x & 7); ++x)
+                    pb[x >> 3] |= (uint8_t)(1U << (x & 7));
+                if (r.right - x >= 8)
+                {
+                    memset(pb + (x >> 3), 0xff, (r.right - x) >> 3);
+                    x = r.right & ~7;
+                }
+                for (; x < r.right; ++x)
+                    pb[x >> 3] |= (uint8_t)(1U << (x & 7));
+            }
+        }
+
+        void mask(size_t cbRow, size_t cbMask)
+        {
+            if (!fMasked)
+            {
+                memset(pbMask, 0, cbMask);
+                for (uint32_t i = 0; i < cRects; ++i)
+                    mark(aRects[i], cbRow);
+                cRects = 0;
+                fMasked = true;
+            }
+        }
+
+        void clear()
+        {
+            cRects = 0;
+            fMasked = false;
+        }
+    } aBatches[2];
+
+    unsigned idxPending;
+    uint32_t cWidth, cHeight;
+    size_t cbRow, cbMask;
+
+    bool init(uint32_t cx, uint32_t cy)
+    {
+        cWidth = cx;
+        cHeight = cy;
+        cbRow = ((size_t)cx + 7) / 8;
+        if (!cbRow || !cy || cy > SIZE_MAX / 2 / cbRow)
+            return false;
+        cbMask = cbRow * cy;
+        aBatches[0].pbMask = (uint8_t *)RTMemAlloc(2 * cbMask);
+        if (!aBatches[0].pbMask)
+            return false;
+        aBatches[1].pbMask = aBatches[0].pbMask + cbMask;
+        return true;
     }
 
-    void retire()
+    Batch &pending()   { return aBatches[idxPending]; }
+    Batch &submitted() { return aBatches[idxPending ^ 1]; }
+
+    void add(SVGASignedRect const &r)
     {
-        cStored -= cSubmitted;
-        if (cStored && cSubmitted)
-            memmove(aRects, &aRects[cSubmitted], cStored * sizeof(aRects[0]));
-        cSubmitted = 0;
+        AssertReturnVoid(r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top
+                         && (uint32_t)r.right <= cWidth && (uint32_t)r.bottom <= cHeight);
+        Batch &b = pending();
+        if (!r.left && !r.top && (uint32_t)r.right == cWidth && (uint32_t)r.bottom == cHeight)
+            b.clear();
+        for (uint32_t i = 0; i < b.cRects; ++i)
+        {
+            SVGASignedRect const &prev = b.aRects[i];
+            if (prev.left <= r.left && prev.top <= r.top && prev.right >= r.right && prev.bottom >= r.bottom)
+                return;
+        }
+        if (!b.fMasked && b.cRects < RT_ELEMENTS(b.aRects))
+            b.aRects[b.cRects++] = r;
+        else
+        {
+            b.mask(cbRow, cbMask);
+            b.mark(r, cbRow);
+        }
+    }
+
+    void submit() { idxPending ^= 1; }
+
+    void requeue()
+    {
+        Batch &old = submitted();
+        if (old.fMasked)
+        {
+            Batch &next = pending();
+            next.mask(cbRow, cbMask);
+            for (size_t i = 0; i < cbMask; ++i)
+                next.pbMask[i] |= old.pbMask[i];
+        }
+        else
+            for (uint32_t i = 0; i < old.cRects; ++i)
+                add(old.aRects[i]);
+        old.clear();
     }
 };
 #endif
@@ -3663,6 +3754,10 @@ static int vmsvga3dHwScreenCreate(PVMSVGA3DSTATE pState, uint32_t cWidth, uint32
 
     if (!fScreenTarget)
     {
+#ifdef VBOX_WITH_DXMT
+        if (!p->vramClips.init(cWidth, cHeight))
+            return VERR_NO_MEMORY;
+#endif
         /* Create an intermediate texture which will be a destination for CopySubresourceRegion
          * from a surface in vmsvga3dBackSurfaceBlitToScreen for screen objects.
          * Screen targets do not need this because a screen target surface always have a shader resource view.
@@ -3825,6 +3920,9 @@ static int vmsvga3dHwScreenCreate(PVMSVGA3DSTATE pState, uint32_t cWidth, uint32
 static void vmsvga3dHwScreenDestroy(PVMSVGA3DSTATE pState, VMSVGAHWSCREEN *p)
 {
     RT_NOREF(pState);
+#ifdef VBOX_WITH_DXMT
+    RTMemFree(p->vramClips.aBatches[0].pbMask);
+#endif
     D3D_RELEASE(p->pBlendState);
     D3D_RELEASE(p->pRasterizerState);
     D3D_RELEASE(p->pSamplerState);
@@ -4175,7 +4273,7 @@ static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevi
     pDXDevice->pImmediateContext->End(p->pScreenReadbackQuery);
     pDXDevice->pImmediateContext->Flush();
 #ifdef VBOX_WITH_DXMT
-    p->vramClips.cSubmitted = p->vramClips.cStored;
+    p->vramClips.submit();
     p->nsReadbackStarted = RTTimeNanoTS();
     p->fPrimaryCopied = false;
 #endif
@@ -4218,6 +4316,7 @@ static void dxDrainScreenOverflow(VMSVGAHWSCREEN *p)
 static void dxRequeueScreenUpdates(VMSVGAHWSCREEN *p)
 {
 #ifdef VBOX_WITH_DXMT
+    p->vramClips.requeue();
     dxDrainScreenOverflow(p);
 #endif
     p->fReadingBack = false;
@@ -4391,14 +4490,26 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
                 AssertContinue(pOutputTarget->pHwOutputTarget);
                 SVGASignedRect const *paCopy = aRects;
                 uint32_t cCopy = cRects;
+                uint8_t const *pbMask = NULL;
 #ifdef VBOX_WITH_DXMT
-                if (pOutputTarget == pScreen->pScreenOutputTarget && p->vramClips.cSubmitted)
+                SVGASignedRect const full = { 0, 0, (int32_t)p->cHwScreenWidth, (int32_t)p->cHwScreenHeight };
+                if (pOutputTarget == pScreen->pScreenOutputTarget)
                 {
-                    paCopy = p->vramClips.aRects;
-                    cCopy = p->vramClips.cSubmitted;
+                    DXVramClips::Batch const &batch = p->vramClips.submitted();
+                    if (batch.fMasked)
+                    {
+                        paCopy = &full;
+                        cCopy = 1;
+                        pbMask = batch.pbMask;
+                    }
+                    else if (batch.cRects)
+                    {
+                        paCopy = batch.aRects;
+                        cCopy = batch.cRects;
+                    }
                 }
 #endif
-                int const rc = dxHwOutputTargetReadback(pOutputTarget, pDXDevice->pImmediateContext, paCopy, cCopy);
+                int const rc = dxHwOutputTargetReadback(pOutputTarget, pDXDevice->pImmediateContext, paCopy, cCopy, pbMask);
                 if (rc == VINF_TRY_AGAIN)
                 {
 #ifdef VBOX_WITH_DXMT
@@ -4453,7 +4564,7 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
 
 #ifdef VBOX_WITH_DXMT
             p->cReadbackFailures = 0;
-            p->vramClips.retire();
+            p->vramClips.submitted().clear();
             dxDrainScreenOverflow(p);
 #endif
             p->fReadingBack = false;
@@ -4470,11 +4581,7 @@ static void dxStoreScreenUpdate(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen
 #ifdef VBOX_WITH_DXMT
     RT_NOREF(pThisCC);
     if (pScreen->offVRAM != VMSVGA_VRAM_OFFSET_SCREEN_TARGET)
-    {
-        /* Capacity was reserved before the first draw of the command. */
-        AssertReturnVoid(p->vramClips.fits(1));
-        p->vramClips.aRects[p->vramClips.cStored++] = updateRect;
-    }
+        p->vramClips.add(updateRect);
     /* Submitted entries are immutable until their staging transfer completes. */
     uint32_t cPending = 0;
     while (cPending < p->cUpdates)
@@ -4674,13 +4781,6 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VM
         paRects = &rect;
         cRects = 1;
     }
-
-#ifdef VBOX_WITH_DXMT
-    /* Use the caller's clipped software blit for an oversized command.
-       Decide before modifying the GPU screen or storing any rectangles. */
-    if (pScreen->offVRAM != VMSVGA_VRAM_OFFSET_SCREEN_TARGET && !p->vramClips.fits(cRects))
-        return VERR_NOT_SUPPORTED;
-#endif
 
     uint32_t texWidth  = pMipLevel->mipmapSize.width;
     uint32_t texHeight = pMipLevel->mipmapSize.height;
@@ -5405,10 +5505,6 @@ static DECLCALLBACK(int) vmsvga3dScreenTargetUpdate(PVGASTATECC pThisCC, VMSVGAS
 
     if (pHwScreen->sidScreenTarget == SVGA_ID_INVALID)
         return VINF_CALLBACK_RETURN; /* No surface bound. */
-#ifdef VBOX_WITH_DXMT
-    if (pScreen->offVRAM != VMSVGA_VRAM_OFFSET_SCREEN_TARGET && !pHwScreen->vramClips.fits(1))
-        return VERR_NOT_SUPPORTED;
-#endif
 
     PVMSVGA3DSTATE pState = pThisCC->svga.p3dState;
     AssertReturn(pState, VERR_INVALID_STATE);

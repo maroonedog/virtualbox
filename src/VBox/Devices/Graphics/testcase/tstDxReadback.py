@@ -21,6 +21,8 @@ code = r'''
 #include <random>
 #include <cstring>
 #include <cstddef>
+#include <cstdlib>
+#define RTMemAlloc std::malloc
 #define DECLINLINE(t) inline t
 #define RT_ZERO(a) (a) = {}
 #define AssertReturn(a, rc) do { if (!(a)) return rc; } while (0)
@@ -219,13 +221,13 @@ int main() {
         device.pitch = stride * 4;
 #ifdef VBOX_WITH_DXMT
         device.busy = true;
-        assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,regions,2) == VINF_TRY_AGAIN);
+        assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,regions,2,nullptr) == VINF_TRY_AGAIN);
         assert(device.maps == 1 && !device.unmaps);
         for (auto v : cpu) assert(!v);
         device.busy = false;
         device.maps = 0;
 #endif
-        assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,regions,2) == VINF_SUCCESS);
+        assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,regions,2,nullptr) == VINF_SUCCESS);
         assert(device.maps == 1 && device.unmaps == 1);
         for (unsigned y=0; y<4; ++y)
             for (unsigned x=0; x<8; ++x)
@@ -234,23 +236,47 @@ int main() {
 #ifdef VBOX_WITH_DXMT
     // VRAM already contains CPU writes. Even a merged GPU copy must
     // retain all the intervening pixels, including on a wrapped ring.
-    hw={};s.offVRAM=0;hw.cHwScreenWidth=400;hw.cHwScreenHeight=1;
+    hw={};s.offVRAM=0;hw.cHwScreenWidth=401;hw.cHwScreenHeight=2;
     hw.idxLastUpdate=capacity-1;hw.u64ReadbackFence=1;
-    for(int i=0;i<200;++i) dxStoreScreenUpdate(nullptr,&s,{2*i,0,2*i+1,1});
     auto &clips=hw.vramClips;
-    assert(hw.cUpdates<200 && clips.cStored==200 && !clips.fits(UINT32_MAX));
-    clips.cSubmitted=clips.cStored;
+    assert(clips.init(401,2));
+    for(int i=0;i<200;++i) dxStoreScreenUpdate(nullptr,&s,{2*i,0,2*i+1,1});
+    clips.submit();
+    assert(hw.cUpdates<200 && clips.submitted().fMasked);
     ++hw.u64ReadbackFence;
-    dxStoreScreenUpdate(nullptr,&s,{1,0,2,1});
-    uint32_t black[400]={},visible[400];
+    // More than 2048 overlapping draws must remain in the newer GPU batch.
+    for(int i=0;i<4097;++i) dxStoreScreenUpdate(nullptr,&s,{i%200*2,0,i%200*2+1,1});
+    dxStoreScreenUpdate(nullptr,&s,{1,1,401,2});
+    assert(clips.pending().fMasked);
+    uint32_t gpuPixels[808]={},visible[802];
     for(auto &v:visible) v=0x11223344;
-    DXOUTPUTTARGET_B8G8R8X8_I staging={black};
-    VMSVGAOUTPUTTARGET target={&staging,{400,1,visible}};
-    ID3D11DeviceContext1 device={};device.pitch=sizeof(black);
-    assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,clips.aRects,clips.cSubmitted)==VINF_SUCCESS);
-    for(unsigned i=0;i<400;++i) assert(visible[i]==(i%2 ? 0x11223344u : 0u));
-    clips.retire();
-    assert(clips.cStored==1 && clips.aRects[0].left==1);
+    DXOUTPUTTARGET_B8G8R8X8_I staging={gpuPixels};
+    VMSVGAOUTPUTTARGET target={&staging,{401,2,visible}};
+    ID3D11DeviceContext1 device={};device.pitch=404*4;
+    SVGASignedRect area{0,0,401,2};
+    auto publish=[&](){
+        assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,&area,1,clips.submitted().pbMask)==VINF_SUCCESS);
+        clips.submitted().clear();
+    };
+    publish();
+    for(unsigned i=0;i<802;++i) assert(visible[i]==((i<400 && i%2==0) ? 0u : 0x11223344u));
+    clips.submit();
+    for(auto &v:gpuPixels) v=77;
+    publish();
+    for(unsigned i=0;i<802;++i) assert(visible[i]==((i>=402 || (i<400 && i%2==0)) ? 77u : 0x11223344u));
+    for(int i=0;i<3000;i++) clips.add(area);
+    assert(clips.pending().cRects==1 && !clips.pending().fMasked);
+    clips.pending().clear();
+    // A failed transfer combines two disjoint masked generations, without
+    // resurrecting bits left by a previous generation.
+    for(int i=0;i<40;++i) clips.add({i*3,0,i*3+1,1});
+    clips.submit();
+    for(int i=0;i<40;++i) clips.add({i*3,1,i*3+1,2});
+    clips.requeue();clips.submit();
+    for(auto &v:visible) v=0;
+    publish();
+    for(unsigned i=0;i<802;++i) assert(visible[i]==((i%401<120 && i%401%3==0) ? 77u : 0u));
+    std::free(clips.aBatches[0].pbMask);
     s.offVRAM=UINT32_MAX;
     hw = {};
     hw.u64ReadbackFence = UINT64_MAX;

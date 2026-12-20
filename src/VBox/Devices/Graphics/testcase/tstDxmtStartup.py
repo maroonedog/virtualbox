@@ -320,6 +320,8 @@ using HRESULT=int;
 using BOOL=int;
 struct SVGASignedRect { int left,top,right,bottom; };
 #include <cstring>
+#include <cstdlib>
+#define RTMemAlloc std::malloc
 """ + function(dx, "struct DXVramClips") + r""";
 struct VMSVGAHWSCREEN {
     DXVramClips vramClips{};
@@ -390,7 +392,7 @@ uint64_t RTTimeNanoTS(){return now;}
 int notifications;
 int dxHwOutputTargetConvert(VMSVGAOUTPUTTARGET*,Context*,void*,unsigned,unsigned,SVGASignedRect){return 0;}
 unsigned copied;
-int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *target,Context*,SVGASignedRect const*,unsigned count){
+int dxHwOutputTargetReadback(VMSVGAOUTPUTTARGET *target,Context*,SVGASignedRect const*,unsigned count,uint8_t const*){
     copied=count;
     return target->result;
 }
@@ -501,11 +503,11 @@ int main(){
     submit();now=hw.nsReadbackRetry;pump();pump();
     assert(hwAllocations==1 && allocations==2 && refreshes==1 && notifications==4);
     assert(restored.u64UpdateSequenceNumber==2);
-    hw={};hw.vramClips.cStored=17;
+    hw={};hw.vramClips.pending().cRects=12;
     submit();
-    hw.vramClips.cStored+=2;
+    hw.vramClips.pending().cRects=2;
     pump();
-    assert(copied==17 && hw.vramClips.cStored==2 && !hw.vramClips.cSubmitted);
+    assert(copied==12 && hw.vramClips.pending().cRects==2 && !hw.vramClips.submitted().cRects);
     puts("Readback timeouts, static recovery, bounded backoff, secondary map and device loss passed");
 }
 """)
