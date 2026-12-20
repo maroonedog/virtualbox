@@ -6,8 +6,40 @@ on:
 permissions:
   contents: read
 jobs:
+  compare-display:
+    if: github.repository == 'maroonedog/virtualbox' && github.ref == 'refs/heads/build/arm64-7.2.22' && startsWith(github.event.head_commit.message, 'Test(display) ')
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/bin
+            src/VBox/Devices/Graphics
+            src/VBox/Frontends/VirtualBox/src/runtime
+            src/VBox/Main/src-client
+            src/libs/dxmt-0.60/src/dxmt
+            src/VBox/Additions/3D/mesa/mesa-24.0.2/src/gallium/drivers/svga
+            src/VBox/Additions/3D/mesa/mesa-24.0.2/src/gallium/frontends/nine
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: dbfd2fac5dd2c062c19033d023a698c7ead905b9
+          path: reference
+          sparse-checkout: |
+            src/VBox/Devices/Graphics
+            src/VBox/Frontends/VirtualBox/src/runtime
+      - name: Compare startup and Qt pixels with build 17
+        env:
+          VBOX_DISPLAY_REFERENCE: reference
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          python3 src/VBox/Devices/Graphics/testcase/tstDxmtStartup.py --compare-baseline
+          brew install qtbase
+          python3 tools/bin/tst-darwin-boot.py "$(brew --prefix qtbase)"
   build:
-    if: github.repository == 'maroonedog/virtualbox' && github.ref == 'refs/heads/build/arm64-7.2.22'
+    if: github.repository == 'maroonedog/virtualbox' && github.ref == 'refs/heads/build/arm64-7.2.22' && !startsWith(github.event.head_commit.message, 'Test(display) ')
     timeout-minutes: 120
     strategy:
       fail-fast: false

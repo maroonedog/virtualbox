@@ -5,12 +5,22 @@ Pass --compare-baseline there to also execute the original functions locally.
 The normal CI path works with a shallow checkout and needs no Git history.
 """
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
 
 GFX = Path(__file__).resolve().parent.parent
-BASE = "86989fccb10ec4bf92f1fd50cb2ef2b4b6751231"
+# Build #17. Its display sources also match the later guest-only build #25.
+BASE = "dbfd2fac5dd2c062c19033d023a698c7ead905b9"
+
+
+def reference(path):
+    # CI uses a second, shallow checkout of the immutable base. Never
+    # substitute the current file when history is missing.
+    repo = os.environ.get("VBOX_DISPLAY_REFERENCE", GFX.parents[3])
+    return subprocess.check_output(["git", "show", f"{BASE}:{path.as_posix()}"],
+                                   cwd=repo, encoding="utf-8")
 
 
 def extract(source, name):
@@ -22,9 +32,7 @@ def check_display(run, support):
     def read(name, old):
         path = GFX / name
         if old:
-            root = GFX.parents[3]
-            return subprocess.check_output(["git", "show", f"{BASE}:{path.relative_to(root).as_posix()}"],
-                                           cwd=root, encoding="utf-8")
+            return reference(path.relative_to(GFX.parents[3]))
         return path.read_text(encoding="utf-8")
 
     def scenario(old):
@@ -85,7 +93,7 @@ void check(State *state, bool accelerated) {
     VM vm{{&table}};
     VMSVGASCREENOBJECT screen{accelerated};
     // Initial VGA size, Windows switch, host resize and a partial repaint.
-    for (auto r : {SVGA3dRect{0,0,800,600}, {0,0,1024,768}, {0,0,1439,814}, {17,9,77,31}}) {
+    for (auto r : {SVGA3dRect{0,0,640,480}, {0,0,800,600}, {0,0,1024,768}, {0,0,1439,814}, {17,9,77,31}}) {
         SVGASignedRect dst{r.x, r.y, r.x + r.w, r.y + r.h};
         for (bool target : {true, false}) {
 #ifdef TEST_ASYNC_READBACK
