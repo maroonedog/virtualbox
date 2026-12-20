@@ -4210,8 +4210,8 @@ DxgkDdiSetVidPnSourceAddress(
      * Update the source VRAM address.
      */
     PVBOXWDDM_ALLOCATION pAllocation;
-    Assert(pSetVidPnSourceAddress->hAllocation);
-    Assert(pSetVidPnSourceAddress->hAllocation || pSource->pPrimaryAllocation);
+    /* Display-only sources can supply an absolute VRAM address without an allocation. */
+    Assert(g_VBoxDisplayOnly || pSetVidPnSourceAddress->hAllocation || pSource->pPrimaryAllocation);
     Assert (pSetVidPnSourceAddress->Flags.Value < 2); /* i.e. 0 or 1 (ModeChange) */
 
     pAllocation = pSetVidPnSourceAddress->hAllocation

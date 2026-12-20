@@ -20,6 +20,8 @@ code = r"""
 #include <cstdlib>
 #include <cstring>
 #define VBOX_WITH_VMSVGA
+#define VBOX_VIDEO_MAX_SCREENS 2
+#define AssertReturn(x, rc) do { if (!(x)) return rc; } while (0)
 #define VBOXVIDEO_HWTYPE_VMSVGA 1
 #define VBOXWDDM_HGSYNC_F_SYNCED_ALL 15
 #define VBOXWDDM_HGSYNC_F_SYNCED_LOCATION 2
@@ -118,7 +120,10 @@ for signature in ['void VBoxVidPnStTIterInit(', 'PVBOXWDDM_TARGET VBoxVidPnStTIt
                   'void VBoxVidPnSourceCopy(', 'void VBoxVidPnTargetCopy(',
                   'void VBoxVidPnSourcesCopy(', 'void VBoxVidPnTargetsCopy(']:
     code += extract('VBoxMPVidPn.cpp', signature)
-for signature in ['DECLINLINE(VBOXVIDEOOFFSET) vboxWddmAddrVRAMOffset(', 'static NTSTATUS gaVidPnReportSource(',
+ga = (root / 'gallium/VBoxMPGaWddm.cpp').read_text(encoding='utf-8')
+code += ga[ga.index('enum GAVIDPNACTION'):ga.index('static void gaVidPnRestoreScreens(')]
+for signature in ['DECLINLINE(VBOXVIDEOOFFSET) vboxWddmAddrVRAMOffset(', 'static void gaVidPnRestoreScreens(',
+                  'static NTSTATUS gaVidPnReportSource(',
                   'NTSTATUS GaVidPnSourceReport(', 'static NTSTATUS gaVidPnReportScreens(',
                   'NTSTATUS GaVidPnReportAll(', 'NTSTATUS GaVidPnSourceCheckPos(']:
     code += extract('gallium/VBoxMPGaWddm.cpp', signature)
@@ -199,9 +204,29 @@ int main() {
     commit={D3DDDI_ID_ALL,9,nullptr,0};
     assert(!DxgkDdiCommitVidPn(&d,&commit) && attempts==before);
     assert(!changed(&d) && attempts==before);
+    // On the first address change no previous VRAM address exists to re-define.
+    // Only target 0 was submitted. Target 1 must retain its original contents.
+    d.cDisplays=2; s.cTargets=2; s.aTargetMap=3; d.aTargets[1].VidPnSourceId=0;
+    screen[0]={}; screen[1]={999,800,20,false};
+    addr={0,1,{2048},nullptr}; before=attempts; failAt=attempts+2;
+    assert(DxgkDdiSetVidPnSourceAddress(&d,&addr)==-3 && attempts==before+3);
+    assert(!screen[0].width && screen[1].off==999 && s.AllocData.Addr.offVram==VBOXVIDEOOFFSET_VOID);
+    assert(!DxgkDdiSetVidPnSourceAddress(&d,&addr));
+    assert(screen[0].off==1024 && screen[1].off==1024 && s.AllocData.Addr.offVram==1024);
+    // Same rollback through the normal full-driver topology commit.
+    g_VBoxDisplayOnly=false; s.AllocData.Addr={0,VBOXVIDEOOFFSET_VOID};
+    screen[0]={}; screen[1]={999,800,20,false};
+    commit={D3DDDI_ID_ALL,12,&old,0}; before=attempts; failAt=attempts+2;
+    assert(DxgkDdiCommitVidPn(&d,&commit)==-3 && attempts==before+3);
+    assert(!screen[0].width && screen[1].off==999 && d.u.primary.hCommittedVidPn==9);
+    assert(!s.pPrimaryAllocation && !old.bAssigned);
+    assert(!DxgkDdiCommitVidPn(&d,&commit) && screen[0].off==128 && screen[1].off==128);
+    vboxWddmAssignPrimary(&s,nullptr,0);
+    d.cDisplays=1; s.cTargets=s.aTargetMap=1; d.aTargets[1].VidPnSourceId=D3DDDI_ID_UNINITIALIZED;
+    g_VBoxDisplayOnly=true; commit.hPrimaryAllocation=nullptr;
     s.AllocData.Addr={1,0}; failAt=attempts+1;
     commit.hFunctionalVidPn=10;
-    assert(DxgkDdiCommitVidPn(&d,&commit)==-3 && d.u.primary.hCommittedVidPn==9);
+    assert(DxgkDdiCommitVidPn(&d,&commit)==-3 && d.u.primary.hCommittedVidPn==12);
     assert(!DxgkDdiCommitVidPn(&d,&commit) && d.u.primary.hCommittedVidPn==10);
     assert(screen[0].off==0 && !screen[0].blank && screen[0].x==160 && !restoreErrors);
     // Even if rollback also fails, stop after one attempt and keep the old topology.

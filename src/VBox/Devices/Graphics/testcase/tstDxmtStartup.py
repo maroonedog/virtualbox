@@ -224,6 +224,71 @@ int main(){
 }
 """)
 
+# Inject failures on both sides of the map insertion. Never destroy an
+# unrelated target on duplicate token or free guest-owned VRAM.
+run(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#define VBOX_WITH_VMSVGA3D
+#define Assert(expr) ((void)0)
+#define AssertReturn(expr,rc) do { if(!(expr)) return (rc); } while(0)
+#define RT_SUCCESS(rc) ((rc)>=0)
+enum {VERR_NO_MEMORY=-1,VERR_INVALID_PARAMETER=-2,VERR_NOT_SUPPORTED=-3,VERR_INVALID_HANDLE=-4,
+      PDMDISPLAYOUTPUTTARGETFORMAT_B8G8R8X8_I=1,PDMDISPLAYOUTPUTTARGETFORMAT_YUVI420=2,
+      PDM_DISPLAY_OUTPUT_TARGET_FIXED_SIZE=1,VMSVGA_VRAM_OFFSET_SCREEN_TARGET=42};
+struct VMSVGAOUTPUTTARGETCREATEPARMS {
+    unsigned idScreen=0,enmFormat=1,cWidth=10,cHeight=10,uFlags=0,u64OutputTargetToken=17;
+};
+struct VMSVGAOUTPUTTARGET {
+    struct {uint64_t Key;} coreOutputTarget;
+    struct {unsigned idScreen,enmFormat,cWidth,cHeight,cbOutputBuffer;
+            uint64_t *pu64UpdateSequenceNumber;void *pvOutputBuffer;} desc;
+    bool fAllocatedBuffer;
+    uint64_t u64UpdateSequenceNumber;
+};
+struct VMSVGASCREENOBJECT {unsigned cWidth=10,cHeight=10,offVRAM=42;};
+struct Map {int critSectOutputTargets,treeOutputTargets;};
+using PVMSVGAR3STATE=Map*;
+struct Host {struct {unsigned u32MaxWidth=100,u32MaxHeight=100;bool f3DEnabled=true;} svga;};
+struct Context {struct {Map *pSvgaR3State;} svga;uint8_t pbVRam[400];};
+using PVGASTATE=Host*;
+using PVGASTATECC=Context*;
+int fail,attempts,live;
+void *RTMemAllocZ(size_t n){if(++attempts==fail)return nullptr; ++live;return calloc(1,n);}
+void RTMemFree(void *p){assert(p && live>0);--live;free(p);}
+int RTCritSectEnter(int*){return fail==3 ? -3 : 0;}
+void RTCritSectLeave(int*){}
+bool RTAvlU64Insert(int*,void*){return fail!=4;}
+int vmsvga3dCreateOutputTarget(Host*,Context*,VMSVGAOUTPUTTARGET*){return fail==5 ? -5 : 0;}
+""" + function(source, "static int vmsvgaR3CreateOutputTarget(") + r"""
+int main(){
+    Host host; Map map{}; Context cc{{&map}};
+    VMSVGAOUTPUTTARGETCREATEPARMS params;
+    VMSVGASCREENOBJECT screen;
+    for(unsigned offset : {42u,0u}) {
+        screen.offVRAM=offset;
+        for(fail=1;fail<=6;++fail){
+            if(!offset && fail==2) continue;
+            attempts=0;
+            VMSVGAOUTPUTTARGET *out=nullptr;
+            int rc=vmsvgaR3CreateOutputTarget(&host,&cc,&params,&screen,&out,false);
+            assert((rc==0)==(fail==6));
+            if(fail<5) assert(!out);
+            else {
+                assert(out && out->fAllocatedBuffer==bool(offset));
+                if(offset) RTMemFree(out->desc.pvOutputBuffer);
+                else assert(out->desc.pvOutputBuffer==cc.pbVRam);
+                RTMemFree(out);
+            }
+            assert(live==0);
+        }
+    }
+    puts("SVGA: allocation, registration and backend failure ownership passed");
+}
+""")
+
 dx = (gfx / "DevVGA-SVGA3d-dx-dx11.cpp").read_text(encoding="utf-8")
 run(r"""
 #include <cstdint>
@@ -273,6 +338,8 @@ struct VMSVGAOUTPUTTARGET {
 struct VMSVGASCREENOBJECT {
     VMSVGAHWSCREEN *pHwScreen;
     VMSVGAOUTPUTTARGET *pScreenOutputTarget,*listOutputTargets;
+    bool fDefined=true, fModified=false;
+    unsigned cWidth=10, cHeight=10, fuScreen=0;
 };
 struct Device {int reason=0;int GetDeviceRemovedReason(){return reason;}};
 struct Context {
@@ -287,8 +354,32 @@ struct Context {
 };
 struct DXDEVICE {Device *pDevice;Context *pImmediateContext;};
 using PVMSVGA3DSTATE=DXDEVICE*;
-struct State {struct {DXDEVICE *p3dState;} svga;};
+struct State {struct {DXDEVICE *p3dState;bool f3DEnabled=true,fGFBRegisters=false;} svga;};
 using PVGASTATECC=State*;
+using PVGASTATE=State*;
+#define PDMDEVINS_2_DATA(ins,T) pThisCC
+#define SVGA_SCREEN_DEACTIVATE 1
+#define SVGA_SCREEN_BLANKING 2
+int allocations, refreshes, hwAllocations;
+VMSVGAHWOUTPUTTARGET restoredHw;
+VMSVGAOUTPUTTARGET restored{&restoredHw};
+int vmsvgaR3CreateScreenOutputTarget(State*,State*,VMSVGASCREENOBJECT *screen,VMSVGAOUTPUTTARGET **out){
+    assert(!*out && !screen->listOutputTargets);
+    if(++allocations==1) return -1;
+    *out=screen->listOutputTargets=&restored;
+    return 0;
+}
+int vmsvga3dCreateOutputTarget(State*,State*,VMSVGAOUTPUTTARGET *out){
+    assert(!out->pHwOutputTarget);
+    ++hwAllocations;
+    out->pHwOutputTarget=&restoredHw;
+    return 0;
+}
+void vmsvgaR3VBVAResize(State*,State*,bool modeChange){
+    assert(modeChange);
+    ++refreshes;
+}
+""" + function(source, "void vmsvgaR3RecoverScreenOutputTarget(") + r"""
 DXDEVICE *dxDeviceGet(DXDEVICE *dx){return dx;}
 uint64_t now;
 uint64_t RTTimeNanoTS(){return now;}
@@ -378,14 +469,30 @@ int main(){
         assert(ctx.submissions==before && ctx.queries==queries && notifications==2);
     }
     // Missing primary: no empty GPU batches, no false completion.
-    hw={};screen.pScreenOutputTarget=nullptr;
+    hw={};screen.pScreenOutputTarget=screen.listOutputTargets=nullptr;
     int before=ctx.submissions;
     submit();pump();
     assert(hw.nsReadbackRetry && ctx.submissions==before && notifications==2);
-    screen.pScreenOutputTarget=&primary;
+    for(unsigned flags : {SVGA_SCREEN_DEACTIVATE, SVGA_SCREEN_BLANKING}){
+        screen.fuScreen=flags;
+        now=hw.nsReadbackRetry;
+        pump();
+        assert(!allocations && hw.nsReadbackRetry>now);
+    }
+    screen.fuScreen=0;
+    now=hw.nsReadbackRetry;
+    submit();pump(); // A draw on the deadline must not keep deferring recovery.
+    assert(allocations==1 && !refreshes && hw.nsReadbackRetry>now && ctx.submissions==before);
+    for(int j=0;j<50;++j) pump();
+    assert(allocations==1 && !screen.fModified && notifications==2);
     now=hw.nsReadbackRetry;
     pump();pump();
-    assert(notifications==3);
+    assert(allocations==2 && refreshes==1 && screen.fModified && notifications==3);
+    assert(screen.pScreenOutputTarget==&restored && restored.u64UpdateSequenceNumber==1);
+    hw={};restored.pHwOutputTarget=nullptr;
+    submit();now=hw.nsReadbackRetry;pump();pump();
+    assert(hwAllocations==1 && allocations==2 && refreshes==1 && notifications==4);
+    assert(restored.u64UpdateSequenceNumber==2);
     puts("Readback timeouts, static recovery, bounded backoff, secondary map and device loss passed");
 }
 """)

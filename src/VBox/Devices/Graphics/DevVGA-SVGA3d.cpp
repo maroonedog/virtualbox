@@ -34,6 +34,7 @@
 #include <iprt/err.h>
 #include <VBox/log.h>
 
+#include <iprt/asm.h>
 #include <iprt/assert.h>
 #include <iprt/mem.h>
 
@@ -1323,6 +1324,7 @@ static int vmsvga3dScreenUpdate(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGASCRE
             paDstClipRect = &dstClipRect;
         }
 
+        bool fCopied = false;
         for (uint32_t i = 0; i < cDstClipRects; i++)
         {
             /* Clip rects are relative to corners of src and dst rectangles. */
@@ -1383,10 +1385,22 @@ static int vmsvga3dScreenUpdate(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGASCRE
                     pu8DstBox += pScreen->cbPitch;
                 }
             }
+            fCopied = true;
         }
 
         vmsvga3dSurfaceUnmap(pThisCC, &srcImage, &srcMap, /* fWritten =  */ false);
 
+        if (   !pThis->svga.f3DEnabled && pThis->svga.fVMSVGA2dGBO
+            && pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET)
+        {
+            if (!fCopied)
+                return rc;
+            /* The FIFO thread is the only writer. Publish after copying and
+               reserve zero for a target which has never received pixels. */
+            VMSVGAOUTPUTTARGET * const pTarget = pScreen->pScreenOutputTarget;
+            uint64_t const u64Next = ASMAtomicReadU64(&pTarget->u64UpdateSequenceNumber) + 1;
+            ASMAtomicWriteU64(&pTarget->u64UpdateSequenceNumber, u64Next ? u64Next : 1);
+        }
         vmsvgaR3UpdateScreen(pThisCC, pScreen, dstBox.x, dstBox.y, dstBox.w, dstBox.h);
     }
 

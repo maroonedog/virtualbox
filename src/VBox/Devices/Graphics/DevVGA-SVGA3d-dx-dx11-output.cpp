@@ -120,7 +120,11 @@ static DECLCALLBACK(int) dxOutputTargetCreate_B8G8R8X8_I(VMSVGAOUTPUTTARGET *pOu
     //td.MiscFlags          = 0;
 
     HRESULT hr = pDevice->CreateTexture2D(&td, 0, &pThis->pStagingTexture);
-    AssertReturn(SUCCEEDED(hr), VERR_NO_MEMORY);
+    if (FAILED(hr))
+    {
+        LogRelMax(16, ("VMSVGA: primary staging texture creation failed: %Rhrc\n", hr));
+        return VERR_NO_MEMORY;
+    }
 
     return VINF_SUCCESS;
 }
@@ -655,7 +659,8 @@ int dxHwOutputTargetCreate(VMSVGAOUTPUTTARGET *pOutputTarget,
         return VERR_NOT_IMPLEMENTED;
 
     VMSVGAHWOUTPUTTARGET *pHwOutputTarget = (VMSVGAHWOUTPUTTARGET *)RTMemAllocZ(pDesc->cbDXOutputTarget);
-    AssertPtrReturn(pHwOutputTarget, VERR_NO_MEMORY);
+    if (!pHwOutputTarget)
+        return VERR_NO_MEMORY;
 
     /* The caller will do a cleanup on failure. */
     pOutputTarget->pHwOutputTarget = pHwOutputTarget;

@@ -4247,8 +4247,10 @@ static void dxSubmitScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDev
     if (!pScreen->pScreenOutputTarget || !pScreen->pScreenOutputTarget->pHwOutputTarget)
     {
         if (!p->nsReadbackRetry)
+        {
             LogRelMax(16, ("VMSVGA: deferring readback without a primary output target\n"));
-        p->nsReadbackRetry = RTTimeNanoTS() + UINT64_C(2000000000);
+            p->nsReadbackRetry = RTTimeNanoTS() + UINT64_C(2000000000);
+        }
         return;
     }
     p->nsReadbackRetry = 0;
@@ -4308,6 +4310,19 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
 #ifdef VBOX_WITH_DXMT
     if (!p->fReadingBack && p->nsReadbackRetry)
     {
+        if (RTTimeNanoTS() < p->nsReadbackRetry)
+            return;
+        if (!pScreen->pScreenOutputTarget || !pScreen->pScreenOutputTarget->pHwOutputTarget)
+        {
+            if (dxReadbackDeviceLost(p, pDXDevice))
+                return;
+            vmsvgaR3RecoverScreenOutputTarget(pThisCC, pScreen);
+            if (!pScreen->pScreenOutputTarget || !pScreen->pScreenOutputTarget->pHwOutputTarget)
+            {
+                p->nsReadbackRetry = RTTimeNanoTS() + UINT64_C(2000000000);
+                return;
+            }
+        }
         dxSubmitScreenReadback(pScreen, pDXDevice);
         return;
     }

@@ -2612,9 +2612,9 @@ static void vmsvga3dCmdDefineGBScreenTarget(PVGASTATE pThis, PVGASTATECC pThisCC
          * D3D11 backend copies the screen target surface content to this target asynchronously.
          */
         rc = vmsvgaR3CreateScreenOutputTarget(pThis, pThisCC, pScreen, &pScreen->pScreenOutputTarget);
-        AssertLogRelMsg(RT_SUCCESS(rc),
-            ("VMSVGA: failed to create output target for screen %u (%ux%u) %Rrc\n",
-             pCmd->stid, pCmd->width, pCmd->height, rc));
+        if (RT_FAILURE(rc))
+            LogRelMax(16, ("VMSVGA: failed to create output target for screen %u (%ux%u) %Rrc\n",
+                           pCmd->stid, pCmd->width, pCmd->height, rc));
 
         pThis->svga.fGFBRegisters = false;
         vmsvgaR3ChangeMode(pThis, pThisCC);
@@ -8277,9 +8277,9 @@ void vmsvgaR3CmdDefineScreen(PVGASTATE pThis, PVGASTATECC pThisCC, SVGAFifoCmdDe
 
     /* Create an output target for the guest screen content. */
     int rc = vmsvgaR3CreateScreenOutputTarget(pThis, pThisCC, pScreen, &pScreen->pScreenOutputTarget);
-    AssertLogRelMsg(RT_SUCCESS(rc),
-        ("VMSVGA: failed to create output target for screen %u (%ux%u) %Rrc\n",
-         idScreen, uWidth, uHeight, rc));
+    if (RT_FAILURE(rc))
+        LogRelMax(16, ("VMSVGA: failed to create output target for screen %u (%ux%u) %Rrc\n",
+                       idScreen, uWidth, uHeight, rc));
 
     pThis->svga.fGFBRegisters = false;
     vmsvgaR3ChangeMode(pThis, pThisCC);

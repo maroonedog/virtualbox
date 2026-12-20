@@ -718,6 +718,9 @@ void vmsvgaR3ReleaseOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC, uint64_t 
 
 #ifdef IN_RING3
 VMSVGASCREENOBJECT *vmsvgaR3GetScreenObject(PVGASTATECC pThisCC, uint32_t idScreen);
+#ifdef VBOX_WITH_VMSVGA3D
+void vmsvgaR3RecoverScreenOutputTarget(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen);
+#endif
 int vmsvgaR3UpdateScreen(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen, int x, int y, int w, int h);
 #endif
 

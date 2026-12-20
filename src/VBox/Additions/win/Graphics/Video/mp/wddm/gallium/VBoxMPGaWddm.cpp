@@ -2359,8 +2359,43 @@ NTSTATUS APIENTRY GaDxgkDdiPresentDisplayOnly(const HANDLE hAdapter,
     return Status;
 }
 
+enum GAVIDPNACTION
+{
+    GA_VIDPN_UNCHANGED,
+    GA_VIDPN_DEFINED,
+    GA_VIDPN_DESTROYED
+};
+
+/* Undo only commands actually submitted. The committed topology can contain
+ * a source with no address yet, notably before the first primary flip. */
+static void gaVidPnRestoreScreens(PVBOXMP_DEVEXT pDevExt, GAVIDPNACTION const *paActions)
+{
+    uint32_t const cDisplays = VBoxCommonFromDeviceExt(pDevExt)->cDisplays;
+    for (uint32_t i = 0; i < cDisplays && i < VBOX_VIDEO_MAX_SCREENS; ++i)
+    {
+        if (paActions[i] == GA_VIDPN_UNCHANGED)
+            continue;
+
+        UINT const idSource = pDevExt->aTargets[i].VidPnSourceId;
+        PVBOXWDDM_SOURCE pSource = idSource < cDisplays ? &pDevExt->aSources[idSource] : NULL;
+        VBOXVIDEOOFFSET const offVRAM = pSource ? vboxWddmAddrVRAMOffset(&pSource->AllocData.Addr) : VBOXVIDEOOFFSET_VOID;
+        NTSTATUS Status;
+        if (pSource && offVRAM != VBOXVIDEOOFFSET_VOID)
+            Status = GaScreenDefine(pDevExt->pGa, (uint32_t)offVRAM, i, pSource->VScreenPos.x, pSource->VScreenPos.y,
+                                    pSource->AllocData.SurfDesc.width, pSource->AllocData.SurfDesc.height,
+                                    RT_BOOL(pSource->bBlankedByPowerOff));
+        else if (paActions[i] == GA_VIDPN_DEFINED)
+            Status = GaScreenDestroy(pDevExt->pGa, i);
+        else
+            continue;
+
+        if (!NT_SUCCESS(Status))
+            GALOGREL(4, ("Failed to restore screen %u: %#x\n", i, Status));
+    }
+}
+
 static NTSTATUS gaVidPnReportSource(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE pSource, PVBOXWDDM_TARGET paTargets,
-                                    VBOXWDDM_ADDR const *pAddr, POINT Pos, bool *pfSubmitted)
+                                    VBOXWDDM_ADDR const *pAddr, POINT Pos, GAVIDPNACTION *paActions)
 {
     VBOXVIDEOOFFSET const offVRAM = vboxWddmAddrVRAMOffset(pAddr);
     if (offVRAM == VBOXVIDEOOFFSET_VOID)
@@ -2372,55 +2407,50 @@ static NTSTATUS gaVidPnReportSource(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE pSo
          pTarget;
          pTarget = VBoxVidPnStTIterNext(&Iter))
     {
+        AssertReturn(pTarget->u32Id < VBOX_VIDEO_MAX_SCREENS, STATUS_INVALID_PARAMETER);
         NTSTATUS Status = GaScreenDefine(pDevExt->pGa, (uint32_t)offVRAM, pTarget->u32Id, Pos.x, Pos.y,
                                          pSource->AllocData.SurfDesc.width, pSource->AllocData.SurfDesc.height,
                                          RT_BOOL(pSource->bBlankedByPowerOff));
         if (!NT_SUCCESS(Status))
             return Status;
-        *pfSubmitted = true;
+        paActions[pTarget->u32Id] = GA_VIDPN_DEFINED;
     }
     return STATUS_SUCCESS;
 }
 
 NTSTATUS GaVidPnSourceReport(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE pSource, VBOXWDDM_ADDR const *pAddr, POINT Pos)
 {
-    bool fSubmitted = false;
-    NTSTATUS Status = gaVidPnReportSource(pDevExt, pSource, pDevExt->aTargets, pAddr, Pos, &fSubmitted);
+    GAVIDPNACTION aActions[VBOX_VIDEO_MAX_SCREENS] = { GA_VIDPN_UNCHANGED };
+    NTSTATUS Status = gaVidPnReportSource(pDevExt, pSource, pDevExt->aTargets, pAddr, Pos, aActions);
     if (NT_SUCCESS(Status))
         pSource->VScreenPos = Pos;
-    else if (fSubmitted)
-    {
-        /* A clone was already updated. Best-effort restore, without masking the original error. */
-        NTSTATUS rcRestore = gaVidPnReportSource(pDevExt, pSource, pDevExt->aTargets,
-                                                 &pSource->AllocData.Addr, pSource->VScreenPos, &fSubmitted);
-        if (!NT_SUCCESS(rcRestore))
-            GALOGREL(4, ("Failed to restore cloned screen: %#x\n", rcRestore));
-    }
+    else
+        gaVidPnRestoreScreens(pDevExt, aActions);
     return Status;
 }
 
 static NTSTATUS gaVidPnReportScreens(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE paSources, PVBOXWDDM_TARGET paTargets,
-                                     bool *pfSubmitted)
+                                     GAVIDPNACTION *paActions)
 {
     int const cDisplays = VBoxCommonFromDeviceExt(pDevExt)->cDisplays;
     for (int i = 0; i < cDisplays; ++i)
     {
         PVBOXWDDM_SOURCE pSource = &paSources[i];
         NTSTATUS Status = gaVidPnReportSource(pDevExt, pSource, paTargets, &pSource->AllocData.Addr,
-                                              pSource->VScreenPos, pfSubmitted);
+                                              pSource->VScreenPos, paActions);
         if (!NT_SUCCESS(Status))
             return Status;
     }
     for (int i = 0; i < cDisplays; ++i)
     {
         PVBOXWDDM_TARGET pTarget = &paTargets[i];
-        Assert(pTarget->u32Id == (unsigned)i);
+        AssertReturn(pTarget->u32Id == (unsigned)i && pTarget->u32Id < VBOX_VIDEO_MAX_SCREENS, STATUS_INVALID_PARAMETER);
         if (pTarget->VidPnSourceId == D3DDDI_ID_UNINITIALIZED)
         {
             NTSTATUS Status = GaScreenDestroy(pDevExt->pGa, pTarget->u32Id);
             if (!NT_SUCCESS(Status))
                 return Status;
-            *pfSubmitted = true;
+            paActions[pTarget->u32Id] = GA_VIDPN_DESTROYED;
         }
     }
     return STATUS_SUCCESS;
@@ -2428,15 +2458,10 @@ static NTSTATUS gaVidPnReportScreens(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE pa
 
 NTSTATUS GaVidPnReportAll(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE paSources, PVBOXWDDM_TARGET paTargets)
 {
-    bool fSubmitted = false;
-    NTSTATUS Status = gaVidPnReportScreens(pDevExt, paSources, paTargets, &fSubmitted);
-    if (!NT_SUCCESS(Status) && fSubmitted)
-    {
-        /* Restore the last committed topology once if submission failed partway through. */
-        NTSTATUS rcRestore = gaVidPnReportScreens(pDevExt, pDevExt->aSources, pDevExt->aTargets, &fSubmitted);
-        if (!NT_SUCCESS(rcRestore))
-            GALOGREL(4, ("Failed to restore VidPn screens: %#x\n", rcRestore));
-    }
+    GAVIDPNACTION aActions[VBOX_VIDEO_MAX_SCREENS] = { GA_VIDPN_UNCHANGED };
+    NTSTATUS Status = gaVidPnReportScreens(pDevExt, paSources, paTargets, aActions);
+    if (!NT_SUCCESS(Status))
+        gaVidPnRestoreScreens(pDevExt, aActions);
     return Status;
 }
 

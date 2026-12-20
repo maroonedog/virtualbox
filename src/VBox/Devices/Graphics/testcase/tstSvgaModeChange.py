@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def function(src, signature):
-    start = src.index("\n" + signature + "(") + 1
+    # FIFO save/load also have forward declarations.
+    start = src.rindex("\n" + signature + "(") + 1
     return src[start:src.index("\n}", start) + 2]
 
 
@@ -49,8 +50,9 @@ struct VBVAINFOSCREEN {
     int i32OriginX,i32OriginY;
     unsigned u32ViewIndex,u32StartOffset,u32LineSize,u32Width,u32Height,u16BitsPerPixel,u16Flags;
 };
+struct PDMDISPLAYOUTPUTTARGETDESC { void *pvOutputBuffer; unsigned cbOutputBuffer; };
 struct VMSVGAOUTPUTTARGET {
-    struct { void *pvOutputBuffer; unsigned cbOutputBuffer; } desc;
+    PDMDISPLAYOUTPUTTARGETDESC desc;
     volatile uint64_t u64UpdateSequenceNumber;
 };
 struct VMSVGASCREENOBJECT {
@@ -59,12 +61,12 @@ struct VMSVGASCREENOBJECT {
     bool fModified, fDefined;
     VMSVGAOUTPUTTARGET *pScreenOutputTarget;
 };
-struct Backend { bool pfnChangeMode; };
+struct Backend { bool pfnChangeMode; void (*pfnFlush)(void*); };
 struct State { VMSVGASCREENOBJECT aScreens[2]; Backend *pFuncs3D; };
 using PVMSVGAR3STATE = State *;
 struct VGA {
     struct {
-        unsigned uWidth,uHeight,uBpp,uHostBpp,cbScanline,u32MaxWidth,u32MaxHeight,u32ActionFlags;
+        unsigned uScreenOffset,uWidth,uHeight,uBpp,uHostBpp,cbScanline,u32MaxWidth,u32MaxHeight,u32ActionFlags;
         bool fEnabled,f3DEnabled,fVMSVGA2dGBO,fGFBRegisters;
         struct { unsigned cx,cy,xRight,yHighWC,yLowWC; } viewport;
     } svga;
@@ -103,6 +105,70 @@ void vmsvga3dChangeMode(R3 *cc) { cc->pDrv->calls+='3'; }
 void vmsvga3dDestroyScreen(R3*,VMSVGASCREENOBJECT*) { assert(false); }
 void vmsvgaR3OutputTargets(VGA*,R3 *cc) { cc->pDrv->calls+='O'; }
 """
+
+BITMAP = r"""
+#define AssertRCReturn AssertLogRelRCReturn
+#define AssertReturn ASSERT_GUEST_RETURN
+#define AssertLogRelMsgReturn ASSERT_GUEST_LOGREL_MSG_RETURN
+#define ASSERT_GUEST_CONTINUE(x) if (!(x)) continue
+#define ASSERT_GUEST_BREAK(x) if (!(x)) break
+#define RT_SUCCESS(rc) ((rc)>=0)
+#define RT_MIN(a,b) ((a)<(b)?(a):(b))
+#define RTListInit(...)
+#define LogRel(...)
+enum { VGA_SAVEDSTATE_VERSION_VMSVGA_SCREENS=1, VGA_SAVEDSTATE_VERSION_VMSVGA_DX=2,
+       VERR_SSM_DATA_UNIT_FORMAT_CHANGED=-3, _64K=65536 };
+int g_aVMSVGASCREENOBJECTFields;
+uint8_t pixels[128];
+VMSVGAOUTPUTTARGET target{{pixels,sizeof(pixels)},0};
+int vmsvgaR3CreateScreenOutputTarget(VGA*,R3*,VMSVGASCREENOBJECT*,VMSVGAOUTPUTTARGET **out) {
+    memset(pixels,0,sizeof(pixels));
+    target.u64UpdateSequenceNumber=0;
+    *out=&target;
+    return 0;
+}
+// Only one screen is defined in these FIFO save/load cases.
+struct Stream {
+    VMSVGASCREENOBJECT saved;
+    uint32_t fields[2], put, get;
+    uint8_t bitmap[128];
+    bool failRead;
+};
+using PSSMHANDLE=Stream*;
+struct Helper {
+    int pfnSSMPutU32(Stream *s,uint32_t v){assert(s->put<2);s->fields[s->put++]=v;return 0;}
+    int pfnSSMGetU32(Stream *s,uint32_t *v){assert(s->get<s->put);*v=s->fields[s->get++];return 0;}
+    int pfnSSMPutStructEx(Stream *s,VMSVGASCREENOBJECT *obj,...) {
+        s->saved=*obj; s->saved.pScreenOutputTarget=nullptr; return 0;
+    }
+    int pfnSSMGetStructEx(Stream *s,VMSVGASCREENOBJECT *obj,...){*obj=s->saved;return 0;}
+    int pfnSSMPutMem(Stream *s,void *src,unsigned n) {
+        assert(n && n==sizeof(s->bitmap)); memcpy(s->bitmap,src,n); return 0;
+    }
+    int pfnSSMGetMem(Stream *s,void *dst,unsigned n) {
+        assert(n && n==sizeof(s->bitmap));
+        if(s->failRead) return -4;
+        memcpy(dst,s->bitmap,n); return 0;
+    }
+};
+using PCPDMDEVHLPR3=Helper*;
+struct SVGA3dBox {unsigned x,y,z,w,h,d;};
+struct SVGA3dSize {unsigned width,height,depth;};
+struct SVGA3dSurfaceImageId {unsigned sid;};
+struct VMSVGA3D_MAPPED_SURFACE {SVGA3dBox box;void *pvData;unsigned cbRowPitch;};
+struct Surface {unsigned cxBlock=1,cyBlock=1,cbBlock=4,format=0;} surface;
+using PVMSVGA3DSURFACE=Surface*;
+enum { VMSVGA3D_SURFACE_MAP_READ=1,VMSVGA3D_MAP_F_NONE=0,SVGA3D_R8G8B8A8_UNORM=2,
+       SVGA3D_R8G8B8A8_UNORM_SRGB=3 };
+int vmsvga3dSurfaceFromSid(void*,unsigned,Surface **out){*out=&surface;return 0;}
+uint8_t srcPixels[128];
+int mapResult;
+int vmsvga3dSurfaceMap(R3*,const SVGA3dSurfaceImageId*,SVGA3dBox *box,int,int,VMSVGA3D_MAPPED_SURFACE *out){
+    *out={*box,srcPixels,32};return mapResult;
+}
+void vmsvga3dSurfaceUnmap(...){}
+"""
+
 
 CASES = r"""
 int main() {
@@ -178,12 +244,44 @@ int main() {
     // Do not advertise a just-allocated GBO's blank pixels before BIND.
     s.offVRAM=VMSVGA_VRAM_OFFSET_SCREEN_TARGET;
     s.fModified=true; change("LR");
-    VMSVGAOUTPUTTARGET target{{vram,128},0};
     s.pScreenOutputTarget=&target;
     s.fModified=true; change("LR");
-    assert(restore(&v,&s,-1)<0 && !target.u64UpdateSequenceNumber);
-    assert(restore(&v,&s,0)==0 && target.u64UpdateSequenceNumber);
-    s.fModified=true; change("LRBPE");
+    Helper helpers;
+    Stream stream{};
+    auto save=[&](unsigned bytes) {
+        stream={};
+        assert(vmsvgaR3SaveExecFifo(&helpers,&v,&cc,&stream)==0);
+        assert(stream.put==2 && stream.fields[0]==1 && stream.fields[1]==bytes);
+    };
+    auto restore=[&](bool fail=false) {
+        stream.get=0;stream.failRead=fail;
+        return vmsvgaR3LoadExecFifo(&helpers,&v,&cc,&stream,VGA_SAVEDSTATE_VERSION_VMSVGA_DX,0);
+    };
+    save(0);assert(restore()==0 && !target.u64UpdateSequenceNumber);change("LR");
+    // Preserve the accelerated save format even with a zero sequence.
+    mode.f3DEnabled=true;save(128);mode.f3DEnabled=false;
+    auto draw=[&](SVGASignedRect *clip=nullptr){
+        out.calls.clear();
+        SVGASignedRect full{0,0,8,4};
+        return vmsvga3dScreenUpdate(&v,&cc,&s,full,{1},full,clip?1:0,clip);
+    };
+    mapResult=-1;assert(draw()<0 && out.calls.empty());mapResult=0;
+    SVGASignedRect empty{8,0,9,1};
+    assert(draw(&empty)==0 && out.calls.empty() && !target.u64UpdateSequenceNumber);
+    save(0);
+    // A deliberately black image still has content. Save by sequence, not pixel value.
+    assert(draw()==0 && out.calls=="BPE" && target.u64UpdateSequenceNumber==1);
+    save(128);
+    assert(restore(true)<0 && !target.u64UpdateSequenceNumber);
+    assert(restore()==0 && target.u64UpdateSequenceNumber==1);change("LRBPE");
+    target.u64UpdateSequenceNumber=UINT64_MAX;
+    srcPixels[4]=0x11;srcPixels[6]=0x77;
+    surface.format=SVGA3D_R8G8B8A8_UNORM;
+    SVGASignedRect partial{1,0,2,1};
+    assert(draw(&partial)==0 && target.u64UpdateSequenceNumber==1);
+    assert(pixels[4]==0x77 && pixels[6]==0x11);
+    save(128);assert(restore()==0 && pixels[4]==0x77 && pixels[6]==0x11);
+    change("LRBPE");
     assert(!out.vram && out.screen==0 && out.update.w==8 && out.update.h==4);
     target.desc.cbOutputBuffer=127; s.fModified=true; change("LR");
     mode.fEnabled=false; s.offVRAM=0; s.fModified=true; change("LR");
@@ -195,9 +293,9 @@ int main() {
 def main():
     svga = (ROOT / "DevVGA-SVGA.cpp").read_text(encoding="utf-8")
     cmd = (ROOT / "DevVGA-SVGA-cmd.cpp").read_text(encoding="utf-8")
-    start = svga.index("rc = pHlp->pfnSSMGetMem(pSSM, pScreen->pScreenOutputTarget->desc.pvOutputBuffer")
-    restore = svga[svga.index("AssertLogRelRCReturn", start):svga.index("\n                    }", start)]
-    code = "\n".join((STUBS,
+    display = (ROOT / "DevVGA-SVGA3d.cpp").read_text(encoding="utf-8")
+    code = "\n".join((STUBS, BITMAP,
+        function(cmd, "void vmsvgaR3ClipBox"),
         function(cmd, "void vmsvgaR3ClipRect"),
         function(cmd, "VMSVGASCREENOBJECT *vmsvgaR3GetScreenObject"),
         function(svga, "int vmsvgaR3UpdateScreen"),
@@ -206,8 +304,9 @@ def main():
         function(svga, "static void vmsvgaR3VBVAResize"),
         function(svga, "int vmsvgaR3ChangeMode"),
         function(svga, "static void vmsvgaR3FifoPendingActions"),
-        "int restore(VGA *pThis, VMSVGASCREENOBJECT *pScreen, int rc) {",
-        restore, "return rc;}", CASES))
+        function(display, "static int vmsvga3dScreenUpdate"),
+        function(svga, "static int vmsvgaR3SaveExecFifo"),
+        function(svga, "static int vmsvgaR3LoadExecFifo"), CASES))
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         (work / "probe.cpp").write_text(code, encoding="utf-8")

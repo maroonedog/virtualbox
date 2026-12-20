@@ -31,6 +31,7 @@ def check_display(run, support):
         svga = read("DevVGA-SVGA.cpp", old)
         display = read("DevVGA-SVGA3d.cpp", old)
         return (support + extract(svga, "vmsvgaR3GetCaps") + extract(svga, "vmsvgaR3PowerOnDevice")
+                + ("" if old else "#define TEST_ASYNC_READBACK\n")
                 + DISPLAY + extract(display, "vmsvga3dScreenUpdateFromScreenTarget")
                 + extract(display, "vmsvga3dScreenUpdateFromSurface") + CASES)
 
@@ -87,6 +88,16 @@ void check(State *state, bool accelerated) {
     for (auto r : {SVGA3dRect{0,0,800,600}, {0,0,1024,768}, {0,0,1439,814}, {17,9,77,31}}) {
         SVGASignedRect dst{r.x, r.y, r.x + r.w, r.y + r.h};
         for (bool target : {true, false}) {
+#ifdef TEST_ASYNC_READBACK
+            // Only the new backend defers notification until the GPU copy completes.
+            if (accelerated) {
+                status = VINF_CALLBACK_RETURN;
+                notified = software = 0;
+                int result = target ? vmsvga3dScreenUpdateFromScreenTarget(state, &vm, &screen, r, 1)
+                                    : vmsvga3dScreenUpdateFromSurface(state, &vm, &screen, dst, 1, dst, 0, nullptr);
+                assert(result == VINF_SUCCESS && !notified && !software);
+            }
+#endif
             for (int rc : {0, -1}) {
                 status = rc;
                 notified = software = 0;

@@ -425,7 +425,7 @@ static SSMFIELD const g_aVGAStateSVGAFields[] =
 static void vmsvgaR3SetTraces(PPDMDEVINS pDevIns, PVGASTATE pThis, bool fTraces);
 static int vmsvgaR3LoadExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATE pThis, PVGASTATECC pThisCC, PSSMHANDLE pSSM,
                                 uint32_t uVersion, uint32_t uPass);
-static int vmsvgaR3SaveExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATECC pThisCC, PSSMHANDLE pSSM);
+static int vmsvgaR3SaveExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATE pThis, PVGASTATECC pThisCC, PSSMHANDLE pSSM);
 static PVMSVGACMDBUF vmsvgaR3CmdBufAlloc(PVMSVGACMDBUFCTX pCmdBufCtx, VMSVGACMDBUFTYPE enmCBType);
 static void vmsvgaR3CmdBufSubmitHostCommand(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, PVMSVGACMDBUF pCmdBuf);
 static void vmsvgaR3CmdBufSubmit(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC, RTGCPHYS GCPhysCB, SVGACBContext CBCtx);
@@ -4844,6 +4844,7 @@ static int vmsvgaR3CreateOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC,
 {
     /* Always on FIFO thread. */
     Assert(RTThreadSelf() == pThisCC->svga.pFIFOIOThread->Thread);
+    *ppOutputTarget = NULL;
 
     AssertReturn(   pParms->cWidth <= pThis->svga.u32MaxWidth
                  && pParms->cHeight <= pThis->svga.u32MaxHeight, VERR_INVALID_PARAMETER);
@@ -4873,10 +4874,8 @@ static int vmsvgaR3CreateOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC,
     AssertReturn(cbOutputBuffer > 0 && cbOutputBuffer <= UINT32_MAX, VERR_NOT_SUPPORTED);
 
     VMSVGAOUTPUTTARGET *pOutputTarget = (VMSVGAOUTPUTTARGET *)RTMemAllocZ(sizeof(VMSVGAOUTPUTTARGET));
-    AssertReturn(pOutputTarget, VERR_NO_MEMORY);
-
-    /* The caller will do a cleanup on failure. */
-    *ppOutputTarget = pOutputTarget;
+    if (!pOutputTarget)
+        return VERR_NO_MEMORY;
 
     pOutputTarget->coreOutputTarget.Key          = pParms->u64OutputTargetToken;
     //pOutputTarget->cCombinedRefs                = 0;
@@ -4899,7 +4898,11 @@ static int vmsvgaR3CreateOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC,
     if (pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET || fExternal)
     {
         pOutputTarget->desc.pvOutputBuffer       = RTMemAllocZ(pOutputTarget->desc.cbOutputBuffer);
-        AssertReturn(pOutputTarget->desc.pvOutputBuffer, VERR_NO_MEMORY);
+        if (!pOutputTarget->desc.pvOutputBuffer)
+        {
+            RTMemFree(pOutputTarget);
+            return VERR_NO_MEMORY;
+        }
         pOutputTarget->fAllocatedBuffer          = true;
     }
     else
@@ -4923,6 +4926,8 @@ static int vmsvgaR3CreateOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC,
 
         if (RT_SUCCESS(rc))
         {
+            /* Only registered targets can be passed to the caller's map-removing destructor. */
+            *ppOutputTarget = pOutputTarget;
             /* Create corresponding output target in the 3D backend if 3D is enabled. */
 #ifdef VBOX_WITH_VMSVGA3D
             if (pThis->svga.f3DEnabled)
@@ -4937,6 +4942,12 @@ static int vmsvgaR3CreateOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC,
         }
     }
 
+    if (!*ppOutputTarget)
+    {
+        if (pOutputTarget->fAllocatedBuffer)
+            RTMemFree(pOutputTarget->desc.pvOutputBuffer);
+        RTMemFree(pOutputTarget);
+    }
     return rc;
 }
 
@@ -4984,6 +4995,34 @@ int vmsvgaR3CreateScreenOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC,
     vmsvgaR3DestroyOutputTarget(pThisCC, pOutputTarget);
     return rc;
 }
+
+
+#ifdef VBOX_WITH_VMSVGA3D
+/** FIFO only. Recover a failed DEFINE without waiting for the guest to redefine the screen. */
+void vmsvgaR3RecoverScreenOutputTarget(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen)
+{
+    PVGASTATE pThis = PDMDEVINS_2_DATA(pThisCC->pDevIns, PVGASTATE);
+    if (   !pThis->svga.f3DEnabled || pThis->svga.fGFBRegisters
+        || !pScreen->fDefined || !pScreen->cWidth || !pScreen->cHeight
+        || (pScreen->fuScreen & (SVGA_SCREEN_DEACTIVATE | SVGA_SCREEN_BLANKING)))
+        return;
+
+    if (pScreen->pScreenOutputTarget)
+    {
+        if (!pScreen->pScreenOutputTarget->pHwOutputTarget)
+            vmsvga3dCreateOutputTarget(pThis, pThisCC, pScreen->pScreenOutputTarget);
+        return;
+    }
+
+    int const rc = vmsvgaR3CreateScreenOutputTarget(pThis, pThisCC, pScreen, &pScreen->pScreenOutputTarget);
+    if (RT_SUCCESS(rc))
+    {
+        /* The original resize had no buffer. Let Main acquire the new token. */
+        pScreen->fModified = true;
+        vmsvgaR3VBVAResize(pThis, pThisCC, true /* fModeChange */);
+    }
+}
+#endif
 
 
 static int vmsvgaR3CreateExternalOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC,
@@ -5415,7 +5454,7 @@ static void vmsvgaR3FifoHandleExtCmd(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGAST
             Log(("vmsvgaR3FifoLoop: VMSVGA_FIFO_EXTCMD_SAVESTATE.\n"));
             PVMSVGA_STATE_SAVE pSaveState = (PVMSVGA_STATE_SAVE)pThisCC->svga.pvFIFOExtCmdParam;
             AssertLogRelMsgBreak(RT_VALID_PTR(pSaveState), ("pSaveState=%p\n", pSaveState));
-            pSaveState->rc = vmsvgaR3SaveExecFifo(pDevIns->pHlpR3, pThisCC, pSaveState->pSSM);
+            pSaveState->rc = vmsvgaR3SaveExecFifo(pDevIns->pHlpR3, pThis, pThisCC, pSaveState->pSSM);
 # ifdef VBOX_WITH_VMSVGA3D
             if (RT_SUCCESS(pSaveState->rc) && (pThis->svga.f3DEnabled || pThis->svga.fVMSVGA2dGBO))
             {
@@ -7733,7 +7772,7 @@ static int vmsvgaR3SaveGbo(PPDMDEVINS pDevIns, PSSMHANDLE pSSM, VMSVGAGBO *pGbo)
 /**
  * Portion of SVGA state which must be saved in the FIFO thread.
  */
-static int vmsvgaR3SaveExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATECC pThisCC, PSSMHANDLE pSSM)
+static int vmsvgaR3SaveExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATE pThis, PVGASTATECC pThisCC, PSSMHANDLE pSSM)
 {
     PVMSVGAR3STATE  pSVGAState = pThisCC->svga.pSvgaR3State;
     int             rc;
@@ -7763,7 +7802,13 @@ static int vmsvgaR3SaveExecFifo(PCPDMDEVHLPR3 pHlp, PVGASTATECC pThisCC, PSSMHAN
          * VGA_SAVEDSTATE_VERSION_VMSVGA_DX
          */
         PDMDISPLAYOUTPUTTARGETDESC const *pDesc = NULL;
-        if (pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET && pScreen->pScreenOutputTarget)
+        /* DEFINE allocates a zero-filled 2D GBO before BIND supplies pixels.
+           Use the existing zero bitmap length for that state. A real black
+           frame has a non-zero sequence number and must survive restoration. */
+        if (   pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET
+            && pScreen->pScreenOutputTarget
+            && (   pThis->svga.f3DEnabled || !pThis->svga.fVMSVGA2dGBO
+                || ASMAtomicReadU64(&pScreen->pScreenOutputTarget->u64UpdateSequenceNumber)))
             pDesc = &pScreen->pScreenOutputTarget->desc;
         rc = pHlp->pfnSSMPutU32(pSSM, pDesc ? pDesc->cbOutputBuffer : 0);
         AssertLogRelRCReturn(rc, rc);
