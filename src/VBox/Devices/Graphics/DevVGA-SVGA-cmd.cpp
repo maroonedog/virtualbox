@@ -2307,7 +2307,8 @@ static int vmsvgaR3TransferSurfaceLevel(PVGASTATECC pThisCC,
                                         PVMSVGAMOB pMob,
                                         SVGA3dSurfaceImageId const *pImage,
                                         SVGA3dBox const *pBox,
-                                        SVGA3dTransferType enmTransfer)
+                                        SVGA3dTransferType enmTransfer,
+                                        uint32_t *pfChain = NULL)
 {
     if (vmsvga3dIsMultisampleSurface(pThisCC, pImage->sid))
     {
@@ -2331,9 +2332,13 @@ static int vmsvgaR3TransferSurfaceLevel(PVGASTATECC pThisCC,
         AssertFailedReturn(VERR_INVALID_PARAMETER);
 
     VMSVGA3D_MAPPED_SURFACE map;
-    int rc = vmsvga3dSurfaceMap(pThisCC, pImage, pBox, enmMapType, VMSVGA3D_MAP_F_NONE, &map);
+    uint32_t const fMap = pfChain ? *pfChain : VMSVGA3D_MAP_F_NONE;
+    int rc = vmsvga3dSurfaceMap(pThisCC, pImage, pBox, enmMapType, fMap, &map);
     if (RT_SUCCESS(rc))
     {
+        /* A backend falling back at level zero must not skip later copies. */
+        if (pfChain)
+            *pfChain &= map.fMapFlags;
         /* Copy mapped surface <-> MOB. */
         VMSGA3D_BOX_DIMENSIONS dims;
         rc = vmsvga3dGetBoxDimensions(pThisCC, pImage, pBox, &dims);
@@ -2512,6 +2517,11 @@ static void vmsvga3dCmdReadbackGBSurface(PVGASTATECC pThisCC, SVGA3dCmdReadbackG
         if (pMob)
         {
             uint32 const arraySize = vmsvga3dGetArrayElements(pThisCC, pCmd->sid);
+            uint32_t fChain = VMSVGA3D_MAP_F_NONE;
+#ifdef VBOX_WITH_DXMT
+            if (arraySize == 1 && entrySurface.numMipLevels > 1)
+                fChain = VMSVGA3D_MAP_F_READ_CHAIN;
+#endif
             for (uint32_t iArray = 0; iArray < arraySize; ++iArray)
             {
                 for (uint32_t iMipmap = 0; iMipmap < entrySurface.numMipLevels; ++iMipmap)
@@ -2521,7 +2531,7 @@ static void vmsvga3dCmdReadbackGBSurface(PVGASTATECC pThisCC, SVGA3dCmdReadbackG
                     image.face = iArray;
                     image.mipmap = iMipmap;
 
-                    rc = vmsvgaR3TransferSurfaceLevel(pThisCC, pMob, &image, /* all pBox = */ NULL, SVGA3D_READ_HOST_VRAM);
+                    rc = vmsvgaR3TransferSurfaceLevel(pThisCC, pMob, &image, NULL, SVGA3D_READ_HOST_VRAM, &fChain);
                     AssertRCBreak(rc);
                 }
             }

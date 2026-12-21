@@ -50,6 +50,7 @@ HEADERS = r"""
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <functional>
 # if defined(__aarch64__)
 #  include <arm_neon.h>
 # elif defined(__SSE2__) || defined(_M_X64)
@@ -73,6 +74,7 @@ enum ViewType { UIVisualStateType_Scale, UIVisualStateType_Normal,
 struct View {
     QImage *dst;
     ViewType type;
+    bool unscaled = false;
     int contentsX() const { return 0; }
     int contentsY() const { return 0; }
     ViewType visualStateType() const { return type; }
@@ -98,13 +100,14 @@ struct UIFrameBufferPrivate {
     std::atomic<uint64_t> m_uImageGeneration{1};
     std::mutex m_notifyMutex;
     UIMacScaleDamage m_scaleDamage;
+    uint64_t m_cFractionalPatches = 0, m_cNormalizedPixels = 0;
     uint64_t m_cSmoothDoubles = 0, m_cPatchedScales = 0, m_cOpaqueDoubles = 0, m_cOpaqueCopies = 0;
     QImage m_scaledFrame;
     uint64_t m_uScaledGeneration = 0, m_nsScaling = 0, m_cScales = 0, m_cScaleHits = 0;
     Qt::TransformationMode m_scaledMode = Qt::FastTransformation;
     QSize scaledSize() const { return size; }
     double devicePixelRatio() const { return m_pMachineView->dst->devicePixelRatio(); }
-    bool useUnscaledHiDPIOutput() const { return false; }
+    bool useUnscaledHiDPIOutput() const { return m_pMachineView->unscaled; }
     double scaleFactor() const { return 1.0; }
     ScalingOptimizationType scalingOptimizationType() const { return policy; }
     int smallestDenominator() const { return -1; }
@@ -118,7 +121,61 @@ struct UIFrameBufferPrivate {
 };
 """
 
+def runtime_function(filename, marker):
+    code = (ROOT / UI.parent / filename).read_text(encoding="utf-8")
+    start = code.index(marker)
+    return code[start:code.index("\n}", start) + 2]
+
+
 CASES = r"""
+namespace notify {
+struct Frame {
+    QSize src, scaled;
+    bool unscaled;
+    double dpr;
+    double scaleFactor() const {return 1.;}
+    QSize scaledSize() const {return scaled;}
+    double devicePixelRatio() const {return dpr;}
+    bool useUnscaledHiDPIOutput() const {return unscaled;}
+    int width() const {return src.width();}
+    int height() const {return src.height();}
+    ScalingOptimizationType scalingOptimizationType() const {return Auto;}
+};
+struct UIMachineView {
+    Frame fb;
+    QRect bounds, event;
+    Frame *frameBuffer(){return &fb;}
+    int contentsX() const {return 0;}
+    int contentsY() const {return 0;}
+    ViewType visualStateType() const {return UIVisualStateType_Scale;}
+    UIMachineView *viewport(){return this;}
+    QRect rect() const {return bounds;}
+    void update(QRect r){event=r;}
+    void sltHandleNotifyUpdate(int,int,int,int);
+};
+""" + runtime_function("UIMachineView.cpp", "void UIMachineView::sltHandleNotifyUpdate(") + r"""
+struct QTimer {
+    static inline std::function<void()> pending;
+    static inline int calls=0;
+    template<class T> static void singleShot(int ms,Qt::TimerType,T*,std::function<void()> cb) {
+        if (ms!=100) std::abort();
+        ++calls; pending=cb;
+    }
+};
+struct UIMachineLogic {
+    UIMachineView *view;
+    bool m_fDockScheduled=false, m_fIsDockIconEnabled=true, m_pDockIconPreview=true;
+    int m_cDockRequests=0, draws=0;
+    bool isMachineWindowsCreated() const {return true;}
+    UIMachineView *dockPreviewView(){return view;}
+    bool isRunning() const {return true;}
+    UIMachineLogic *uimachine(){return this;}
+    void updateDockIcon(){++draws;}
+    void requestDockPreview(UIMachineView*);
+};
+""" + runtime_function("UIMachineLogic.cpp", "void UIMachineLogic::requestDockPreview(") + r"""
+}
+
 static constexpr QRgb sentinel = 0xfffb00fd;
 template<class Frame>
 QImage draw(const QImage &src, QSize size, int dpr, bool partial, ViewType mode,
@@ -147,6 +204,60 @@ QImage draw(const QImage &src, QSize size, int dpr, bool partial, ViewType mode,
 /* Time whole paint events on the same Qt raster backend. Timing is
  * diagnostic, not a pass/fail criterion on shared CI machines. */
 #ifdef VBOX_PAINT_BENCHMARK
+/* Exercise the production notification projection, including a window
+ * just one logical pixel wider than the guest and sparse cursor damage. */
+static int benchDamage(bool sparse)
+{
+    QSize size(1280,720), window(sparse?1280:1281,720);
+    QImage src(size,QImage::Format_RGB32), a(window*2,QImage::Format_ARGB32_Premultiplied), b(a.size(),a.format());
+    std::mt19937 rng(3412);
+    for(int y=0;y<size.height();++y) for(int x=0;x<size.width();++x)
+        reinterpret_cast<QRgb*>(src.scanLine(y))[x]=rng();
+    a.setDevicePixelRatio(2); b.setDevicePixelRatio(2);
+    View va{&a,UIVisualStateType_Scale},vb{&b,UIVisualStateType_Scale};
+    const auto policy=sparse?ScalingOptimizationType_Performance:Auto;
+    before::UIFrameBufferPrivate oldFrame{&va,src,window,policy};
+    after::UIFrameBufferPrivate newFrame{&vb,src,window,policy};
+    notify::UIMachineView view{{size,window,false,2},QRect(QPoint(),window),{}};
+    QPaintEvent full(view.bounds);
+    oldFrame.paintDefault(&full); newFrame.paintDefault(&full);
+    uint64_t pixels=newFrame.m_cNormalizedPixels;
+    std::vector<double> samples[2];
+    for(int i=0;i<68;++i) {
+        const QRect r((i*23)%1024,(i*13)%528,256,192);
+        QRegion region;
+        if(sparse)
+            region=QRegion(0,0,32,32)+QRect(1248,688,32,32);
+        else {
+            auto update=[&](auto &f){
+                for(int y=r.top();y<=r.bottom();++y)
+                    for(int x=r.left();x<=r.right();++x)
+                        reinterpret_cast<QRgb*>(f.m_image.scanLine(y))[x]^=0x71c4a7f5U;
+                f.m_scaleDamage.add(r.x(),r.y(),r.width(),r.height());
+                ++f.m_uImageGeneration;
+            };
+            update(oldFrame); update(newFrame);
+            view.sltHandleNotifyUpdate(r.x(),r.y(),r.width(),r.height());
+            region=view.event;
+        }
+        QPaintEvent ev(region);
+        for(int j=0;j<2;++j) {
+            int k=(i+j)%2;
+            auto start=std::chrono::steady_clock::now();
+            if(k) newFrame.paintDefault(&ev); else oldFrame.paintDefault(&ev);
+            double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            if(i>=7)samples[k].push_back(ms);
+        }
+        if(a!=b || oldFrame.m_scaledFrame!=newFrame.m_scaledFrame) return 27;
+    }
+    if(sparse && newFrame.m_cNormalizedPixels-pixels!=68*2048) return 28;
+    if(!sparse && newFrame.m_cFractionalPatches!=68) return 29;
+    for(auto &v:samples)std::sort(v.begin(),v.end());
+    std::printf("%s median %.3f -> %.3f ms, p90 %.3f -> %.3f ms\n",sparse?"Fast 2x disjoint":"Smooth 2562x1440 patch",
+                samples[0][30],samples[1][30],samples[0][54],samples[1][54]);
+    return 0;
+}
+
 static int benchmark(int width, int height, bool smooth, bool partial, int dpr)
 {
     QImage src(width,height,QImage::Format_RGB32);
@@ -203,7 +314,72 @@ static int benchmark(int width, int height, bool smooth, bool partial, int dpr)
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
+    {
+        notify::UIMachineView a{}, b{};
+        notify::UIMachineLogic logic{&a};
+        for(int i=0;i<60;++i) {
+            logic.requestDockPreview(&b);
+            logic.requestDockPreview(&a);
+            if(i%6==5) notify::QTimer::pending();
+        }
+        if(logic.m_cDockRequests!=60 || notify::QTimer::calls!=10 || logic.draws!=10) return 22;
+        logic.requestDockPreview(&a);
+        logic.m_fIsDockIconEnabled=false;
+        notify::QTimer::pending();
+        if(logic.draws!=10 || logic.m_fDockScheduled) return 23;
+        std::puts("Dock: 60 paints -> 10 callbacks (simulated 100 ms ticks), disable OK");
+    }
+    {
+        std::mt19937 rng(8733);
+        QSize srcSize(320,180);
+        for (QSize target : {QSize(320,180),QSize(321,181),QSize(400,225),QSize(477,281),QSize(639,359),
+                             QSize(640,360),QSize(642,360),QSize(896,923),QSize(1439,814)}) {
+            for (int mode : {0,1,2}) {
+                const bool unscaled=mode==2;
+                const int dpr=mode?2:1;
+                if (target==srcSize || target.width()%dpr || target.height()%dpr) continue;
+                const QSize logical=target/dpr;
+                QImage src(srcSize,QImage::Format_RGB32), dst(target,QImage::Format_ARGB32_Premultiplied);
+                for(int y=0;y<src.height();++y) for(int x=0;x<src.width();++x)
+                    reinterpret_cast<QRgb *>(src.scanLine(y))[x]=rng();
+                dst.setDevicePixelRatio(dpr);
+                const QSize scaled=unscaled?target:(logical==srcSize?QSize():logical);
+                View v{&dst,UIVisualStateType_Scale,unscaled};
+                after::UIFrameBufferPrivate fb{&v,src,scaled,Auto};
+                notify::UIMachineView view{{srcSize,scaled,unscaled,double(dpr)},QRect(QPoint(),logical),{}};
+                QPaintEvent full(view.bounds);
+                fb.paintDefault(&full);
+                for(int i=0;i<40;i++){
+                    QRect r(int(rng()%320),int(rng()%180),1+int(rng()%25),1+int(rng()%24));
+                    if(i==0) r=QRect(70,88,1,1);
+                    if(i==1) r=QRect(319,179,1,1);
+                    if(i==2) r=QRect(0,0,1,1);
+                    r &= src.rect();
+                    for(int y=r.top();y<=r.bottom();++y) for(int x=r.left();x<=r.right();++x)
+                        reinterpret_cast<QRgb *>(fb.m_image.scanLine(y))[x]=rng();
+                    fb.m_scaleDamage.add(r.x(),r.y(),r.width(),r.height());
+                    ++fb.m_uImageGeneration;
+                    view.sltHandleNotifyUpdate(r.x(),r.y(),r.width(),r.height());
+                    QPaintEvent patch(view.event);
+                    fb.paintDefault(&patch);
+                    auto expected=fb.m_image.scaled(target,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+                    if (fb.m_scaledFrame!=expected || (fb.m_cFractionalPatches+fb.m_cPatchedScales)!=uint64_t(i+1)) {
+                        std::printf("bad patch %dx%d dpr%d i=%d count=%llu\n",target.width(),target.height(),dpr,i,
+                                    (unsigned long long)fb.m_cFractionalPatches);return 24;
+                    }
+                    for(int y=0;y<target.height();++y) for(int x=0;x<target.width();++x)
+                        if(dst.pixel(x,y)!=(expected.pixel(x,y)|0xff000000u)) {
+                            std::printf("stale display %dx%d dpr%d i=%d at %d,%d\n",target.width(),target.height(),dpr,i,x,y);
+                            return 25;
+                        }
+                }
+            }
+        }
+        std::puts("Fractional scaling and notify-to-display comparison passed");
+    }
 #ifdef VBOX_PAINT_BENCHMARK
+    for(bool sparse : {false,true})
+        if(int rc=benchDamage(sparse)) return rc;
     for (QSize size : {QSize(1280,720), QSize(1920,1080)})
         if (int rc=benchmark(size.width(),size.height(),false,false,1))
             return rc;
@@ -315,6 +491,20 @@ int main(int argc, char **argv)
             QRgb const expected=region.contains(QPoint(x,y)) ? fb.m_image.pixel(x/2,y/2)|0xff000000u : sentinel;
             if(dst.pixel(x,y)!=expected) return 8;
         }
+        fb.policy=Auto;
+        fb.paintDefault(&event);
+        const QRegion corners=QRegion(0,0,8,8)+QRect(1274,710,8,8);
+        QPaintEvent disjoint(corners);
+        auto processed=fb.m_cNormalizedPixels;
+        const auto patches=fb.m_cPatchedScales;
+        for(QPoint p : {QPoint(0,0),QPoint(640,358)}) {
+            fb.m_image.setPixel(p,0xffabcdef);
+            fb.m_scaleDamage.add(p.x(),p.y(),1,1);
+            ++fb.m_uImageGeneration;
+        }
+        fb.paintDefault(&disjoint);
+        if(fb.m_cPatchedScales!=patches+1 || fb.m_cNormalizedPixels-processed!=128
+           || fb.m_scaledFrame!=fb.m_image.scaled(dst.size(),Qt::IgnoreAspectRatio,Qt::SmoothTransformation)) return 30;
         std::puts("60 smooth 2x patches, full invalidation and clipped opaque 2x paint passed");
     }
     int cases = 0, differences = 0, blank = 0, incomplete = 0, alphaLoss = 0;
@@ -378,12 +568,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('qt', type=Path, help='Homebrew qtbase prefix')
     parser.add_argument('--benchmark', action='store_true',
-                        help='Compare timings with the local pre-change paint implementation (acb479a).')
+                        help='Compare timings with the local pre-change paint implementation (7eed775).')
     args = parser.parse_args()
     frameworks = args.qt / 'lib'
     baseline = BASE
     if args.benchmark:
-        baseline = 'acb479ae130d54b165ad66d5d73f8d564c18fae2'
+        baseline = '7eed775785c7b2c42634c78806f7d33f40a19399'
         old = subprocess.check_output(['git', 'show', f'{baseline}:{UI.as_posix()}'], cwd=ROOT, encoding='utf-8')
     else:
         old = reference(UI)

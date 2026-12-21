@@ -326,6 +326,8 @@ struct SVGASignedRect { int left,top,right,bottom; };
 struct VMSVGAHWSCREEN {
     DXVramClips vramClips{};
     bool fReadingBack=false,fReadbackDeviceLost=false,fOverflow=false,fPrimaryCopied=false;
+    bool fScreenEventReady=false;
+    uint64_t cMapRetries=0,nsOutputCopies=0;
     uint64_t cScreenCopies=0,nsScreenCopies=0,nsSlowestCopy=0;
     uint64_t nsReadbackStarted=0,nsReadbackRetry=0,u64ReadbackFence=1;
     unsigned cUpdates=1,idxLastUpdate=0,cReadbackFailures=0,cHwScreenWidth=10,cHwScreenHeight=10;
@@ -463,8 +465,13 @@ int main(){
     hw={}; primary.next=&secondary; secondary.result=VINF_TRY_AGAIN;
     submit();pump();
     assert(notifications==1 && primary.u64UpdateSequenceNumber==2);
-    primary.result=VINF_CALLBACK_RETURN; secondary.result=0;
+    primary.result=VINF_CALLBACK_RETURN;
+    const int readyQueries=ctx.queries;
+    for(int i=0;i<16;++i) pump();
+    assert(ctx.queries==readyQueries && hw.cMapRetries==17 && notifications==1);
+    secondary.result=0;
     pump();
+    assert(ctx.queries==readyQueries);
     assert(notifications==2 && primary.u64UpdateSequenceNumber==2 && secondary.u64UpdateSequenceNumber==1);
     // Loss in flight or during backoff latches until the screen is recreated.
     for(bool delayed : {false,true}){

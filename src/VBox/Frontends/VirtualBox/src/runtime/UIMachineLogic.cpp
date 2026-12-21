@@ -115,6 +115,9 @@
 
 /* Other VBox includes: */
 #include <iprt/path.h>
+#ifdef VBOX_WS_MAC
+# include <iprt/time.h>
+#endif
 
 /* VirtualBox interface declarations: */
 #include <VBox/com/VirtualBox.h>
@@ -331,19 +334,38 @@ void UIMachineLogic::openNetworkSettingsDialogTheModalWay()
 }
 
 #ifdef VBOX_WS_MAC
+/* Coalesce live previews across all views, off the synchronous paint path.
+ * The context cancels the callback on destruction. Look up the current
+ * monitor again at delivery, never capture a view or a framebuffer. */
+void UIMachineLogic::requestDockPreview(UIMachineView *pView)
+{
+    if (!isMachineWindowsCreated() || pView != dockPreviewView())
+        return;
+    ++m_cDockRequests;
+    if (m_fDockScheduled)
+        return;
+    m_fDockScheduled = true;
+    QTimer::singleShot(100, Qt::PreciseTimer, this, [this]() {
+        m_fDockScheduled = false;
+        if (isMachineWindowsCreated() && m_fIsDockIconEnabled && m_pDockIconPreview && uimachine()->isRunning())
+            updateDockIcon();
+    });
+}
+
 void UIMachineLogic::updateDockIcon()
 {
     if (!isMachineWindowsCreated())
         return;
 
-    if (   m_fIsDockIconEnabled
-        && m_pDockIconPreview)
-        if(UIMachineView *pView = machineWindows().at(m_DockIconPreviewMonitor)->machineView())
-            if (CGImageRef image = pView->vmContentImage())
-            {
-                m_pDockIconPreview->updateDockPreview(image);
-                CGImageRelease(image);
-            }
+    const uint64_t nsStart = RTTimeNanoTS();
+    if (UIMachineView *pView = dockPreviewView())
+        if (CGImageRef image = pView->vmContentImage())
+        {
+            m_pDockIconPreview->updateDockPreview(image);
+            CGImageRelease(image);
+            ++m_cDockRefreshes;
+            m_nsDockRefreshes += RTTimeNanoTS() - nsStart;
+        }
 }
 
 void UIMachineLogic::updateDockIconSize(int screenId, int width, int height)
@@ -360,7 +382,8 @@ void UIMachineLogic::updateDockIconSize(int screenId, int width, int height)
 UIMachineView* UIMachineLogic::dockPreviewView() const
 {
     if (   m_fIsDockIconEnabled
-        && m_pDockIconPreview)
+        && m_pDockIconPreview && isMachineWindowsCreated()
+        && m_DockIconPreviewMonitor >= 0 && m_DockIconPreviewMonitor < machineWindows().size())
         return machineWindows().at(m_DockIconPreviewMonitor)->machineView();
     return 0;
 }
@@ -798,6 +821,10 @@ UIMachineLogic::UIMachineLogic(UIMachine *pMachine)
 
 UIMachineLogic::~UIMachineLogic()
 {
+#ifdef VBOX_WS_MAC
+    LogRel(("GUI: dock paintRequests=%RU64 refreshes=%RU64 totalRefreshNs=%RU64\n",
+            m_cDockRequests, m_cDockRefreshes, m_nsDockRefreshes));
+#endif
 #if defined(VBOX_WS_NIX)
     qDeleteAll(m_methods.begin(), m_methods.end());
     m_methods.clear();

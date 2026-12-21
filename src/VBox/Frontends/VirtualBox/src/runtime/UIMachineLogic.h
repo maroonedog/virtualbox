@@ -112,6 +112,7 @@ public:
 
 #ifdef VBOX_WS_MAC
     void updateDockIcon();
+    void requestDockPreview(UIMachineView *pView);
     void updateDockIconSize(int screenId, int width, int height);
     UIMachineView* dockPreviewView() const;
     virtual void updateDock();
@@ -402,6 +403,10 @@ private:
     bool m_fIsWindowsCreated : 1;
 
 #ifdef VBOX_WS_MAC
+    bool m_fDockScheduled = false;
+    uint64_t m_cDockRequests = 0;
+    uint64_t m_cDockRefreshes = 0;
+    uint64_t m_nsDockRefreshes = 0;
     bool m_fIsDockIconEnabled;
     UIDockIconPreview *m_pDockIconPreview;
     QActionGroup *m_pDockPreviewSelectMonitorGroup;

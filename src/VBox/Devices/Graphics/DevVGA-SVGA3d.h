@@ -90,6 +90,8 @@ typedef enum VMSVGA3D_SURFACE_MAP
 #define VMSVGA3D_MAP_F_STAGING_INTERMEDIATE   0x00000002
 #define VMSVGA3D_MAP_F_EXACT_REGION           0x00000004
 #define VMSVGA3D_MAP_F_ENSURE_RESOURCE        0x00000008
+/** Ordered whole-surface read, only within one READBACK_GB_SURFACE command. */
+#define VMSVGA3D_MAP_F_READ_CHAIN             0x00000010
 
 typedef struct VMSVGA3D_MAPPED_SURFACE
 {

@@ -106,6 +106,11 @@ typedef struct DXDEVICE
 #ifdef VBOX_WITH_DXMT
     bool                        fSubmitQueries;
     uint64_t                    nsQueryBatch;
+    uint64_t                    cReadChains;
+    uint64_t                    cReadMaps;
+    uint64_t                    cBoxReads;
+    uint64_t                    nsReadMaps;
+    uint64_t                    nsMaxReadMap;
 #endif
 } DXDEVICE;
 
@@ -252,9 +257,24 @@ struct DXVramClips
         uint32_t cRects;
         bool fMasked;
         uint8_t *pbMask;
+        SVGASignedRect maskBounds;
+
+        void includeBounds(SVGASignedRect const &r)
+        {
+            if (!maskBounds.right)
+                maskBounds = r;
+            else
+            {
+                maskBounds.left   = RT_MIN(maskBounds.left, r.left);
+                maskBounds.top    = RT_MIN(maskBounds.top, r.top);
+                maskBounds.right  = RT_MAX(maskBounds.right, r.right);
+                maskBounds.bottom = RT_MAX(maskBounds.bottom, r.bottom);
+            }
+        }
 
         void mark(SVGASignedRect const &r, size_t cbRow)
         {
+            includeBounds(r);
             for (int32_t y = r.top; y < r.bottom; ++y)
             {
                 uint8_t *pb = pbMask + y * cbRow;
@@ -275,6 +295,7 @@ struct DXVramClips
         {
             if (!fMasked)
             {
+                maskBounds = {};
                 memset(pbMask, 0, cbMask);
                 for (uint32_t i = 0; i < cRects; ++i)
                     mark(aRects[i], cbRow);
@@ -363,8 +384,10 @@ struct DXVramClips
         {
             Batch &next = pending();
             next.mask(cbRow, cbMask);
-            for (size_t i = 0; i < cbMask; ++i)
-                next.pbMask[i] |= old.pbMask[i];
+            next.includeBounds(old.maskBounds);
+            for (int32_t y = old.maskBounds.top; y < old.maskBounds.bottom; ++y)
+                for (int32_t x = old.maskBounds.left / 8; x <= (old.maskBounds.right - 1) / 8; ++x)
+                    next.pbMask[y * cbRow + x] |= old.pbMask[y * cbRow + x];
         }
         else
             for (uint32_t i = 0; i < old.cRects; ++i)
@@ -408,6 +431,9 @@ typedef struct VMSVGAHWSCREEN
     DXVramClips                 vramClips;
     uint64_t                    cDirectScreenBlits;
     uint64_t                    cScreenCopies;
+    bool                        fScreenEventReady;
+    uint64_t                    cMapRetries;
+    uint64_t                    nsOutputCopies;
     uint64_t                    nsScreenCopies;
     uint64_t                    nsSlowestCopy;
     uint64_t                    nsReadbackStarted;
@@ -1759,6 +1785,8 @@ static int dxDeviceCreate(PVMSVGA3DBACKEND pBackend, DXDEVICE *pDXDevice)
 #ifdef VBOX_WITH_DXMT
     pDXDevice->fSubmitQueries = false;
     pDXDevice->nsQueryBatch = 0;
+    pDXDevice->cReadChains = pDXDevice->cReadMaps = pDXDevice->cBoxReads = 0;
+    pDXDevice->nsReadMaps = pDXDevice->nsMaxReadMap = 0;
 #endif
 
     if (SUCCEEDED(hr))
@@ -1782,6 +1810,11 @@ static void dxDeviceDestroy(PVMSVGA3DBACKEND pBackend, DXDEVICE *pDevice)
 {
     RT_NOREF(pBackend);
 
+#ifdef VBOX_WITH_DXMT
+    if (pDevice->cReadMaps)
+        LogRel(("DXMT texture: readMaps=%RU64 chains=%RU64 partial=%RU64 mapNs=%RU64 maxMapNs=%RU64\n",
+                pDevice->cReadMaps, pDevice->cReadChains, pDevice->cBoxReads, pDevice->nsReadMaps, pDevice->nsMaxReadMap));
+#endif
     BlitRelease(&pDevice->Blitter);
 
     D3D_RELEASE(pDevice->pVideoDevice);
@@ -3945,6 +3978,8 @@ static void vmsvga3dHwScreenDestroy(PVMSVGA3DSTATE pState, VMSVGAHWSCREEN *p)
 {
     RT_NOREF(pState);
 #ifdef VBOX_WITH_DXMT
+    if (p->cScreenCopies || p->cMapRetries)
+        LogRel(("DXMT output: mapRetries=%RU64 mapCopyUnmapNs=%RU64\n", p->cMapRetries, p->nsOutputCopies));
     if (p->cScreenCopies)
         LogRel(("DXMT display: copies=%RU64 directBlits=%RU64 avgNs=%RU64 maxNs=%RU64\n",
                 p->cScreenCopies, p->cDirectScreenBlits, p->nsScreenCopies / p->cScreenCopies, p->nsSlowestCopy));
@@ -4303,6 +4338,7 @@ static void dxStartScreenReadback(VMSVGASCREENOBJECT *pScreen, DXDEVICE *pDXDevi
     p->vramClips.submit();
     p->nsReadbackStarted = RTTimeNanoTS();
     p->fPrimaryCopied = false;
+    p->fScreenEventReady = false;
 #endif
 
     ++p->u64ReadbackFence; /* vmsvga3dBackProcessPendingTasks will update rectangles with lower u64ReadbackFences. */
@@ -4490,8 +4526,16 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
         }
 #endif
         BOOL queryData;
-        HRESULT hr = pDXDevice->pImmediateContext->GetData(p->pScreenReadbackQuery, &queryData, sizeof(queryData),
-                                                          D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        HRESULT hr;
+#ifdef VBOX_WITH_DXMT
+        /* The event cannot become pending again until the next End. A
+         * staging Map may still need another poll for CPU coherence. */
+        if (p->fScreenEventReady)
+            hr = S_OK;
+        else
+#endif
+            hr = pDXDevice->pImmediateContext->GetData(p->pScreenReadbackQuery, &queryData, sizeof(queryData),
+                                                       D3D11_ASYNC_GETDATA_DONOTFLUSH);
         if (FAILED(hr))
         {
             /* Never publish stale staging data or poll a failed event forever. */
@@ -4505,6 +4549,9 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
 #endif
         if (hr == S_OK)
         {
+#ifdef VBOX_WITH_DXMT
+            p->fScreenEventReady = true;
+#endif
             SVGASignedRect aRects[RT_ELEMENTS(p->aUpdates)];
             uint32_t const cRects = dxCollectCompletedRects(p, aRects);
             AssertReturnVoid(cRects);
@@ -4519,13 +4566,14 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
                 uint32_t cCopy = cRects;
                 uint8_t const *pbMask = NULL;
 #ifdef VBOX_WITH_DXMT
-                SVGASignedRect const full = { 0, 0, (int32_t)p->cHwScreenWidth, (int32_t)p->cHwScreenHeight };
                 if (pOutputTarget == pScreen->pScreenOutputTarget)
                 {
                     DXVramClips::Batch const &batch = p->vramClips.submitted();
                     if (batch.fMasked)
                     {
-                        paCopy = &full;
+                        /* Only scan rows and columns touched by the submitted
+                         * generation. The bitmask still protects CPU writes. */
+                        paCopy = &batch.maskBounds;
                         cCopy = 1;
                         pbMask = batch.pbMask;
                     }
@@ -4535,11 +4583,16 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
                         cCopy = batch.cRects;
                     }
                 }
+                uint64_t const nsCopy = RTTimeNanoTS();
 #endif
                 int const rc = dxHwOutputTargetReadback(pOutputTarget, pDXDevice->pImmediateContext, paCopy, cCopy, pbMask);
+#ifdef VBOX_WITH_DXMT
+                p->nsOutputCopies += RTTimeNanoTS() - nsCopy;
+#endif
                 if (rc == VINF_TRY_AGAIN)
                 {
 #ifdef VBOX_WITH_DXMT
+                    ++p->cMapRetries;
                     dxReadbackTimedOut(pScreen, pDXDevice);
 #endif
                     return;
@@ -5176,6 +5229,52 @@ static DECLCALLBACK(int) vmsvga3dBackUploadTexture2D(PVGASTATECC pThisCC, SVGA3d
 #endif
 
 
+#ifdef VBOX_WITH_DXMT
+/* Called only for the ordered levels of one READBACK_GB_SURFACE command.
+ * Enqueue every copy before the first blocking Map. Never reuse contents
+ * across commands: level zero always takes a new snapshot. */
+static bool dxStageReadChain(DXDEVICE *pDevice, PVMSVGA3DSURFACE pSurface, UINT level)
+{
+    if (!dxCanUploadColor2D(pSurface) || pSurface->cLevels < 2 || level >= pSurface->cLevels)
+        return false;
+    PVMSVGA3DBACKENDSURFACE const p = pSurface->pBackendSurface;
+    D3D11_TEXTURE2D_DESC desc;
+    p->u.pTexture2D->GetDesc(&desc);
+    if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || desc.MipLevels != pSurface->cLevels)
+        return false;
+    if (!p->staging.pResource)
+    {
+        if (level)
+            return false;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+        desc.MiscFlags = 0;
+        ID3D11Texture2D *pStaging = NULL;
+        if (FAILED(pDevice->pDevice->CreateTexture2D(&desc, NULL, &pStaging)) || !pStaging)
+            return false;
+        p->staging.pTexture2D = pStaging;
+    }
+    else
+    {
+        /* A previous single-image read may own a level-zero-only staging
+         * texture. Do not replace it or address nonexistent subresources. */
+        D3D11_TEXTURE2D_DESC staging;
+        p->staging.pTexture2D->GetDesc(&staging);
+        if (staging.MipLevels != desc.MipLevels)
+            return false;
+    }
+    if (level == 0)
+    {
+        for (UINT i = 0; i < desc.MipLevels; ++i)
+            pDevice->pImmediateContext->CopySubresourceRegion(p->staging.pResource, i, 0, 0, 0, p->u.pResource, i, NULL);
+        ++pDevice->cReadChains;
+    }
+    return true;
+}
+#endif
+
+
 static DECLCALLBACK(int) vmsvga3dBackSurfaceMap(PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage, SVGA3dBox const *pBox,
                                                 VMSVGA3D_SURFACE_MAP enmMapType, uint32_t fMapFlags, VMSVGA3D_MAPPED_SURFACE *pMap)
 {
@@ -5217,6 +5316,18 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceMap(PVGASTATECC pThisCC, SVGA3dSurfa
     ASSERT_GUEST_RETURN(clipBox.w && clipBox.h && clipBox.d, VERR_INVALID_PARAMETER);
 
 #ifdef VBOX_WITH_DXMT
+    if (fMapFlags & VMSVGA3D_MAP_F_READ_CHAIN)
+    {
+        if (   enmMapType != VMSVGA3D_SURFACE_MAP_READ || pBox || pImage->face
+            || !dxStageReadChain(pDevice, pSurface, pImage->mipmap))
+            fMapFlags &= ~VMSVGA3D_MAP_F_READ_CHAIN;
+    }
+    if (   enmMapType == VMSVGA3D_SURFACE_MAP_READ && pBox && fMapFlags == VMSVGA3D_MAP_F_NONE
+        && dxCanUploadColor2D(pSurface))
+    {
+        fMapFlags |= VMSVGA3D_MAP_F_EXACT_REGION;
+        ++pDevice->cBoxReads;
+    }
     /* A partial guest upload overwrites the entire mapped rectangle. DXMT
      * may otherwise preserve a busy staging texture with a full memcpy.
      * Discard only the intermediate, never the destination texture. */
@@ -5329,6 +5440,7 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceMap(PVGASTATECC pThisCC, SVGA3dSurfa
         }
 
         if (   pMappedResource != pBackendSurface->u.pResource
+            && !(fMapFlags & VMSVGA3D_MAP_F_READ_CHAIN)
             && (d3d11MapType == D3D11_MAP_READ || d3d11MapType == D3D11_MAP_READ_WRITE))
         {
             /* Copy the texture content to the staging texture.
@@ -5373,11 +5485,23 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceMap(PVGASTATECC pThisCC, SVGA3dSurfa
                                                               pSrcResource, SrcSubresource, pSrcBox);
         }
 
-        UINT const MappedSubresource = pMappedResource == pBackendSurface->u.pResource
-                                       ? Subresource
-                                       : 0; /* Intermediate dynamic or staging textures have one subresource. */
+        UINT const MappedSubresource = (pMappedResource == pBackendSurface->u.pResource || (fMapFlags & VMSVGA3D_MAP_F_READ_CHAIN))
+                                       ? Subresource : 0;
+#ifdef VBOX_WITH_DXMT
+        bool const fRead = d3d11MapType == D3D11_MAP_READ || d3d11MapType == D3D11_MAP_READ_WRITE;
+        uint64_t const nsMapStart = fRead ? RTTimeNanoTS() : 0;
+#endif
         HRESULT hr = pDevice->pImmediateContext->Map(pMappedResource, MappedSubresource,
                                                      d3d11MapType, /* MapFlags =  */ 0, &mappedResource);
+#ifdef VBOX_WITH_DXMT
+        if (fRead)
+        {
+            uint64_t const nsElapsed = RTTimeNanoTS() - nsMapStart;
+            ++pDevice->cReadMaps;
+            pDevice->nsReadMaps += nsElapsed;
+            pDevice->nsMaxReadMap = RT_MAX(pDevice->nsMaxReadMap, nsElapsed);
+        }
+#endif
         AssertReturn(SUCCEEDED(hr), VERR_NO_MEMORY);
     }
     else if (pBackendSurface->enmResType == VMSVGA3D_RESTYPE_BUFFER)
@@ -5491,9 +5615,8 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceUnmap(PVGASTATECC pThisCC, SVGA3dSur
     {
         UINT const Subresource = D3D11CalcSubresource(pImage->mipmap, pImage->face, pSurface->cLevels);
 
-        UINT const MappedSubresource = pMappedResource == pBackendSurface->u.pResource
-                                       ? Subresource
-                                       : 0; /* Intermediate dynamic or staging textures have one subresource. */
+        UINT const MappedSubresource = (   pMappedResource == pBackendSurface->u.pResource
+                                        || (pMap->fMapFlags & VMSVGA3D_MAP_F_READ_CHAIN)) ? Subresource : 0;
         pDevice->pImmediateContext->Unmap(pMappedResource, MappedSubresource);
 
         if (   pMappedResource != pBackendSurface->u.pResource

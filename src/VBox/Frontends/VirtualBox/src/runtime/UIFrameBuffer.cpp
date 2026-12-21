@@ -83,6 +83,11 @@ struct UIMacScaleDamage
 {
     int left = 0, top = 0, right = 0, bottom = 0;
     bool full = false;
+    /* Keep disjoint notifications bounded and allocation-free under the lock. */
+    struct Part { int x, y, w, h; };
+    Part parts[8] = {};
+    unsigned count = 0;
+    bool merged = false;
 
     void add(uint64_t x, uint64_t y, uint64_t w, uint64_t h)
     {
@@ -92,6 +97,13 @@ struct UIMacScaleDamage
         {
             full = true;
             return;
+        }
+        if (!merged)
+        {
+            if (count < sizeof(parts) / sizeof(parts[0]))
+                parts[count++] = { int(x), int(y), int(w), int(h) };
+            else
+                merged = true;
         }
         if (!right || int(x) < left)
             left = int(x);
@@ -344,6 +356,12 @@ protected:
      * order with resize/detach without waiting for Qt to paint a frame. */
     std::mutex m_notifyMutex;
     UIMacScaleDamage m_scaleDamage;
+    uint64_t m_cNormalizedPixels = 0;
+    uint64_t m_cFractionalPatches = 0;
+    uint64_t m_nsPaintLock = 0;
+    uint64_t m_nsNotifyToPaint = 0;
+    uint64_t m_cNotifiedPaints = 0;
+    std::atomic<uint64_t> m_nsFirstNotify{0};
     uint64_t m_cSmoothDoubles = 0;
     uint64_t m_cPatchedScales = 0;
     uint64_t m_cOpaqueDoubles = 0;
@@ -478,6 +496,8 @@ UIFrameBufferPrivate::~UIFrameBufferPrivate()
         cleanupConnections();
 
 #ifdef VBOX_WS_MAC
+    LogRel(("GUI: display normalizedPixels=%RU64 fractionalPatches=%RU64 paintLockNs=%RU64 notifiedPaints=%RU64 notifyToPaintNs=%RU64\n",
+            m_cNormalizedPixels, m_cFractionalPatches, m_nsPaintLock, m_cNotifiedPaints, m_nsNotifyToPaint));
     LogRel(("GUI: display paints=%RU64 totalPaintNs=%RU64 maxPaintNs=%RU64 fullSmooth2x=%RU64 partialSmooth2x=%RU64 opaqueFast2x=%RU64 opaqueCopies=%RU64\n",
             m_cPaints, m_nsPaints, m_nsSlowestPaint, m_cSmoothDoubles, m_cPatchedScales, m_cOpaqueDoubles, m_cOpaqueCopies));
     LogRel(("GUI: display scales=%RU64 reused=%RU64 scaleNs=%RU64 notifications=%RU64 notifyWaitNs=%RU64\n",
@@ -562,6 +582,7 @@ void UIFrameBufferPrivate::setMarkAsUnused(bool fUnused)
 #ifdef VBOX_WS_MAC
     std::lock_guard<std::mutex> guard(m_notifyMutex);
     m_scaleDamage.full = true;
+    m_nsFirstNotify.store(0, std::memory_order_relaxed);
     m_uImageGeneration.fetch_add(1, std::memory_order_release);
 #endif
     m_fUnused = fUnused;
@@ -787,6 +808,8 @@ STDMETHODIMP UIFrameBufferPrivate::NotifyUpdate(ULONG uX, ULONG uY, ULONG uWidth
              (unsigned long)uWidth, (unsigned long)uHeight));
 #ifdef VBOX_WS_MAC
     m_scaleDamage.add(uX, uY, uWidth, uHeight);
+    if (!m_nsFirstNotify.load(std::memory_order_relaxed))
+        m_nsFirstNotify.store(RTTimeNanoTS(), std::memory_order_release);
     m_uImageGeneration.fetch_add(1, std::memory_order_release);
 #endif
     emit sigNotifyUpdate(uX, uY, uWidth, uHeight);
@@ -845,6 +868,8 @@ STDMETHODIMP UIFrameBufferPrivate::NotifyUpdateImage(ULONG uX, ULONG uY,
 #ifdef VBOX_WS_MAC
         std::lock_guard<std::mutex> guard(m_notifyMutex);
         m_scaleDamage.add(uX, uY, uWidth, uHeight);
+        if (!m_nsFirstNotify.load(std::memory_order_relaxed))
+            m_nsFirstNotify.store(RTTimeNanoTS(), std::memory_order_release);
         m_uImageGeneration.fetch_add(1, std::memory_order_release);
 #endif
         emit sigNotifyUpdate(uX, uY, uWidth, uHeight);
@@ -1097,6 +1122,9 @@ void UIFrameBufferPrivate::handlePaintEvent(QPaintEvent *pEvent)
         return;
 
     /* Lock access to frame-buffer: */
+#ifdef VBOX_WS_MAC
+    const uint64_t nsBeforeLock = RTTimeNanoTS();
+#endif
     lock();
 
     /* But if updates disabled: */
@@ -1111,7 +1139,14 @@ void UIFrameBufferPrivate::handlePaintEvent(QPaintEvent *pEvent)
     /* Time the actual Qt paint including the cursor and painter teardown.
      * A paint event need not correspond to one guest Present. */
 #ifdef VBOX_WS_MAC
+    const uint64_t nsNotify = m_nsFirstNotify.exchange(0, std::memory_order_acquire);
     const uint64_t nsStart = RTTimeNanoTS();
+    m_nsPaintLock += nsStart - nsBeforeLock;
+    if (nsNotify && nsNotify <= nsStart)
+    {
+        ++m_cNotifiedPaints;
+        m_nsNotifyToPaint += nsStart - nsNotify;
+    }
 #endif
     paintDefault(pEvent);
 #ifdef VBOX_WS_MAC
@@ -1396,7 +1431,7 @@ static void copyOpaqueBand(uchar *dst, int dstPitch, const uchar *src, int srcPi
 
 
 static bool drawOpaqueBands(QPainter &painter, const QImage &image, const QRect &physical,
-                            const QRegion &clip, qreal dpr, int scale)
+                            const QRegion &clip, qreal dpr, int scale, uint64_t &cPixels)
 {
     if (   !painter.isActive() || image.format() != QImage::Format_RGB32 || image.bytesPerLine() > INT32_MAX
         || (image.bytesPerLine() & 3) || (uintptr_t(image.constBits()) & 3)
@@ -1412,7 +1447,32 @@ static bool drawOpaqueBands(QPainter &painter, const QImage &image, const QRect 
     const int h = physical.bottom() / scale + 1 - y;
     if (!image.rect().contains(QRect(x, y, w, h)))
         return false;
-    QImage band(w, qMin(scale == 1 ? 32 : 128, h), QImage::Format_ARGB32_Premultiplied);
+    /* A QPaintEvent may span two distant cursor positions. Clip the CPU
+     * reads as well as the paint, without allocating one image per span. */
+    const int rectCount = clip.rectCount();
+    bool split = rectCount > 1 && rectCount <= 128;
+    auto sourceRect = [dpr, scale, &physical](const QRect &logical) {
+        const QRect r = QRect(logical.topLeft() * dpr, logical.size() * dpr).intersected(physical);
+        return r.isEmpty() ? QRect() : QRect(QPoint(r.left() / scale, r.top() / scale),
+                                               QPoint(r.right() / scale, r.bottom() / scale));
+    };
+    int bandWidth = w;
+    if (split)
+    {
+        int widest = 0;
+        qint64 area = 0;
+        for (const QRect &r : clip)
+        {
+            const QRect part = sourceRect(r);
+            area += qint64(part.width()) * part.height();
+            widest = qMax(widest, part.width());
+        }
+        /* Dense regions are cheaper as one pass. */
+        split = area < qint64(w) * h * 3 / 4;
+        if (split)
+            bandWidth = widest;
+    }
+    QImage band(bandWidth, qMin(scale == 1 ? 32 : 128, h), QImage::Format_ARGB32_Premultiplied);
     if (band.isNull())
         return false;
 
@@ -1421,13 +1481,26 @@ static bool drawOpaqueBands(QPainter &painter, const QImage &image, const QRect 
     painter.scale(1.0 / dpr, 1.0 / dpr);
     painter.setCompositionMode(QPainter::CompositionMode_Source);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
-    for (int i = 0; i < h; i += band.height())
-    {
-        const int rows = qMin(band.height(), h - i);
-        copyOpaqueBand(band.bits(), int(band.bytesPerLine()), image.constScanLine(y + i) + size_t(x) * 4,
-                       int(image.bytesPerLine()), w, rows);
-        painter.drawImage(QRect(scale * x, scale * (y + i), scale * w, scale * rows), band, QRect(0, 0, w, rows));
-    }
+    auto draw = [&](int left, int top, int width, int height) {
+        cPixels += uint64_t(width) * height;
+        for (int i = 0; i < height; i += band.height())
+        {
+            const int rows = qMin(band.height(), height - i);
+            copyOpaqueBand(band.bits(), int(band.bytesPerLine()), image.constScanLine(top + i) + size_t(left) * 4,
+                           int(image.bytesPerLine()), width, rows);
+            painter.drawImage(QRect(scale * left, scale * (top + i), scale * width, scale * rows),
+                              band, QRect(0, 0, width, rows));
+        }
+    };
+    if (!split)
+        draw(x, y, w, h);
+    else
+        for (const QRect &r : clip)
+        {
+            const QRect part = sourceRect(r);
+            if (!part.isEmpty())
+                draw(part.x(), part.y(), part.width(), part.height());
+        }
     painter.restore();
     return true;
 }
@@ -1555,14 +1628,127 @@ static bool macCanSmoothDouble()
     return s_fCompatible;
 }
 
+/* Match QImage::scaled's 16.16 source positions and eight-bit weights.
+ * Using the dimensions of a cropped patch instead shifts the sample phase. */
+struct UIMacScaleAxis
+{
+    int src;
+    int dst;
+    qint64 start;
+    qint64 step;
+
+    UIMacScaleAxis(int s, int d) : src(s), dst(d), start(qint64(s) * 32768 / d - 32768), step(qint64(s) * 65536 / d) {}
+
+    int first(int pos) const
+    {
+        if (pos <= 0)
+            return 0;
+        if (pos >= src)
+            return dst;
+        return int(qMin(qint64(dst), (qint64(pos) * 65536 - start + step - 1) / step));
+    }
+
+    int sample(int out, unsigned &weight) const
+    {
+        const qint64 fixed = qMax(qint64(0), start + out * step);
+        const int index = int(fixed >> 16);
+        weight = index + 1 < src ? unsigned((fixed >> 8) & 255) : 0;
+        return index;
+    }
+};
+
+static inline QRgb macMix(QRgb a, QRgb b, unsigned f)
+{
+    const unsigned mask = 0x00ff00ffU;
+    const unsigned rb = (a & mask) * (256 - f) + (b & mask) * f;
+    const unsigned ag = ((a >> 8) & mask) * (256 - f) + ((b >> 8) & mask) * f;
+    return ((rb >> 8) & mask) | (ag & (mask << 8));
+}
+
+static void macPatchUpscale(QImage &frame, const QImage &image, const QRect &r)
+{
+    const UIMacScaleAxis ax(image.width(), frame.width()), ay(image.height(), frame.height());
+    const int left = ax.first(r.left() - 1), right = ax.first(r.right() + 1);
+    const int end = ay.first(r.bottom() + 1);
+    for (int y = ay.first(r.top() - 1); y < end; ++y)
+    {
+        unsigned fy;
+        const int sy = ay.sample(y, fy);
+        const QRgb *a = reinterpret_cast<const QRgb *>(image.constScanLine(sy));
+        const QRgb *b = fy ? reinterpret_cast<const QRgb *>(image.constScanLine(sy + 1)) : a;
+        QRgb *out = reinterpret_cast<QRgb *>(frame.scanLine(y));
+        for (int x = left; x < right; ++x)
+        {
+            unsigned fx;
+            const int sx = ax.sample(x, fx);
+            const QRgb l = macMix(a[sx], b[sx], fy);
+            out[x] = fx ? macMix(l, macMix(a[sx + 1], b[sx + 1], fy), fx) : l;
+        }
+    }
+}
+
+static bool macCheckFractional()
+{
+    QImage src(17, 13, QImage::Format_RGB32);
+    QImage dst(29, 21, QImage::Format_RGB32);
+    if (src.isNull() || dst.isNull())
+        return false;
+    for (int y = 0; y < src.height(); ++y)
+        for (int x = 0; x < src.width(); ++x)
+            reinterpret_cast<QRgb *>(src.scanLine(y))[x] = 0xff000000U | ((x * 971731U + y * 65791U) & 0xffffffU);
+    macPatchUpscale(dst, src, src.rect());
+    return dst == src.scaled(dst.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+}
+
 static bool patchSmoothDouble(QImage &frame, const QImage &image, const UIMacScaleDamage &damage)
 {
     if (   damage.full || !damage.right || damage.right > image.width() || damage.bottom > image.height()
-        || frame.size() != image.size() * 2 || !frame.isDetached() || !macCanSmoothDouble())
+        || !frame.isDetached() || image.format() != QImage::Format_RGB32 || frame.format() != image.format()
+        || (image.bytesPerLine() & 3) || (uintptr_t(image.constBits()) & 3)
+        || frame.width() < image.width() || frame.height() < image.height()
+        || frame.width() > 32768 || frame.height() > 32768)
         return false;
-    const QRect dirty(damage.left, damage.top, damage.right - damage.left, damage.bottom - damage.top);
-    return qint64(dirty.width()) * dirty.height() <= qint64(image.width()) * image.height() / 4
-        && macSmoothDouble(frame, image, dirty);
+    const bool doubled = frame.size() == image.size() * 2;
+    if (doubled)
+    {
+        if (!macCanSmoothDouble())
+            return false;
+    }
+    else
+    {
+        static const bool s_fCompatible = macCheckFractional();
+        if (!s_fCompatible)
+            return false;
+    }
+    const QRect bounds(damage.left, damage.top, damage.right - damage.left, damage.bottom - damage.top);
+    const qint64 limit = qint64(image.width()) * image.height() / (doubled ? 4 : 8);
+    const bool split = !damage.merged && damage.count > 1
+                    && qint64(bounds.width()) * bounds.height() > qMin(limit, qint64(16384));
+    const unsigned count = split ? damage.count : 1;
+    auto rect = [&](unsigned i) {
+        const auto &p = damage.parts[i];
+        return split ? QRect(p.x, p.y, p.w, p.h) : bounds;
+    };
+    qint64 pixels = 0;
+    for (unsigned i = 0; i < count; ++i)
+        pixels += qint64(rect(i).width()) * rect(i).height();
+    if (split && pixels >= qint64(bounds.width()) * bounds.height())
+    {
+        if (qint64(bounds.width()) * bounds.height() > limit)
+            return false;
+        if (doubled)
+            return macSmoothDouble(frame, image, bounds);
+        macPatchUpscale(frame, image, bounds);
+        return true;
+    }
+    if (pixels > limit)
+        return false;
+    for (unsigned i = 0; i < count; ++i)
+        if (!doubled)
+            macPatchUpscale(frame, image, rect(i));
+        else if (!macSmoothDouble(frame, image, rect(i)))
+            return false;
+    return true;
 }
 
 
@@ -1649,7 +1835,12 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
             uint64_t const nsStart = RTTimeNanoTS();
             if (   m_scaledMode == Qt::SmoothTransformation && enmMode == m_scaledMode
                 && m_scaledFrame.size() == effectiveSize && patchSmoothDouble(m_scaledFrame, m_image, damage))
-                ++m_cPatchedScales;
+            {
+                if (effectiveSize == m_image.size() * 2)
+                    ++m_cPatchedScales;
+                else
+                    ++m_cFractionalPatches;
+            }
             else if (   enmMode == Qt::SmoothTransformation && effectiveSize == m_image.size() * 2
                      && macCanSmoothDouble() && macSmoothDouble(m_scaledFrame, m_image))
                 ++m_cSmoothDoubles;
@@ -1713,7 +1904,7 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
             if (   fInBounds && (fDirect || !fScale || !scaled.isNull())
                 && !m_pMachineView->contentsX() && !m_pMachineView->contentsY()
                 && drawOpaqueBands(painter, scaled.isNull() ? m_image : scaled, paintRectHiDPI, pEvent->region(),
-                                   devicePixelRatio(), fDirect ? 2 : 1))
+                                   devicePixelRatio(), fDirect ? 2 : 1, m_cNormalizedPixels))
             {
                 fPainted = true;
                 if (fDirect)

@@ -842,6 +842,7 @@ uint64_t RTTimeNanoTS(){return std::chrono::steady_clock::now().time_since_epoch
 """ + function(qt,"struct UIMacScaleDamage\n") + r""";
 struct UIFrameBufferPrivate {
     UIMacScaleDamage m_scaleDamage;
+    std::atomic<uint64_t> m_nsFirstNotify{0};
     std::mutex m_notifyMutex,paint;
     std::atomic<uint64_t> m_uImageGeneration{1};
     bool m_fUnused=false;
@@ -864,9 +865,11 @@ void check(){
     ui.paint.unlock();
     assert(ui.queued==8000 && ui.m_uImageGeneration==8001);
     assert(!ui.m_scaleDamage.full && ui.m_scaleDamage.right==1);
+    assert(ui.m_scaleDamage.merged && ui.m_scaleDamage.count==8 && ui.m_nsFirstNotify.load()!=0);
     ui.m_scaleDamage.add(40,30,10,5);
     assert(ui.m_scaleDamage.left==0 && ui.m_scaleDamage.top==0 && ui.m_scaleDamage.right==50 && ui.m_scaleDamage.bottom==35);
     ui.setMarkAsUnused(true);
+    assert(!ui.m_nsFirstNotify.load());
     assert(ui.m_scaleDamage.full);
     ui.m_scaleDamage={};
     ui.m_scaleDamage.add(UINT32_MAX,10,42,21);

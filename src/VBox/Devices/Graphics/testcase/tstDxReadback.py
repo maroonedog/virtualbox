@@ -146,7 +146,83 @@ code += function(dx, 'static void dxStoreScreenUpdate(')
 code += function(output, 'static DECLCALLBACK(int) dxOutputTargetReadback_B8G8R8X8_I(')
 code += function(output, 'static DECLCALLBACK(int) dxOutputTargetConvert_B8G8R8X8_I(')
 code += r'''
+#ifdef VBOX_WITH_DXMT
+namespace mipProbe {
+#define FAILED(hr) ((hr)<0)
+enum {D3D11_USAGE_STAGING=3, D3D11_CPU_ACCESS_READ=1, D3D11_CPU_ACCESS_WRITE=2};
+struct D3D11_TEXTURE2D_DESC {
+    UINT ArraySize=1,MipLevels=8,Usage=0,BindFlags=3,CPUAccessFlags=0,MiscFlags=4;
+    struct {unsigned Count=1;} SampleDesc;
+};
+struct ID3D11Texture2D {
+    D3D11_TEXTURE2D_DESC desc;
+    unsigned data[8]={};
+    void GetDesc(D3D11_TEXTURE2D_DESC *p){*p=desc;}
+};
+struct Resource {union {ID3D11Texture2D *pTexture2D,*pResource;};};
+struct Backend {Resource u,staging;};
+struct Surface {UINT cLevels;Backend *pBackendSurface;bool color;};
+using PVMSVGA3DSURFACE=Surface*;
+using PVMSVGA3DBACKENDSURFACE=Backend*;
+bool dxCanUploadColor2D(Surface *p){return p->color;}
+struct Device {
+    bool fail=false;
+    ID3D11Texture2D storage{};
+    int CreateTexture2D(D3D11_TEXTURE2D_DESC *p,void*,ID3D11Texture2D **out){
+        assert(p->Usage==3 && !p->BindFlags && !p->MiscFlags && p->CPUAccessFlags==3);
+        if(fail) return -1;
+        storage.desc=*p;
+        *out=&storage;
+        return 0;
+    }
+};
+struct Context {
+    unsigned copies=0;
+    void CopySubresourceRegion(ID3D11Texture2D *d,UINT i,int x,int y,int z,ID3D11Texture2D *s,UINT j,void *box){
+        assert(i==j && i<d->desc.MipLevels && !x && !y && !z && !box);
+        d->data[i]=s->data[i];
+        ++copies;
+    }
+};
+struct DXDEVICE { Device *pDevice; Context *pImmediateContext; unsigned cReadChains; };
+''' + function(dx, 'static bool dxStageReadChain(') + r'''
+void check(){
+    Device dev;
+    Context ctx;
+    DXDEVICE dx{&dev,&ctx,0};
+    ID3D11Texture2D src{};
+    Backend backend{{&src},{nullptr}};
+    Surface surface{8,&backend,true};
+    dev.fail=true;
+    assert(!dxStageReadChain(&dx,&surface,0) && !backend.staging.pResource);
+    dev.fail=false;
+    assert(!dxStageReadChain(&dx,&surface,1));
+    src.desc.ArraySize=2;
+    assert(!dxStageReadChain(&dx,&surface,0));
+    src.desc.ArraySize=1;
+    surface.color=false;
+    assert(!dxStageReadChain(&dx,&surface,0));
+    surface.color=true;
+    dev.storage.desc.MipLevels=1;
+    backend.staging.pTexture2D=&dev.storage;
+    assert(!dxStageReadChain(&dx,&surface,0));
+    backend.staging.pTexture2D=nullptr;
+    for(unsigned generation=1;generation<=2;++generation){
+        for(unsigned level=0;level<8;++level)src.data[level]=generation*100+level;
+        for(unsigned level=0;level<8;++level){
+            assert(dxStageReadChain(&dx,&surface,level));
+            assert(dx.cReadChains==generation && ctx.copies==8*generation);
+            assert(dev.storage.data[level]==generation*100+level);
+        }
+    }
+    assert(!dxStageReadChain(&dx,&surface,8));
+}
+}
+#endif
 int main() {
+#ifdef VBOX_WITH_DXMT
+    mipProbe::check();
+#endif
     VMSVGAHWSCREEN hw = {};
     VMSVGASCREENOBJECT s = {&hw};
     DXOUTPUTTARGET_B8G8R8X8_I texture = {};
@@ -251,6 +327,8 @@ int main() {
     for(int i=0;i<200;++i) dxStoreScreenUpdate(nullptr,&s,{2*i,0,2*i+1,1});
     clips.submit();
     assert(hw.cUpdates<200 && clips.submitted().fMasked);
+    const auto &maskBounds=clips.submitted().maskBounds;
+    assert(!maskBounds.left && !maskBounds.top && maskBounds.right==399 && maskBounds.bottom==1);
     ++hw.u64ReadbackFence;
     // More than 2048 overlapping draws must remain in the newer GPU batch.
     for(int i=0;i<4097;++i) dxStoreScreenUpdate(nullptr,&s,{i%200*2,0,i%200*2+1,1});
@@ -263,7 +341,7 @@ int main() {
     ID3D11DeviceContext1 device={};device.pitch=404*4;
     SVGASignedRect area{0,0,401,2};
     auto publish=[&](){
-        assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,&area,1,clips.submitted().pbMask)==VINF_SUCCESS);
+        assert(dxOutputTargetReadback_B8G8R8X8_I(&target,&device,&clips.submitted().maskBounds,1,clips.submitted().pbMask)==VINF_SUCCESS);
         clips.submitted().clear();
     };
     publish();
