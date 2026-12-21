@@ -789,6 +789,8 @@ static uint16_t gicDistGetHighestPriorityPendingIntr(PCGICDEV pGicDev, PCVMCPUCC
     for (uint16_t i = 0; i < RT_ELEMENTS(pGicDev->IntrPending.au64); i++)
     {
         /* Collect interrupts that are pending, enabled and inactive. */
+        if (!pGicDev->IntrEnabled.au64[i])
+            continue;
         uint64_t const bmIntrPending = gicDistGetPendingIntrAt64(pGicDev, i);
         uint64_t       bmIntr        = (bmIntrPending & pGicDev->IntrEnabled.au64[i]) & ~pGicDev->IntrActive.au64[i];
 
@@ -929,6 +931,22 @@ static VBOXSTRICTRC gicDistUpdateIrqState(PCVMCC pVM)
 }
 
 
+/** Called under the GIC lock. Only a fixed SPI's target can observe the level
+ * change. For ACK/EOI the issuing CPU's running priority also changed. If the
+ * route changed while active, or isn't a single valid CPU, refresh everyone. */
+static VBOXSTRICTRC gicDistUpdateSpiState(PCVMCC pVM, PCGICDEV pGicDev, uint16_t idxIntr, PVMCPUCC pIssuer)
+{
+    AssertReturn(idxIntr < RT_ELEMENTS(pGicDev->au32IntrRouting), VERR_BUFFER_OVERFLOW);
+    uint32_t const idTarget = pGicDev->au32IntrRouting[idxIntr];
+    if (   pGicDev->fAffRouting
+        && idTarget < pVM->cCpus
+        && (!pIssuer || pIssuer->idCpu == idTarget)
+        && !gicBitmapGetBit(&pGicDev->IntrRoutingMode.au32[0], idxIntr))
+        return gicReDistUpdateIrqState(pVM->CTX_SUFF(apCpus)[idTarget]);
+    return gicDistUpdateIrqState(pVM);
+}
+
+
 /**
  * Reads the LPI config table from guest memory.
  *
@@ -1001,74 +1019,55 @@ static void gicReDistReadLpiPendingTableFromMem(PPDMDEVINS pDevIns, PVMCPU pVCpu
 }
 
 
-/**
- * Reads the distributor's interrupt routing register (GICD_IROUTER).
- *
- * @returns Strict VBox status code.
- * @param   pGicDev     The GIC distributor state.
- * @param   idxReg      The index of the register in the GICD_IROUTER range.
- * @param   puValue     Where to store the register's value.
- */
-static VBOXSTRICTRC gicDistReadIntrRoutingReg(PCGICDEV pGicDev, uint16_t idxReg, uint32_t *puValue)
+/** IOM splits 64-bit accesses into DWORDs. Both halves have the same
+ * interrupt index. The standard range starts at INTID 32, the extended
+ * range at index 1024. */
+static uint16_t gicDistRoutingIndex(uint16_t offReg)
 {
-    /* When affinity routing is disabled, reads return 0. */
-    Assert(pGicDev->fAffRouting);
+    if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERn_OFF_START, GIC_DIST_REG_IROUTERn_RANGE_SIZE))
+        return GIC_INTID_RANGE_SPI_START + (offReg - GIC_DIST_REG_IROUTERn_OFF_START) / sizeof(uint64_t);
+    if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERnE_OFF_START, GIC_DIST_REG_IROUTERnE_RANGE_SIZE))
+        return gicDistGetIndexFromIntId(GIC_INTID_RANGE_EXT_SPI_START) + (offReg - GIC_DIST_REG_IROUTERnE_OFF_START) / sizeof(uint64_t);
+    return UINT16_MAX;
+}
 
-    /* Hardware does not map the first 32 registers (corresponding to SGIs and PPIs). */
-    idxReg += GIC_INTID_RANGE_SPI_START;
+
+/** Reads one DWORD of GICD_IROUTER. */
+static VBOXSTRICTRC gicDistReadIntrRoutingReg(PCGICDEV pGicDev, uint16_t idxReg, bool fHigh, uint32_t *puValue)
+{
+    Assert(pGicDev->fAffRouting);
     AssertReturn(idxReg < RT_ELEMENTS(pGicDev->au32IntrRouting), VERR_BUFFER_OVERFLOW);
-    Assert(idxReg < sizeof(pGicDev->IntrRoutingMode.au32) * 8);
-    if (!(idxReg % 2))
-    {
-        /* Lower 32-bits. */
-        uint8_t const fIrm = gicBitmapGetBit(&pGicDev->IntrRoutingMode.au32[0], idxReg);
-        *puValue = GIC_DIST_REG_IROUTERn_SET(fIrm, pGicDev->au32IntrRouting[idxReg]);
-    }
+    if (fHigh)
+        *puValue = pGicDev->au32IntrRouting[idxReg] >> 24;
     else
     {
-        /* Upper 32-bits. */
-        *puValue = pGicDev->au32IntrRouting[idxReg] >> 24;
+        uint32_t const fIrm = gicBitmapGetBit(&pGicDev->IntrRoutingMode.au32[0], idxReg);
+        *puValue = GIC_DIST_REG_IROUTERn_SET(fIrm, pGicDev->au32IntrRouting[idxReg] & 0x00ffffff);
     }
-
     LogFlowFunc(("idxReg=%#x read %#x\n", idxReg, *puValue));
     return VINF_SUCCESS;
 }
 
 
-/**
- * Writes the distributor's interrupt routing register (GICD_IROUTER).
- *
- * @returns Strict VBox status code.
- * @param   pGicDev     The GIC distributor state.
- * @param   idxReg      The index of the register in the GICD_IROUTER range.
- * @param   uValue      The value to write to the register.
- */
-static VBOXSTRICTRC gicDistWriteIntrRoutingReg(PGICDEV pGicDev, uint16_t idxReg, uint32_t uValue)
+/** Writes one DWORD of GICD_IROUTER. Withdraw a pending interrupt from the
+ * old target and reconsider it at the new one before releasing the lock. */
+static VBOXSTRICTRC gicDistWriteIntrRoutingReg(PCVMCC pVM, PGICDEV pGicDev, uint16_t idxReg, bool fHigh, uint32_t uValue)
 {
-    /* When affinity routing is disabled, writes are ignored. */
     Assert(pGicDev->fAffRouting);
-
-    AssertMsgReturn(idxReg < RT_ELEMENTS(pGicDev->au32IntrRouting), ("idxReg=%u\n", idxReg), VERR_BUFFER_OVERFLOW);
-    Assert(idxReg < sizeof(pGicDev->IntrRoutingMode) * 8);
-    if (!(idxReg % 2))
-    {
-        /* Lower 32-bits. */
-        bool const fIrm = GIC_DIST_REG_IROUTERn_IRM_GET(uValue);
-        if (fIrm)
-            gicBitmapPutBit(&pGicDev->IntrRoutingMode.au32[0], idxReg, true /* fSet */);
-        else
-            gicBitmapPutBit(&pGicDev->IntrRoutingMode.au32[0], idxReg, false /* fSet */);
-        uint32_t const fAff3 = pGicDev->au32IntrRouting[idxReg] & 0xff000000;
-        pGicDev->au32IntrRouting[idxReg] = fAff3 | (uValue & 0x00ffffff);
-    }
+    AssertReturn(idxReg < RT_ELEMENTS(pGicDev->au32IntrRouting), VERR_BUFFER_OVERFLOW);
+    uint32_t const uOld = pGicDev->au32IntrRouting[idxReg];
+    bool fModeChanged = false;
+    if (fHigh)
+        pGicDev->au32IntrRouting[idxReg] = (uValue << 24) | (uOld & 0x00ffffff);
     else
     {
-        /* Upper 32-bits. */
-        uint32_t const fAffOthers = pGicDev->au32IntrRouting[idxReg] & 0x00ffffff;
-        pGicDev->au32IntrRouting[idxReg] = (uValue << 24) | fAffOthers;
+        fModeChanged = gicBitmapPutBit(&pGicDev->IntrRoutingMode.au32[0], idxReg, GIC_DIST_REG_IROUTERn_IRM_GET(uValue));
+        pGicDev->au32IntrRouting[idxReg] = (uOld & 0xff000000) | (uValue & 0x00ffffff);
     }
-
     LogFlowFunc(("idxReg=%#x written %#x\n", idxReg, pGicDev->au32IntrRouting[idxReg]));
+    if (   (fModeChanged || uOld != pGicDev->au32IntrRouting[idxReg])
+        && gicBitmapGetBit(&pGicDev->IntrEnabled.au32[0], idxReg))
+        return gicDistUpdateIrqState(pVM);
     return VINF_SUCCESS;
 }
 
@@ -2113,7 +2112,7 @@ static uint16_t gicAckHighestPriorityPendingIntr(PVMCPUCC pVCpu, uint32_t fIntrG
             gicBitmapPutBit(&pGicDev->IntrPending.au32[0], idxIntr, false /* fSet */);
 
         gicReDistSetActiveIntrPriority(pGicCpu, uIntId, bIntrPriority, fIntrGroupMask);
-        gicDistUpdateIrqState(pVCpu->CTX_SUFF(pVM));
+        gicDistUpdateSpiState(pVCpu->CTX_SUFF(pVM), pGicDev, idxIntr, pVCpu);
         STAM_COUNTER_INC(&pVCpu->gic.s.StatIntrAck);
     }
     else if (GIC_IS_INTR_LPI(uIntId))
@@ -2147,28 +2146,9 @@ DECLINLINE(VBOXSTRICTRC) gicDistReadRegister(PPDMDEVINS pDevIns, PVMCPUCC pVCpu,
     VMCPU_ASSERT_EMT(pVCpu); RT_NOREF(pVCpu);
     PGICDEV pGicDev = PDMDEVINS_2_DATA(pDevIns, PGICDEV);
 
-    /*
-     * 64-bit registers.
-     */
-    {
-        /*
-         * GICD_IROUTER<n> and GICD_IROUTER<n>E.
-         */
-        uint16_t const cbReg = sizeof(uint64_t);
-        if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERn_OFF_START, GIC_DIST_REG_IROUTERn_RANGE_SIZE))
-        {
-            /* Hardware does not map the first 32 registers (corresponding to SGIs and PPIs). */
-            uint16_t const idxExt = GIC_INTID_RANGE_SPI_START;
-            uint16_t const idxReg = idxExt + (offReg - GIC_DIST_REG_IROUTERn_OFF_START) / cbReg;
-            return gicDistReadIntrRoutingReg(pGicDev, idxReg, puValue);
-        }
-        if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERnE_OFF_START, GIC_DIST_REG_IROUTERnE_RANGE_SIZE))
-        {
-            uint16_t const idxExt = RT_ELEMENTS(pGicDev->au32IntrRouting) / 2;
-            uint16_t const idxReg = idxExt + (offReg - GIC_DIST_REG_IROUTERnE_OFF_START) / cbReg;
-            return gicDistReadIntrRoutingReg(pGicDev, idxReg, puValue);
-        }
-    }
+    uint16_t const idxRoute = gicDistRoutingIndex(offReg);
+    if (idxRoute != UINT16_MAX)
+        return gicDistReadIntrRoutingReg(pGicDev, idxRoute, RT_BOOL(offReg & 4), puValue);
 
     /*
      * 32-bit registers.
@@ -2376,29 +2356,9 @@ DECLINLINE(VBOXSTRICTRC) gicDistWriteRegister(PPDMDEVINS pDevIns, PVMCPUCC pVCpu
     PGICDEV pGicDev = PDMDEVINS_2_DATA(pDevIns, PGICDEV);
     PVMCC   pVM     = PDMDevHlpGetVM(pDevIns);
 
-    /*
-     * 64-bit registers.
-     */
-    {
-        /*
-         * GICD_IROUTER<n> and GICD_IROUTER<n>E.
-         */
-        uint16_t const cbReg = sizeof(uint64_t);
-        if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERn_OFF_START, GIC_DIST_REG_IROUTERn_RANGE_SIZE))
-        {
-            /* Hardware does not map the first 32 registers (corresponding to SGIs and PPIs). */
-            uint16_t const idxExt = GIC_INTID_RANGE_SPI_START;
-            uint16_t const idxReg = idxExt + (offReg - GIC_DIST_REG_IROUTERn_OFF_START) / cbReg;
-            return gicDistWriteIntrRoutingReg(pGicDev, idxReg, uValue);
-        }
-        if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERnE_OFF_START, GIC_DIST_REG_IROUTERnE_RANGE_SIZE))
-        {
-            uint16_t const idxExt = RT_ELEMENTS(pGicDev->au32IntrRouting) / 2;
-            uint16_t const idxReg = idxExt + (offReg - GIC_DIST_REG_IROUTERnE_OFF_START) / cbReg;
-            return gicDistWriteIntrRoutingReg(pGicDev, idxReg, uValue);
-        }
-
-    }
+    uint16_t const idxRoute = gicDistRoutingIndex(offReg);
+    if (idxRoute != UINT16_MAX)
+        return gicDistWriteIntrRoutingReg(pVM, pGicDev, idxRoute, RT_BOOL(offReg & 4), uValue);
 
     /*
      * 32-bit registers.
@@ -2942,7 +2902,7 @@ static DECLCALLBACK(int) gicSetSpi(PVMCC pVM, uint32_t uSpiIntId, bool fAsserted
 #endif
     bool const fUpdated = gicBitmapPutBit(&pGicDev->IntrLevel.au32[0], idxIntr, fAsserted);
     int const  rc = fUpdated
-                  ? VBOXSTRICTRC_VAL(gicDistUpdateIrqState(pVM))
+                  ? VBOXSTRICTRC_VAL(gicDistUpdateSpiState(pVM, pGicDev, idxIntr, NULL))
                   : VINF_SUCCESS;
 
     GIC_CRIT_SECT_LEAVE(pDevIns);
@@ -3074,7 +3034,8 @@ static VBOXSTRICTRC gicSetSgi(PVMCPUCC pVCpu, PCVMCPUSET pDestCpuSet, uint8_t uI
             gicReDistUpdateIrqState(pVCpuTarget);
         }
     }
-    return gicDistUpdateIrqState(pVM);
+    /* Each destination already reconsidered both private and shared interrupts. */
+    return VINF_SUCCESS;
 }
 
 
@@ -3399,13 +3360,11 @@ static DECLCALLBACK(VBOXSTRICTRC) gicWriteSysReg(PVMCPUCC pVCpu, uint32_t u32Reg
             else
                 AssertReleaseMsgFailed(("Index of running-priority interrupt out-of-bounds %u\n", pGicCpu->idxRunningPriority));
 
-            /*
-             * Always update the full state here as there might not have been anything
-             * pending in the distributor but now might be. Just because a redistributor
-             * interrupt was EOI'd doesn't mean we might not be in a situation that
-             * requires flagging of a distributor interrupt.
-             */
-            rcStrict = gicDistUpdateIrqState(pVCpu->CTX_SUFF(pVM));
+            /* A private EOI can unmask an SPI on this CPU. The local update
+             * checks both sources. A shared interrupt may have moved. */
+            rcStrict = fIsRedistIntId
+                     ? gicReDistUpdateIrqState(pVCpu)
+                     : gicDistUpdateSpiState(pVCpu->CTX_SUFF(pVM), pGicDev, gicDistGetIndexFromIntId(uIntId), pVCpu);
             break;
         }
 

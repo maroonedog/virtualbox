@@ -39,6 +39,8 @@ fields = "\n".join(line for line in arm.splitlines() if line.startswith((
 table = nem.split("} s_aCpumRegs[] =", 1)[1].split("};", 1)[0]
 assert [int(i) for i in re.findall(r"^\s*CPUM_GREG_EMIT_\w+\((\d+)\)", table, re.M)] == list(range(29))
 assert table.index("HV_REG_FP,") < table.index("HV_REG_LR,") < table.index("HV_REG_PC,")
+gic_header = (root.parent / "include/VBox/gic.h").read_text(encoding="utf-8")
+routes = "\n".join(line for line in gic_header.splitlines() if line.startswith("#define GIC_DIST_REG_IROUTER"))
 code = r"""
 #include <algorithm>
 #include <array>
@@ -66,10 +68,30 @@ constexpr unsigned ARMV8_A64_REG_XZR=31;
 struct Reg { uint64_t fCpumExtrn; } s_aCpumRegs[31];
 #define RT_BOOL(x) (!!(x))
 #define RT_BIT_32(x) (1U<<(x))
-""" + fields + "\n" + function(nem, "static uint64_t nemDarwinIccImportMask(") + r"""
+struct hv_vcpu_exit_t { int reason; struct { uint32_t syndrome; } exception; };
+enum { HV_EXIT_REASON_EXCEPTION=1, HV_EXIT_REASON_VTIMER_ACTIVATED=2,
+       ARMV8_ESR_EL2_EC_AARCH64_TRAPPED_SYS_INSN=0x18 };
+#define ARMV8_ESR_EL2_EC_GET(x) ((x)>>26)
+#define ARMV8_ESR_EL2_IL_IS_32BIT(x) ((x)&(1u<<25))
+#define ARMV8_ESR_EL2_ISS_GET(x) ((x)&0x1ffffff)
+#define LOG_ENABLED
+bool tracing=false;
+bool LogIs3Enabled(){return tracing;}
+""" + fields + "\n" + function(nem, "static uint64_t nemDarwinIccImportMask(") + \
+    function(nem, "static uint64_t nemDarwinExitImportMask(") + r"""
+#undef LOG_ENABLED
 void check() {
     for(unsigned i=0;i<31;i++)
         s_aCpumRegs[i].fCpumExtrn = i<4 ? 256u<<i : i==29 ? 8192 : i==30 ? 4096 : 16384;
+    for(int reason=0;reason<=2;reason++) for(int mode=0;mode<4;mode++) {
+        tracing=mode&2;
+        hv_vcpu_exit_t event{reason,{0x6230100cu}};
+        unsigned skipped=99;
+        auto mask=nemDarwinExitImportMask(&event,mode&1,&skipped);
+        bool partial=mode==1 && reason!=0;
+        assert(mask==(partial ? 0x1000c : 0x17f0c));
+        assert(skipped==(partial && reason==1 ? 30 : 0));
+    }
     for(unsigned id=0;id<=4;id++) for(unsigned read=0;read<2;read++) for(unsigned rt=0;rt<=31;rt++) {
         unsigned skipped = 100;
         constexpr unsigned traps[] = {0, 0x30100c, 0x303018, 0x323018, 0x301018};
@@ -207,6 +229,206 @@ void check(){
     assert(!cpu.irq && !cpu.fiq && scans==2);
 }
 }
+namespace hv {
+using hv_return_t=int;
+using hv_vcpu_t=unsigned;
+using VBOXSTRICTRC=int;
+enum { VINF_SUCCESS=0, HV_SUCCESS=0, HV_INTERRUPT_TYPE_IRQ=0, HV_INTERRUPT_TYPE_FIQ=1,
+       HV_SYS_REG_CNTV_CTL_EL0=2, HV_SYS_REG_CNTV_CVAL_EL0=3,
+       ARMV8_CNTV_CTL_EL0_AARCH64_ENABLE=1, ARMV8_CNTV_CTL_EL0_AARCH64_IMASK=2, ARMV8_CNTV_CTL_EL0_AARCH64_ISTATUS=4 };
+struct Vm {
+    struct { struct {
+        unsigned hVCpu=0, u32GicPpiVTimer=5, u64VTimerOff=17;
+        bool fVTimerActivated=true, fVTimerOffUpdate=true;
+    } s; } nem;
+    struct { struct { unsigned CntvCtlEl0=1, CntvCValEl0=44; } GstCtx; } cpum;
+};
+using PVM=Vm*;
+using PVMCPU=Vm*;
+bool lines[2];
+unsigned calls, failAt, ctl;
+int status(){return ++calls==failAt ? -7 : 0;}
+int nemR3DarwinHvSts2Rc(int rc){return rc;}
+int hv_vcpu_set_pending_interrupt(unsigned,int i,bool on){
+    int rc=status();
+    if (!rc) lines[i]=on;
+    return rc;
+}
+int hv_vcpu_get_sys_reg(unsigned,int reg,uint64_t *v){assert(reg==2);*v=ctl;return status();}
+int hv_vcpu_set_vtimer_mask(unsigned,bool mask){assert(!mask);return status();}
+int PDMGicSetPpi(Vm*,unsigned ppi,bool on){assert(ppi==5 && !on);return status();}
+int hv_vcpu_set_vtimer_offset(unsigned,unsigned v){assert(v==17);return status();}
+int hv_vcpu_set_sys_reg(unsigned,int reg,unsigned v){assert((reg==2 && v==1)||(reg==3 && v==44));return status();}
+""" + function(nem, "struct NEMDARWINIRQSTATE\n") + ";\n" + function(nem, "static int nemDarwinSyncInterrupts(") + \
+    function(nem, "static VBOXSTRICTRC nemDarwinRearmVTimer(") + function(nem, "static int nemDarwinRestoreVTimer(") + r"""
+void check(){
+    for(unsigned mode=0;mode<2;++mode) for(unsigned seq=0;seq<4096;++seq){
+        NEMDARWINIRQSTATE state{};
+        calls=0;
+        lines[0]=lines[1]=true;
+        for(unsigned i=0;i<6;++i){
+            bool irq=seq & (1u<<(2*i)),fiq=seq & (2u<<(2*i));
+            unsigned before=calls;
+            assert(!nemDarwinSyncInterrupts(0,irq,fiq,mode?&state:nullptr));
+            assert(lines[0]==irq && lines[1]==fiq);
+            if(!mode || !i || irq || fiq) assert(calls==before+2);
+            if(i%2) lines[0]=lines[1]=false; // consumed during guest execution
+        }
+        assert(calls+state.cSkipped==12);
+    }
+    NEMDARWINIRQSTATE state{};
+    calls=0;
+    for(unsigned i=0;i<10000;++i) assert(!nemDarwinSyncInterrupts(0,false,false,&state));
+    assert(calls==2 && state.cSkipped==19998);
+    std::printf("IRQ/FIQ clears for 10000 consecutive idle entries: 20000 -> %u\n",calls);
+    for(unsigned i=1;i<=2;++i){
+        calls=0;failAt=i;
+        assert(nemDarwinSyncInterrupts(0,true,true,&state)==-7 && !state.fBothClear);
+        assert(!nemDarwinSyncInterrupts(0,false,false,&state) && calls==i+2);
+    }
+    failAt=0;
+    for(ctl=0;ctl<8;++ctl){
+        Vm v{};
+        calls=0;
+        assert(!nemDarwinRearmVTimer(&v,&v));
+        assert(v.nem.s.fVTimerActivated==(ctl==5) && calls==(ctl==5?1u:3u));
+    }
+    ctl=0;
+    for(auto fn : {nemDarwinRestoreVTimer,nemDarwinRearmVTimer}) for(unsigned i=1;i<=3;++i){
+        Vm v{};
+        calls=0;failAt=i;
+        assert(fn(&v,&v)==-7 && calls==i && v.nem.s.fVTimerActivated && v.nem.s.fVTimerOffUpdate);
+        assert(!fn(&v,&v) && calls==i+3);
+        assert(fn==nemDarwinRestoreVTimer?!v.nem.s.fVTimerOffUpdate:!v.nem.s.fVTimerActivated);
+    }
+}
+}
+namespace routing {
+#define DECL_FORCE_INLINE(t) inline t
+#define DECLHIDDEN(t) t
+#define AssertCompile(x) static_assert(x)
+#define AssertReturn(x,r) do{if(!(x)) return r;}while(0)
+#define AssertReleaseMsgFailed(x) assert(false)
+#define GIC_IS_INTR_EXT_SPI(id) ((id)>=4096 && (id)<=5119)
+#define GIC_IS_INTR_SPI(id) ((id)>=32 && (id)<=1019)
+#define GIC_IS_INTR_SGI_OR_PPI(id) ((id)<32)
+#define GIC_IS_INTR_SPECIAL(id) ((id)>=1020 && (id)<1024)
+#define GIC_IS_REG_IN_RANGE(off,base,len) ((uint32_t)(off)-(base)<(uint32_t)(len))
+#define CTX_SUFF(x) x
+#define RT_BIT_64(i) (UINT64_C(1)<<(i))
+#define VMCC_FOR_EACH_VMCPU(vm) for(auto *pVCpu : (vm)->apCpus) {
+#define VMCC_FOR_EACH_VMCPU_END(vm) }
+#define VMCPUSET_IS_PRESENT(set,id) (*(set)&(1u<<(id)))
+enum { VINF_SUCCESS=0, VERR_BUFFER_OVERFLOW=-1, GIC_IDLE_PRIORITY=255,
+       GIC_INTID_RANGE_SPI_START=32, GIC_INTID_RANGE_EXT_SPI_START=4096,
+       GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT=1023, GIC_INTR_GROUP_0=1, GIC_INTR_GROUP_1NS=2, GIC_INTR_GROUP_1S=4 };
+using irq::ASMBitFirstSetU64;
+using VBOXSTRICTRC=int;
+using VMCPUID=unsigned;
+using PCVMCPUSET=const unsigned*;
+union Bitmap { uint64_t au64[32]; uint32_t au32[64]; };
+struct GICDEV {
+    bool fAffRouting=true;
+    Bitmap IntrPending{},IntrConfig{},IntrLevel{},IntrActive{},IntrEnabled{},IntrRoutingMode{},IntrGroup{};
+    uint32_t au32IntrRouting[2048]{};
+    uint8_t abIntrPriority[2048]{};
+};
+using PCGICDEV=const GICDEV*;
+using PGICDEV=GICDEV*;
+struct GICINTR { unsigned uIntId,idxIntr,fIntrGroupMask,bPriority; };
+using PGICINTR=GICINTR*;
+struct Vm;
+struct Cpu { Vm *pVM; unsigned idCpu; uint32_t bmIntrPending[1]{}; bool irq=false; };
+using PVMCPUCC=Cpu*;
+using PCVMCPUCC=const Cpu*;
+using PGICCPU=Cpu*;
+struct Vm { const unsigned cCpus=4; Cpu *apCpus[4]; GICDEV dev; };
+using PCVMCC=const Vm*;
+unsigned visits=0;
+""" + routes + "\n" + "".join(function(gic, anchor) for anchor in (
+    "DECL_FORCE_INLINE(bool) gicBitmapGetBit(", "DECL_FORCE_INLINE(bool) gicBitmapPutBit(",
+    "static uint16_t gicDistGetIndexFromIntId(", "DECLHIDDEN(uint16_t) gicDistGetIntIdFromIndex(",
+    "DECL_FORCE_INLINE(uint64_t) gicDistGetPendingIntrAt64(",
+    "static uint16_t gicDistGetHighestPriorityPendingIntr(")) + r"""
+int gicReDistUpdateIrqState(Cpu *c){
+    ++visits;
+    c->irq=c->bmIntrPending[0] || gicDistGetHighestPriorityPendingIntr(&c->pVM->dev,c,7,nullptr)!=1023;
+    return 0;
+}
+""" + "".join(function(gic, "static VBOXSTRICTRC "+name+"(") for name in (
+    "gicDistUpdateIrqState","gicDistUpdateSpiState","gicSetSgi",
+    "gicDistReadIntrRoutingReg","gicDistWriteIntrRoutingReg")) + \
+    function(gic, "static uint16_t gicDistRoutingIndex(") + r"""
+void check(){
+    Vm v{};
+    auto *d=&v.dev;
+    Cpu cpus[4]{};
+    for(unsigned i=0;i<4;++i) v.apCpus[i]=&cpus[i],cpus[i].idCpu=i,cpus[i].pVM=&v;
+    for(unsigned off=0;off<=65532;off+=4){
+        unsigned idx=off>=0x6100 && off<0x7fe0 ? (off-0x6000)/8 :
+                     off>=0x8000 && off<0xa000 ? 1024+(off-0x8000)/8 : UINT16_MAX;
+        assert(gicDistRoutingIndex(off)==idx);
+        if(idx==UINT16_MAX) continue;
+        bool high=off&4;
+        unsigned x=high?0x80u:idx;
+        assert(!gicDistWriteIntrRoutingReg(&v,d,idx,high,x));
+    }
+    for(unsigned i=32;i<2048;++i) if(i<1020 || i>=1024){
+        uint32_t lo,hi;
+        assert(!gicDistReadIntrRoutingReg(d,i,false,&lo) && lo==i);
+        assert(!gicDistReadIntrRoutingReg(d,i,true,&hi) && hi==0x80);
+        assert(!gicDistWriteIntrRoutingReg(&v,d,i,true,0));
+    }
+    assert(visits==0);
+    auto flags=[&](){unsigned x=0;for(auto &c:cpus) if(c.irq) x|=1u<<c.idCpu;return x;};
+    for(unsigned i : {32,33,1019,1024,2047}){
+        gicDistWriteIntrRoutingReg(&v,d,i,false,2);
+        gicBitmapPutBit(d->IntrEnabled.au32,i,true);
+        gicBitmapPutBit(d->IntrLevel.au32,i,true);
+        visits=0;
+        assert(!gicDistUpdateSpiState(&v,d,i,nullptr) && visits==1 && flags()==4);
+        assert(!gicDistWriteIntrRoutingReg(&v,d,i,false,1) && flags()==2);
+        gicBitmapPutBit(d->IntrActive.au32,i,true);
+        visits=0;
+        assert(!gicDistUpdateSpiState(&v,d,i,&cpus[1]) && visits==1 && !flags());
+        gicDistWriteIntrRoutingReg(&v,d,i,false,3);
+        gicBitmapPutBit(d->IntrActive.au32,i,false);
+        visits=0;
+        assert(!gicDistUpdateSpiState(&v,d,i,&cpus[1]) && visits==4 && flags()==8);
+        for(uint32_t x : {0x80000003u,0xffu}){
+            gicDistWriteIntrRoutingReg(&v,d,i,false,x);
+            uint32_t lo;
+            assert(!gicDistReadIntrRoutingReg(d,i,false,&lo) && lo==x);
+            visits=0;
+            assert(!gicDistUpdateSpiState(&v,d,i,nullptr) && visits==4);
+        }
+        gicBitmapPutBit(d->IntrEnabled.au32,i,false);
+    }
+    std::mt19937 rng(9);
+    for(unsigned k=0;k<20000;++k){
+        unsigned i=32+rng()%128;
+        if(k<128) i=32+k;
+        if(k<128 || (rng()%5)==0) gicDistWriteIntrRoutingReg(&v,d,i,false,rng()%4);
+        gicBitmapPutBit(d->IntrEnabled.au32,i,true);
+        gicBitmapPutBit(d->IntrLevel.au32,i,rng()%16==0);
+        visits=0;
+        gicDistUpdateSpiState(&v,d,i,nullptr);
+        unsigned targeted=flags();
+        assert(visits==1);
+        gicDistUpdateIrqState(&v);
+        assert(targeted==flags());
+    }
+    *d=GICDEV{};
+    for(unsigned mask=0;mask<16;mask++){
+        for(auto &c:cpus) c.bmIntrPending[0]=0,c.irq=false;
+        visits=0;
+        assert(!gicSetSgi(cpus,&mask,7) && flags()==mask);
+        assert(visits==unsigned(!!(mask&1)+!!(mask&2)+!!(mask&4)+!!(mask&8)));
+    }
+    std::puts("4 vCPUs: 20000 SPI changes matched full scan, 4 -> 1 visits; all SGI destination masks passed");
+}
+}
+#undef AssertReturn
 namespace display {
 using UINT=unsigned;
 enum DXGI_FORMAT { DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_TYPELESS,
@@ -446,7 +668,7 @@ void check(){
 }
 }
 int main(){
-    icc::check();irq::check();pmr::check();display::check();vsync::check();gui::check();
+    icc::check();irq::check();pmr::check();hv::check();routing::check();display::check();vsync::check();gui::check();
     std::puts("ICC, IRQ, direct source guard, VSync and concurrent GUI notifications passed");
 }
 """

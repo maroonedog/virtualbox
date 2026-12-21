@@ -336,6 +336,8 @@ typedef struct NEM
     bool                        fCreatedEmts : 1;
     /** Set if hv_vm_create() was called successfully. */
     bool                        fCreatedVm   : 1;
+    /** The interrupt lines are managed by the software GIC. */
+    bool                        fSoftwareGic : 1;
     /** Set if EL2 is enabled. */
     bool                        fEl2Enabled  : 1;
     /** Set if we are running at least on macOS Sequioa 15.0. */
@@ -698,6 +700,7 @@ typedef struct NEMCPU
     STAMCOUNTER                 StatExitExcpDataAbortDirty;
     STAMCOUNTER                 StatExitExcpDataAbortToIem;
     STAMCOUNTER                 StatExitExcpSysInsn;
+    STAMCOUNTER                 StatInterruptWritesSkipped;
     STAMCOUNTER                 StatExitIccPartial;
     STAMCOUNTER                 StatExitIccGprSkipped;
     STAMCOUNTER                 StatExitExcpHvcSmcInsn;
