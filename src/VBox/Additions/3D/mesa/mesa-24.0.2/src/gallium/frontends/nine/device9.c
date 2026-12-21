@@ -1532,9 +1532,7 @@ NineDevice9_UpdateSurface( struct NineDevice9 *This,
         }
     }
 
-    NineSurface9_CopyMemToDefault(dst, src, pDestPoint, pSourceRect);
-
-    return D3D_OK;
+    return NineSurface9_CopyMemToDefault(dst, src, pDestPoint, pSourceRect);
 }
 
 HRESULT NINE_WINAPI
@@ -1617,10 +1615,11 @@ NineDevice9_UpdateTexture( struct NineDevice9 *This,
                                       &rect,
                                       dst->surfaces[l]->desc.Width,
                                       dst->surfaces[l]->desc.Height);
-            NineSurface9_CopyMemToDefault(dst->surfaces[l],
+            if (FAILED(NineSurface9_CopyMemToDefault(dst->surfaces[l],
                                           src->surfaces[m],
                                           (POINT *)&rect,
-                                          &rect);
+                                          &rect)))
+                return D3DERR_DRIVERINTERNALERROR;
             rect_minify_inclusive(&rect);
         }
         u_box_origin_2d(0, 0, &src->dirty_rect);
@@ -1644,10 +1643,11 @@ NineDevice9_UpdateTexture( struct NineDevice9 *This,
                                           &rect,
                                           dst->surfaces[l * 6 + z]->desc.Width,
                                           dst->surfaces[l * 6 + z]->desc.Height);
-                NineSurface9_CopyMemToDefault(dst->surfaces[l * 6 + z],
+                if (FAILED(NineSurface9_CopyMemToDefault(dst->surfaces[l * 6 + z],
                                               src->surfaces[m * 6 + z],
                                               (POINT *)&rect,
-                                              &rect);
+                                              &rect)))
+                    return D3DERR_DRIVERINTERNALERROR;
                 rect_minify_inclusive(&rect);
             }
             u_box_origin_2d(0, 0, &src->dirty_rect[z]);
@@ -1661,8 +1661,9 @@ NineDevice9_UpdateTexture( struct NineDevice9 *This,
         if (src->dirty_box.width == 0)
             return D3D_OK;
         for (l = 0; l <= last_dst_level; ++l, ++m)
-            NineVolume9_CopyMemToDefault(dst->volumes[l],
-                                         src->volumes[m], 0, 0, 0, NULL);
+            if (FAILED(NineVolume9_CopyMemToDefault(dst->volumes[l],
+                                         src->volumes[m], 0, 0, 0, NULL)))
+                return D3DERR_DRIVERINTERNALERROR;
         u_box_3d(0, 0, 0, 0, 0, 0, &src->dirty_box);
     } else{
         assert(!"invalid texture type");
@@ -1859,6 +1860,29 @@ NineDevice9_StretchRect( struct NineDevice9 *This,
         blit.dst.box.width != blit.src.box.width ||
         blit.dst.box.height != blit.src.box.height;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* GaDdiBlt: no CPU staging round trip for a same-format RT -> texture copy.
+     * Restrict the exception to distinct, unscaled, non-MSAA color resources. */
+    if (!scaled && dst_res != src_res && !dst->data_internal &&
+        dst->texture == D3DRTYPE_TEXTURE && !(dst->desc.Usage & D3DUSAGE_RENDERTARGET) &&
+        (src->desc.Usage & D3DUSAGE_RENDERTARGET) &&
+        src->desc.MultiSampleType == D3DMULTISAMPLE_NONE && dst->desc.MultiSampleType == D3DMULTISAMPLE_NONE &&
+        src->desc.Format == dst->desc.Format && blit.src.format == blit.dst.format &&
+        (src->desc.Format == D3DFMT_A8R8G8B8 || src->desc.Format == D3DFMT_X8R8G8B8) &&
+        blit.src.box.width > 0 && blit.src.box.height > 0 &&
+        blit.src.box.x >= 0 && blit.src.box.y >= 0 && blit.dst.box.x >= 0 && blit.dst.box.y >= 0 &&
+        (uint64_t)blit.src.box.x + blit.src.box.width <= src->desc.Width &&
+        (uint64_t)blit.src.box.y + blit.src.box.height <= src->desc.Height &&
+        (uint64_t)blit.dst.box.x + blit.dst.box.width <= dst->desc.Width &&
+        (uint64_t)blit.dst.box.y + blit.dst.box.height <= dst->desc.Height) {
+        nine_context_resource_copy_region(This, (struct NineUnknown *)dst,
+                                          (struct NineUnknown *)src,
+                                          dst_res, dst->level, &blit.dst.box,
+                                          src_res, src->level, &blit.src.box);
+        NineSurface9_MarkContainerDirty(dst);
+        return D3D_OK;
+    }
+#endif
     user_assert(!scaled || dst != src, D3DERR_INVALIDCALL);
     user_assert(!scaled ||
                 !NineSurface9_IsOffscreenPlain(dst), D3DERR_INVALIDCALL);

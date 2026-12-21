@@ -79,7 +79,9 @@ static HRESULT gaSurfaceCopyD2S(IDirect3DDevice9 *pDevice,
             Assert(hr == S_OK);
         }
 
-        hr = pSrcSurf->UnlockRect();
+        HRESULT const hrUnlock = pSrcSurf->UnlockRect();
+        if (SUCCEEDED(hr))
+            hr = hrUnlock;
         Assert(hr == S_OK);
     }
 
@@ -197,7 +199,25 @@ HRESULT APIENTRY GaDdiBlt(HANDLE hDevice, const D3DDDIARG_BLT *pData)
                     /* we support only Point & Linear, we ignore [Begin|Continue|End]PresentToDwm */
                     Assert((pData->Flags.Value & (~(0x00000100 | 0x00000200 | 0x00000400 | 0x00000001  | 0x00000002))) == 0);
 
-                    if (!pSrcRc->RcDesc.fFlags.RenderTarget || pDstRc->RcDesc.fFlags.RenderTarget)
+                    /* Nine can copy a 1:1 color region directly to a GPU texture.
+                     * Keep the old fallback for shadow-backed or incompatible resources. */
+                    RECT const &src = pData->SrcRect;
+                    RECT const &dst = pData->DstRect;
+                    bool const fDirect = pSrcRc != pDstRc
+                        && pDstRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_TEXTURE
+                        && !pDstRc->RcDesc.fFlags.Dynamic
+                        && pSrcRc->RcDesc.enmFormat == pDstRc->RcDesc.enmFormat
+                        && (pSrcRc->RcDesc.enmFormat == D3DDDIFMT_A8R8G8B8 || pSrcRc->RcDesc.enmFormat == D3DDDIFMT_X8R8G8B8)
+                        && pSrcRc->RcDesc.enmMultisampleType == D3DDDIMULTISAMPLE_NONE
+                        && pDstRc->RcDesc.enmMultisampleType == D3DDDIMULTISAMPLE_NONE
+                        && src.left >= 0 && src.top >= 0 && src.right > src.left && src.bottom > src.top
+                        && dst.left >= 0 && dst.top >= 0 && dst.right > dst.left && dst.bottom > dst.top
+                        && src.right - src.left == dst.right - dst.left && src.bottom - src.top == dst.bottom - dst.top
+                        && (UINT)src.right <= pSrcAlloc->SurfDesc.width && (UINT)src.bottom <= pSrcAlloc->SurfDesc.height
+                        && (UINT)dst.right <= pDstRc->aAllocations[pData->DstSubResourceIndex].SurfDesc.width
+                        && (UINT)dst.bottom <= pDstRc->aAllocations[pData->DstSubResourceIndex].SurfDesc.height;
+                    bool const fNeedsStaging = pSrcRc->RcDesc.fFlags.RenderTarget && !pDstRc->RcDesc.fFlags.RenderTarget;
+                    if (!fNeedsStaging || fDirect)
                     {
                         /** @todo It seems that Gallium flips the image vertically if scaling is applied.
                          * In this case the SVGA driver draws a quad using the source as texture
@@ -213,9 +233,9 @@ HRESULT APIENTRY GaDdiBlt(HANDLE hDevice, const D3DDDIARG_BLT *pData)
                          * At the moment NineDevice9_StretchRect includes VBox hack, see "Hack. Flip src Y."
                          */
                         hr = pDevice9If->StretchRect(pSrcSurfIf, &pData->SrcRect, pDstSurfIf, &pData->DstRect, Filter);
-                        Assert(hr == S_OK);
+                        Assert(hr == S_OK || (fNeedsStaging && hr == D3DERR_INVALIDCALL));
                     }
-                    else
+                    if (fNeedsStaging && (!fDirect || hr == D3DERR_INVALIDCALL))
                     {
                         /* If src is a render target and destination is not, StretchRect will fail.
                          * Instead use a very slow path: GetRenderTargetData + UpdateSurface with a tmp surface.
@@ -276,6 +296,82 @@ HRESULT APIENTRY GaDdiBlt(HANDLE hDevice, const D3DDDIARG_BLT *pData)
     return hr;
 }
 
+/* Nine derives every SYSTEMMEM offset from level zero. Windows can instead
+ * supply separate pointers and independently padded pitches for each mip. */
+static bool gaSharedAlphaLayout(PVBOXWDDMDISP_RESOURCE pRc, UINT cbPixel)
+{
+    UINT width = pRc->aAllocations[0].SurfDesc.d3dWidth;
+    uintptr_t const base = (uintptr_t)pRc->aAllocations[0].pvMem;
+    uintptr_t address = base;
+    for (UINT i = 0; i < pRc->cAllocations; ++i)
+    {
+        PVBOXWDDMDISP_ALLOCATION p = &pRc->aAllocations[i];
+        uint64_t const pitch = ((uint64_t)width * cbPixel + 3) & ~(uint64_t)3;
+        if (!address || (uintptr_t)p->pvMem != address || pitch != p->SurfDesc.pitch)
+            return false;
+        uint64_t const size = pitch * p->SurfDesc.height;
+        if (size > UINTPTR_MAX - address || size > UINT32_MAX - (address - base))
+            return false;
+        address += (uintptr_t)size;
+        width = width > 1 ? width / 2 : 1;
+    }
+    return true;
+}
+
+/* Use a one-level view of this allocation, without inferring its address
+ * from the previous mip. Only unaligned rows require a CPU copy. */
+static HRESULT gaUploadMip(IDirect3DDevice9 *pDevice, PVBOXWDDMDISP_ALLOCATION p,
+                           RECT const *pRect, IDirect3DSurface9 *pDst, POINT const *pPoint)
+{
+    if (   pRect->left < 0 || pRect->top < 0 || pRect->right <= pRect->left || pRect->bottom <= pRect->top
+        || (UINT)pRect->right > p->SurfDesc.width || (UINT)pRect->bottom > p->SurfDesc.height)
+        return E_INVALIDARG;
+    UINT const pitch = p->SurfDesc.pitch;
+    UINT const end = vboxWddmCalcRowSize(0, pRect->right, p->SurfDesc.format);
+    UINT const cbRow = vboxWddmCalcRowSize(pRect->left, pRect->right, p->SurfDesc.format);
+    if (!p->pvMem || !cbRow || cbRow > end || pitch < end || (uint64_t)(pRect->bottom - 1) * pitch + end > p->SurfDesc.cbSize)
+        return E_INVALIDARG;
+
+    HANDLE hMem = p->pvMem;
+    bool const fShare = !(pitch & 3)
+                     && vboxWddmCalcRowSize(0, p->SurfDesc.d3dWidth, p->SurfDesc.format) == pitch;
+    IDirect3DTexture9 *pTex = NULL;
+    HRESULT hr = pDevice->CreateTexture(fShare ? p->SurfDesc.d3dWidth : p->SurfDesc.width,
+                                        p->SurfDesc.height, 1, 0, vboxDDI2D3DFormat(p->SurfDesc.format),
+                                        D3DPOOL_SYSTEMMEM, &pTex, fShare ? &hMem : NULL);
+    if (FAILED(hr))
+        return hr;
+    if (!fShare)
+    {
+        D3DLOCKED_RECT lock;
+        hr = pTex->LockRect(0, &lock, pRect, 0);
+        if (SUCCEEDED(hr))
+        {
+            if (!lock.pBits || lock.Pitch <= 0 || (UINT)lock.Pitch < cbRow)
+                hr = E_FAIL;
+            else
+                for (UINT y = 0; y < (UINT)(pRect->bottom - pRect->top); ++y)
+                    memcpy((uint8_t *)lock.pBits + (size_t)y * lock.Pitch,
+                           (uint8_t const *)p->pvMem + (size_t)(pRect->top + y) * pitch + (end - cbRow), cbRow);
+            HRESULT const hrUnlock = pTex->UnlockRect(0);
+            if (SUCCEEDED(hr))
+                hr = hrUnlock;
+        }
+    }
+    if (SUCCEEDED(hr))
+    {
+        IDirect3DSurface9 *pSrc = NULL;
+        hr = pTex->GetSurfaceLevel(0, &pSrc);
+        if (SUCCEEDED(hr))
+        {
+            hr = pDevice->UpdateSurface(pSrc, pRect, pDst, pPoint);
+            pSrc->Release();
+        }
+    }
+    pTex->Release();
+    return hr;
+}
+
 HRESULT APIENTRY GaDdiTexBlt(HANDLE hDevice, const D3DDDIARG_TEXBLT *pData)
 {
     VBOXVDBG_BREAK_DDI();
@@ -306,15 +402,19 @@ HRESULT APIENTRY GaDdiTexBlt(HANDLE hDevice, const D3DDDIARG_TEXBLT *pData)
 /// @todo    VBOXVDBG_CHECK_SMSYNC(pDstRc);
 /// @todo    VBOXVDBG_CHECK_SMSYNC(pSrcRc);
 
-    if (   pSrcRc->aAllocations[0].SurfDesc.d3dWidth == pDstRc->aAllocations[0].SurfDesc.d3dWidth
-        && pSrcRc->aAllocations[0].SurfDesc.height   == pDstRc->aAllocations[0].SurfDesc.height
-        && pSrcRc->RcDesc.enmFormat == pDstRc->RcDesc.enmFormat
-        && pData->DstPoint.x   == 0
-        && pData->DstPoint.y   == 0
-        && pData->SrcRect.left == 0
-        && pData->SrcRect.top  == 0
-        && pData->SrcRect.right - pData->SrcRect.left == (LONG)pSrcRc->aAllocations[0].SurfDesc.width
-        && pData->SrcRect.bottom - pData->SrcRect.top == (LONG)pSrcRc->aAllocations[0].SurfDesc.height)
+    bool const fFull = pSrcRc->RcDesc.enmFormat == pDstRc->RcDesc.enmFormat
+        && pSrcRc->aAllocations[0].SurfDesc.width == pDstRc->aAllocations[0].SurfDesc.width
+        && pSrcRc->aAllocations[0].SurfDesc.height == pDstRc->aAllocations[0].SurfDesc.height
+        && pData->DstPoint.x == 0 && pData->DstPoint.y == 0
+        && pData->SrcRect.left == 0 && pData->SrcRect.top == 0
+        && pData->SrcRect.right == (LONG)pSrcRc->aAllocations[0].SurfDesc.width
+        && pData->SrcRect.bottom == (LONG)pSrcRc->aAllocations[0].SurfDesc.height;
+    bool const f2D = pSrcRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_TEXTURE
+                  && pDstRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_TEXTURE;
+    D3DDDIFORMAT const fmt = pSrcRc->RcDesc.enmFormat;
+    UINT const cbPixel = fmt == D3DDDIFMT_A4L4 ? 1 : (fmt == D3DDDIFMT_A8L8 || fmt == D3DDDIFMT_A4R4G4B4 ? 2 : 0);
+    bool const fSeparate = f2D && cbPixel && !gaSharedAlphaLayout(pSrcRc, cbPixel);
+    if (fFull && !fSeparate && pSrcRc->aAllocations[0].SurfDesc.d3dWidth == pDstRc->aAllocations[0].SurfDesc.d3dWidth)
     {
         IDirect3DBaseTexture9 *pD3DIfSrcTex = (IDirect3DBaseTexture9*)pSrcRc->aAllocations[0].pD3DIf;
         IDirect3DBaseTexture9 *pD3DIfDstTex = (IDirect3DBaseTexture9*)pDstRc->aAllocations[0].pD3DIf;
@@ -329,13 +429,16 @@ HRESULT APIENTRY GaDdiTexBlt(HANDLE hDevice, const D3DDDIARG_TEXBLT *pData)
         if (pSrcRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_TEXTURE)
         {
             IDirect3DTexture9 *p = (IDirect3DTexture9 *)pD3DIfSrcTex;
-            p->AddDirtyRect(&pData->SrcRect);
+            hr = p->AddDirtyRect(&pData->SrcRect);
         }
         else if (pSrcRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_CUBE_TEXTURE)
         {
             IDirect3DCubeTexture9 *p = (IDirect3DCubeTexture9 *)pD3DIfSrcTex;
-            p->AddDirtyRect((D3DCUBEMAP_FACES)pData->CubeMapFace, &pData->SrcRect);
+            hr = p->AddDirtyRect((D3DCUBEMAP_FACES)pData->CubeMapFace, &pData->SrcRect);
         }
+
+        if (FAILED(hr))
+            return hr;
 
         VBOXVDBG_CHECK_TEXBLT(
                 hr = pDevice9If->UpdateTexture(pD3DIfSrcTex, pD3DIfDstTex); Assert(hr == S_OK),
@@ -348,27 +451,37 @@ HRESULT APIENTRY GaDdiTexBlt(HANDLE hDevice, const D3DDDIARG_TEXBLT *pData)
     {
         Assert(pDstRc->aAllocations[0].enmD3DIfType != VBOXDISP_D3DIFTYPE_VOLUME_TEXTURE);
         Assert(pSrcRc->aAllocations[0].enmD3DIfType != VBOXDISP_D3DIFTYPE_VOLUME_TEXTURE);
-        Assert(pDstRc->RcDesc.MipLevels == 1);
-        Assert(pSrcRc->RcDesc.MipLevels == 1);
-
-        /// @todo Miplevels
-        IDirect3DSurface9 *pSrcSurfIf = NULL;
-        IDirect3DSurface9 *pDstSurfIf = NULL;
-        hr = VBoxD3DIfSurfGet(pDstRc, 0, &pDstSurfIf);
-        Assert(hr == S_OK);
-        if (hr == S_OK)
+        /* Copy each matching legacy alpha mip at its logical width. Do not
+         * create standalone textures for sub-block compressed mip levels. */
+        UINT const cLevels = fFull && f2D && cbPixel ? (pSrcRc->cAllocations < pDstRc->cAllocations
+                                           ? pSrcRc->cAllocations : pDstRc->cAllocations) : 1;
+        for (UINT i = 0; i < cLevels && SUCCEEDED(hr); ++i)
         {
-            hr = VBoxD3DIfSurfGet(pSrcRc, 0, &pSrcSurfIf);
-            Assert(hr == S_OK);
-            if (hr == S_OK)
+            RECT rect = pData->SrcRect;
+            if (i)
             {
-                VBOXVDBG_CHECK_TEXBLT(hr = pDevice9If->UpdateSurface(pSrcSurfIf, &pData->SrcRect, pDstSurfIf, &pData->DstPoint);
-                                      Assert(hr == S_OK),
-                                      pSrcRc, &pData->SrcRect,
-                                      pDstRc, &pData->DstPoint);
-                pSrcSurfIf->Release();
+                rect.right = (LONG)pSrcRc->aAllocations[i].SurfDesc.width;
+                rect.bottom = (LONG)pSrcRc->aAllocations[i].SurfDesc.height;
             }
-            pDstSurfIf->Release();
+            IDirect3DSurface9 *pSrcSurfIf = NULL;
+            IDirect3DSurface9 *pDstSurfIf = NULL;
+            hr = VBoxD3DIfSurfGet(pDstRc, i, &pDstSurfIf);
+            if (SUCCEEDED(hr))
+            {
+                if (fSeparate)
+                    hr = gaUploadMip(pDevice9If, &pSrcRc->aAllocations[i], &rect, pDstSurfIf, &pData->DstPoint);
+                else
+                {
+                    hr = VBoxD3DIfSurfGet(pSrcRc, i, &pSrcSurfIf);
+                    if (SUCCEEDED(hr))
+                    {
+                        VBOXVDBG_CHECK_TEXBLT(hr = pDevice9If->UpdateSurface(pSrcSurfIf, &rect, pDstSurfIf, &pData->DstPoint),
+                                              pSrcRc, &rect, pDstRc, &pData->DstPoint);
+                        pSrcSurfIf->Release();
+                    }
+                }
+                pDstSurfIf->Release();
+            }
         }
     }
 

@@ -129,7 +129,7 @@ HRESULT
 NineSurface9_UploadSelf( struct NineSurface9 *This,
                          const struct pipe_box *damaged );
 
-void
+HRESULT
 NineSurface9_CopyMemToDefault( struct NineSurface9 *This,
                                struct NineSurface9 *From,
                                const POINT *pDestPoint,

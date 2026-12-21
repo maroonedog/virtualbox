@@ -426,6 +426,24 @@ vmw_swc_reserve(struct svga_winsys_context *swc,
    return vswc->command.buffer + vswc->command.used;
 }
 
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+static bool
+vmw_swc_batch_idle(struct svga_winsys_context *swc)
+{
+   const struct vmw_svga_winsys_context *v = vmw_svga_winsys_context(swc);
+#ifdef DEBUG
+   if (v->must_flush)
+      return false;
+#endif
+   return !v->command.used && !v->command.reserved && !v->reserved_fence &&
+          !v->surface.used && !v->surface.staged && !v->surface.reserved &&
+          !v->shader.used && !v->shader.staged && !v->shader.reserved &&
+          !v->region.used && !v->region.staged && !v->region.reserved &&
+          v->batch_error == PIPE_OK && !v->preemptive_flush &&
+          swc->imported_fence_fd == -1 && !(swc->hints & SVGA_HINT_FLAG_EXPORT_FENCE_FD);
+}
+#endif
+
 static unsigned
 vmw_swc_get_command_buffer_size(struct svga_winsys_context *swc)
 {
@@ -871,6 +889,9 @@ vmw_svga_winsys_context_create(struct svga_winsys_screen *sws)
    vswc->base.destroy = vmw_swc_destroy;
    vswc->base.reserve = vmw_swc_reserve;
    vswc->base.get_command_buffer_size = vmw_swc_get_command_buffer_size;
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+   vswc->base.batch_idle = vmw_swc_batch_idle;
+#endif
    vswc->base.surface_relocation = vmw_swc_surface_relocation;
    vswc->base.region_relocation = vmw_swc_region_relocation;
    vswc->base.mob_relocation = vmw_swc_mob_relocation;

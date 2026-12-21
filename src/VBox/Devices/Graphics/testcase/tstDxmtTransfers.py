@@ -123,9 +123,12 @@ class DxmtTransfers(unittest.TestCase):
         mixed = body(air, "sample_with_border")
         self.assertIn("ir.CreateFAdd(lo, ir.CreateFMul(ir.CreateFSub(hi, lo), c))", mixed)
         self.assertIn("auto *rgb = black;", mixed)
-        self.assertIn("i < 3", mixed)
+        self.assertEqual(mixed.count("i < 4"), 2)
+        self.assertIn("ir.CreateLShr(sampler.b, 32)", mixed)
+        self.assertIn("std::bit_cast<uint32_t>(border[3])", read("dxmt/dxmt_context.hpp"))
         self.assertLess(mixed.index("CreateCondBr(enabled"), mixed.index("args[1] = sampler.white"))
-        self.assertEqual(air.count("co_return sample_with_border("), 2)
+        self.assertEqual(air.count("co_return sample_with_border("), 3)
+        self.assertIn("channels[gather_channel < 4 ? gather_channel : i]", mixed)
         # Compare bilinear filtering at the edge and corner to a D3D RGBA reference.
         for rgb in ((1, 1, 1), (0, 0, 0), (0.2, 0.45, 0.9)):
             for texel in ((1, 1, 1, 1), (0.9, 0.3, 0.1, 0.25), (0, 0, 1, 0)):
@@ -134,9 +137,11 @@ class DxmtTransfers(unittest.TestCase):
                         inside = x * y
                         black = [v * inside for v in texel]
                         white = [v + (1 - inside) for v in black]
-                        result = [b + (w - b) * c for b, w, c in zip(black, white, rgb)] + [black[3]]
-                        for value, source, border in zip(result, texel, (*rgb, 0)):
-                            self.assertAlmostEqual(value, source * inside + border * (1 - inside))
+                        for alpha in (0, 0.25, 0.5, 1):
+                            rgba = (*rgb, alpha)
+                            result = [b + (w - b) * c for b, w, c in zip(black, white, rgba)]
+                            for value, source, border in zip(result, texel, rgba):
+                                self.assertAlmostEqual(value, source * inside + border * (1 - inside))
 
     def test_sampler_arguments(self):
         header = read("dxmt/dxmt_context.hpp")
@@ -158,8 +163,8 @@ class DxmtTransfers(unittest.TestCase):
         self.assertIn("out[2] = binding.white_id;", ctx)
         self.assertIn("add(3); // Sampler", read("d3d11/d3d11_metallib_cache.hpp"))
         bb = read("airconv/dxbc_converter_basicblock.cpp")
-        self.assertEqual(bb.count("sampler_h.white = co_yield border(0);"), 4)
-        self.assertEqual(bb.count("sampler_h.b = co_yield border(2);"), 4)
+        self.assertEqual(bb.count("sampler_h.white = co_yield border(0);"), 5)
+        self.assertEqual(bb.count("sampler_h.b = co_yield border(2);"), 5)
 
     def test_sampler_rebinding_and_failure(self):
         impl = read("d3d11/d3d11_context_impl.cpp")
@@ -273,7 +278,7 @@ class DxmtTransfers(unittest.TestCase):
 
     def test_single_sample_border_coverage(self):
         air = read("airconv/air_operations.cpp")
-        self.assertIn("if (is_2d && sampler.zero_offset)", air)
+        self.assertIn("if (color && is_2d && sampler.zero_offset && gather_channel == 4)", air)
         self.assertIn("auto *outside = ir.CreateFSub(one, coverage);", air)
         self.assertIn("ir.CreateFMul(outside, c)", air)
         self.assertIn("simple_rgb = black;", air)
@@ -321,7 +326,7 @@ class DxmtTransfers(unittest.TestCase):
         self.assertLess(air.index("SetInsertPoint(fallback)"), air.index("args[1] = sampler.white"))
         bb = read("airconv/dxbc_converter_basicblock.cpp")
         self.assertEqual(bb.count("sampler_h.zero_offset = !sample.offsets[0] && !sample.offsets[1];"), 4)
-        self.assertEqual(bb.count("sampler_h.texture_metadata = co_yield res_metadata(nullptr);"), 4)
+        self.assertEqual(bb.count("sampler_h.texture_metadata = co_yield res_metadata(nullptr);"), 5)
 
     def test_cached_mip_dimensions_and_residency(self):
         tex = read("dxmt/dxmt_texture.cpp")

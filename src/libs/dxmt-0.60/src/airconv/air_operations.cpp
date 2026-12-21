@@ -486,16 +486,16 @@ auto get_operation_info(MSLTexture texture
 }
 
 // Filtering is linear in the border color. Two otherwise identical samples
-// give B (transparent black) and W (opaque white). For a transparent border
-// with color C, RGB = B + (W - B) * C, while alpha must come from B alone.
+// give B (transparent black) and W (opaque white). For a custom border
+// with color C, RGBA = B + (W - B) * C, including fractional alpha.
 static pvalue sample_with_border(
   AIRBuilderContext &ctx, llvm::FunctionCallee fn, std::vector<pvalue> &args,
-  FilteredSampler sampler, llvm::Type *sample_type, TextureKind kind, pvalue coord
+  FilteredSampler sampler, llvm::Type *sample_type, TextureKind kind, pvalue coord,
+  unsigned gather_channel = 4
 ) {
   auto &ir = ctx.builder;
   auto *base = ir.CreateCall(fn, args);
-  if (sample_type != ctx.types._float4)
-    return base;
+  const bool color = sample_type == ctx.types._float4;
 
   // The flag is uniform across the draw. Ordinary samplers do not issue
   // the extra texture read, and implicit derivatives stay in uniform flow.
@@ -518,8 +518,8 @@ static pvalue sample_with_border(
   ir.SetInsertPoint(custom);
   llvm::BasicBlock *simple = nullptr;
   pvalue simple_rgb = nullptr;
-  pvalue channels[] = {sampler.rg, ir.CreateLShr(sampler.rg, 32), sampler.b};
-  if (is_2d && sampler.zero_offset) {
+  pvalue channels[] = {sampler.rg, ir.CreateLShr(sampler.rg, 32), sampler.b, ir.CreateLShr(sampler.b, 32)};
+  if (color && is_2d && sampler.zero_offset && gather_channel == 4) {
     // Point filtering selects the border independently of mip size. Linear
     // filtering has a known footprint only for a single mip and no anisotropy.
     auto *point = has_flag(SM50_BORDER_POINT);
@@ -551,7 +551,7 @@ static pvalue sample_with_border(
     }
     auto *outside = ir.CreateFSub(one, coverage);
     simple_rgb = black;
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 4; ++i) {
       auto *c = ir.CreateBitCast(ir.CreateTrunc(channels[i], ctx.types._int), ctx.types._float);
       auto *mixed = ir.CreateFAdd(ir.CreateExtractElement(black, i), ir.CreateFMul(outside, c));
       simple_rgb = ir.CreateInsertElement(simple_rgb, mixed, i);
@@ -563,12 +563,23 @@ static pvalue sample_with_border(
   args[1] = sampler.white;
   auto *white = ir.CreateExtractValue(ir.CreateCall(fn, args), {0});
   auto *rgb = black;
-  for (unsigned i = 0; i < 3; ++i) {
-    auto *c = ir.CreateBitCast(ir.CreateTrunc(channels[i], ctx.types._int), ctx.types._float);
-    auto *lo = ir.CreateExtractElement(black, i);
-    auto *hi = ir.CreateExtractElement(white, i);
-    auto *mixed = ir.CreateFAdd(lo, ir.CreateFMul(ir.CreateFSub(hi, lo), c));
-    rgb = ir.CreateInsertElement(rgb, mixed, i);
+  if (sample_type == ctx.types._float) {
+    // Non-comparison depth reads use the red component.
+    auto *red = ir.CreateBitCast(ir.CreateTrunc(channels[0], ctx.types._int), ctx.types._float);
+    rgb = ir.CreateFAdd(black, ir.CreateFMul(ir.CreateFSub(white, black), red));
+  } else if (!color) {
+    // Preserve the previous Metal fallback for integer gather. No float interpolation.
+    auto *alpha = ir.CreateTrunc(channels[3], ctx.types._int);
+    rgb = ir.CreateSelect(ir.CreateICmpNE(ir.CreateAnd(alpha, ir.getInt32(0x7fffffff)), ir.getInt32(0)), white, black);
+  } else {
+    for (unsigned i = 0; i < 4; ++i) {
+      // Gather returns four neighboring values of a single selected channel.
+      auto *c = ir.CreateBitCast(ir.CreateTrunc(channels[gather_channel < 4 ? gather_channel : i], ctx.types._int), ctx.types._float);
+      auto *lo = ir.CreateExtractElement(black, i);
+      auto *hi = ir.CreateExtractElement(white, i);
+      auto *mixed = ir.CreateFAdd(lo, ir.CreateFMul(ir.CreateFSub(hi, lo), c));
+      rgb = ir.CreateInsertElement(rgb, mixed, i);
+    }
   }
   ir.CreateBr(done);
   ir.SetInsertPoint(done);
@@ -852,8 +863,8 @@ AIRBuilderResult call_sample_compare(
 }
 
 AIRBuilderResult call_gather(
-  MSLTexture texture_type, pvalue handle, pvalue sampler_handle, pvalue coord,
-  pvalue array_index, pvalue offset, pvalue component
+  MSLTexture texture_type, pvalue handle, FilteredSampler sampler, pvalue coord,
+  pvalue array_index, pvalue offset, unsigned component
 ) {
   auto ctx = co_yield get_context();
   using namespace llvm;
@@ -884,7 +895,7 @@ AIRBuilderResult call_gather(
   args_value.push_back(handle);
 
   args_type.push_back(types._sampler->getPointerTo(2));
-  args_value.push_back(sampler_handle);
+  args_value.push_back(sampler.base);
 
   if (op_info.is_depth) {
     args_type.push_back(types._int);
@@ -913,7 +924,7 @@ AIRBuilderResult call_gather(
   /* component */
   if (!op_info.is_depth) {
     args_type.push_back(types._int);
-    args_value.push_back(component ? component : ctx.builder.getInt32(0));
+    args_value.push_back(ctx.builder.getInt32(component));
   }
 
   /* access: always 0 = sample */
@@ -925,7 +936,8 @@ AIRBuilderResult call_gather(
   auto fn = module.getOrInsertFunction(
     fn_name, llvm::FunctionType::get(return_type, args_type, false), att
   );
-  co_return ctx.builder.CreateCall(fn, args_value);
+  co_return sample_with_border(ctx, fn, args_value, sampler, op_info.gather_type,
+                               texture_type.resource_kind_logical, coord, op_info.is_depth ? 0 : component);
 }
 
 AIRBuilderResult call_gather_compare(

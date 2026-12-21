@@ -4550,12 +4550,7 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
 #endif
             for (uint32_t i = 0; i < cRects; ++i)
             {
-                SVGASignedRect const &updateRect = aRects[i];
                 p->aUpdates[p->idxLastUpdate].u64ReadbackFence = 0;
-
-                vmsvgaR3UpdateScreen(pThisCC, pScreen,
-                                     updateRect.left, updateRect.top,
-                                     updateRect.right - updateRect.left, updateRect.bottom - updateRect.top);
 
                 /* Next update. */
                 p->idxLastUpdate = (p->idxLastUpdate + 1) % RT_ELEMENTS(p->aUpdates);
@@ -4569,6 +4564,15 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
 #endif
             p->fReadingBack = false;
             dxSubmitScreenReadback(pScreen, pDXDevice);
+            /* All copies are complete and aRects is a private snapshot.
+             * Start the next GPU transfer before calling into the GUI. */
+            for (uint32_t i = 0; i < cRects; ++i)
+            {
+                SVGASignedRect const &updateRect = aRects[i];
+                vmsvgaR3UpdateScreen(pThisCC, pScreen,
+                                     updateRect.left, updateRect.top,
+                                     updateRect.right - updateRect.left, updateRect.bottom - updateRect.top);
+            }
         }
     }
 }
@@ -4896,7 +4900,7 @@ static DECLCALLBACK(bool) vmsvga3dBackProcessPendingTasks(PVGASTATE pThis, PVGAS
 #ifdef VBOX_WITH_DXMT
         /* Bound the extra wakeups even if the GPU stops responding. */
         VMSVGAHWSCREEN const *p = pScreen->pHwScreen;
-        if (p && p->fReadingBack && RTTimeNanoTS() - p->nsReadbackStarted < UINT64_C(5000000))
+        if (p && p->fReadingBack && RTTimeNanoTS() - p->nsReadbackStarted < UINT64_C(32000000))
             fPollSoon = true;
 #endif
     }
@@ -4994,6 +4998,55 @@ static bool dxCanUploadColor2D(PVMSVGA3DSURFACE pSurface)
     }
 }
 
+/* This path is only for complete rows supplied by TransferFromBuffer.
+ * Do not relax the dynamic Map/Unmap eligibility checks for block textures. */
+static bool dxUploadLayout(PVMSVGA3DSURFACE pSurface, uint32_t &block, uint32_t &bytes)
+{
+    if (dxCanUploadColor2D(pSurface))
+    {
+        block = 1;
+        bytes = 4;
+        return true;
+    }
+    PVMSVGA3DBACKENDSURFACE const p = pSurface->pBackendSurface;
+    if (   !p || p->enmResType != VMSVGA3D_RESTYPE_TEXTURE_2D || !p->u.pResource
+        || p->enmD3D11Usage != D3D11_USAGE_DEFAULT || pSurface->multiSampleCount > 1
+        || (pSurface->f.surfaceFlags & SVGA3D_SURFACE_BIND_DEPTH_STENCIL))
+        return false;
+    block = 1;
+    switch (p->enmDxgiFormat)
+    {
+        case DXGI_FORMAT_A8_UNORM:
+        case DXGI_FORMAT_R8_UNORM:
+        case DXGI_FORMAT_R8_TYPELESS:
+            bytes = 1;
+            break;
+        case DXGI_FORMAT_B5G5R5A1_UNORM:
+        case DXGI_FORMAT_B5G6R5_UNORM:
+            bytes = 2;
+            break;
+        case DXGI_FORMAT_BC1_TYPELESS:
+        case DXGI_FORMAT_BC1_UNORM:
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
+            block = 4;
+            bytes = 8;
+            break;
+        case DXGI_FORMAT_BC2_TYPELESS:
+        case DXGI_FORMAT_BC2_UNORM:
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
+        case DXGI_FORMAT_BC3_TYPELESS:
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
+            block = 4;
+            bytes = 16;
+            break;
+        default:
+            return false;
+    }
+    return pSurface->cxBlock == block && pSurface->cyBlock == block
+        && pSurface->cbBlock == bytes && pSurface->cbPitchBlock == bytes;
+}
+
 static DECLCALLBACK(int) vmsvga3dBackUploadTexture2D(PVGASTATECC pThisCC, SVGA3dSurfaceImageId const *pImage,
                                                      SVGA3dBox const *pBox, VMSVGA3D_MAPPED_SURFACE const *pBuffer,
                                                      uint32_t offBuffer, uint32_t cbPitch)
@@ -5003,7 +5056,8 @@ static DECLCALLBACK(int) vmsvga3dBackUploadTexture2D(PVGASTATECC pThisCC, SVGA3d
     PVMSVGA3DSURFACE pSurface;
     int rc = vmsvga3dSurfaceFromSid(pState, pImage->sid, &pSurface);
     AssertRCReturn(rc, rc);
-    if (!dxCanUploadColor2D(pSurface) || pBox->z != 0 || pBox->d != 1)
+    uint32_t block, bytes;
+    if (!dxUploadLayout(pSurface, block, bytes) || pBox->z != 0 || pBox->d != 1)
         return VERR_NOT_SUPPORTED;
 
     PVMSVGA3DMIPMAPLEVEL pMip;
@@ -5011,19 +5065,30 @@ static DECLCALLBACK(int) vmsvga3dBackUploadTexture2D(PVGASTATECC pThisCC, SVGA3d
     ASSERT_GUEST_RETURN(RT_SUCCESS(rc), rc);
     SVGA3dBox box = *pBox;
     vmsvgaR3ClipBox(&pMip->mipmapSize, &box);
-    ASSERT_GUEST_RETURN(box.w && box.h && box.w <= UINT32_MAX / 4, VERR_INVALID_PARAMETER);
-    uint32_t const cbRow = box.w * 4;
+    ASSERT_GUEST_RETURN(box.w && box.h, VERR_INVALID_PARAMETER);
+    if (   box.x % block || box.y % block
+        || (box.w % block && box.x + box.w != pMip->mipmapSize.width)
+        || (box.h % block && box.y + box.h != pMip->mipmapSize.height))
+        return VERR_NOT_SUPPORTED;
+    uint32_t const cColumns = (box.w - 1) / block + 1;
+    uint32_t const cRows = (box.h - 1) / block + 1;
+    ASSERT_GUEST_RETURN(cColumns <= UINT32_MAX / bytes, VERR_INVALID_PARAMETER);
+    uint32_t const cbRow = cColumns * bytes;
     if (!cbPitch)
         cbPitch = cbRow;
     if (cbPitch < cbRow)
         return VERR_NOT_SUPPORTED; /* Preserve the existing short-row copy path. */
-    uint64_t const cbRead = (uint64_t)(box.h - 1) * cbPitch + cbRow;
+    uint64_t const cbRead = (uint64_t)(cRows - 1) * cbPitch + cbRow;
     ASSERT_GUEST_RETURN(offBuffer <= pBuffer->cbRow && cbRead <= pBuffer->cbRow - offBuffer, VERR_INVALID_PARAMETER);
     RT_UNTRUSTED_VALIDATED_FENCE();
 
     DXDEVICE *pDevice = dxDeviceGet(pState);
     AssertReturn(pDevice->pImmediateContext, VERR_INVALID_STATE);
-    D3D11_BOX const dst = { box.x, box.y, 0, box.x + box.w, box.y + box.h, 1 };
+    /* Metal may have a block-rounded base level. Include the complete
+     * last BC block; DXMT clamps to the actual mip size for small mips. */
+    ASSERT_GUEST_RETURN(cColumns <= (UINT32_MAX - box.x) / block && cRows <= (UINT32_MAX - box.y) / block,
+                        VERR_INVALID_PARAMETER);
+    D3D11_BOX const dst = { box.x, box.y, 0, box.x + cColumns * block, box.y + cRows * block, 1 };
     UINT const iSubresource = D3D11CalcSubresource(pImage->mipmap, pImage->face, pSurface->cLevels);
     pDevice->pImmediateContext->UpdateSubresource(pSurface->pBackendSurface->u.pResource, iSubresource, &dst,
                                                  (uint8_t const *)pBuffer->pvData + offBuffer, cbPitch, 0);
@@ -8556,7 +8621,7 @@ static int dxEnsureUnorderedAccessView(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT p
 
 
 #ifdef DX_STATE_TRACKER
-static void dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
+static int dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
 {
     /*
      * Ensure that all views exist.
@@ -8570,7 +8635,7 @@ static void dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pD
     {
         DXVIEW *pDXView;
         rc = dxEnsureDepthStencilView(pThisCC, pDXContext, viewId, &pDXView);
-        AssertRC(rc);
+        AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
         if (RT_SUCCESS(rc))
@@ -8594,7 +8659,7 @@ static void dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pD
         {
             DXVIEW *pDXView;
             rc = dxEnsureRenderTargetView(pThisCC, pDXContext, viewId, &pDXView);
-            AssertContinue(RT_SUCCESS(rc));
+            AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
             SVGACOTableDXRTViewEntry const *pRTViewEntry = &pDXContext->cot.paRTView[viewId];
@@ -8616,7 +8681,7 @@ static void dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pD
         {
             DXVIEW *pDXView;
             rc = dxEnsureUnorderedAccessView(pThisCC, pDXContext, viewId, &pDXView);
-            AssertContinue(RT_SUCCESS(rc));
+            AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
             SVGACOTableDXUAViewEntry const *pUAViewEntry = &pDXContext->cot.paUAView[viewId];
@@ -8635,7 +8700,7 @@ static void dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pD
         {
             DXVIEW *pDXView;
             rc = dxEnsureUnorderedAccessView(pThisCC, pDXContext, viewId, &pDXView);
-            AssertContinue(RT_SUCCESS(rc));
+            AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
             SVGACOTableDXUAViewEntry const *pUAViewEntry = &pDXContext->cot.paUAView[viewId];
@@ -8657,7 +8722,7 @@ static void dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pD
             {
                 DXVIEW *pDXView;
                 rc = dxEnsureShaderResourceView(pThisCC, pDXContext, viewId, &pDXView);
-                AssertContinue(RT_SUCCESS(rc));
+                AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
                 SVGACOTableDXSRViewEntry const *pSRViewEntry = &pDXContext->cot.paSRView[viewId];
@@ -8694,7 +8759,7 @@ static void dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pD
             PVMSVGA3DSURFACE pSurface;
             ID3D11Resource *pResource;
             rc = dxEnsureResource(pThisCC, pDXContext->svgaDXContext.inputAssembly.vertexBuffers[i].bufferId, &pSurface, &pResource);
-            AssertRC(rc);
+            AssertRCReturn(rc, rc);
 
             if (RT_SUCCESS(rc) && pSurface->pBackendSurface->enmResType == VMSVGA3D_RESTYPE_BUFFER)
             {
@@ -8726,7 +8791,7 @@ static void dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pD
         PVMSVGA3DSURFACE pSurface;
         ID3D11Resource *pResource;
         rc = dxEnsureResource(pThisCC, pDXContext->svgaDXContext.inputAssembly.indexBufferSid, &pSurface, &pResource);
-        AssertRC(rc);
+        AssertRCReturn(rc, rc);
 
         if (RT_SUCCESS(rc) && pSurface->pBackendSurface->enmResType == VMSVGA3D_RESTYPE_BUFFER)
             pDXContext->pBackendDXContext->resources.inputAssembly.indexBuffer.pBuffer = (ID3D11Buffer *)pResource;
@@ -8741,6 +8806,7 @@ static void dxEnsureResourcesAndViews(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pD
     }
     else
         pDXContext->pBackendDXContext->resources.inputAssembly.indexBuffer.pBuffer = NULL;
+    return VINF_SUCCESS;
 }
 
 
@@ -9376,7 +9442,7 @@ static void dxCheckState(DXDEVICE *pDXDevice, PVMSVGA3DDXCONTEXT pDXContext)
 #endif /* DX_STATE_TRACKER */
 
 
-static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
+static int dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
 {
     /* Make sure that any draw operations on shader resource views have finished. */
     AssertCompile(RT_ELEMENTS(pDXContext->svgaDXContext.shaderState) == SVGA3D_NUM_SHADERTYPE);
@@ -9398,9 +9464,13 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
     }
 #else
     DXDEVICE *pDXDevice = dxDeviceGet(pThisCC->svga.p3dState);
-    AssertReturnVoid(pDXDevice->pDevice);
+    AssertReturn(pDXDevice->pDevice, VERR_INVALID_STATE);
 
-    dxEnsureResourcesAndViews(pThisCC, pDXContext);
+    /* Keep all dirty bindings intact on a transient failure, including when
+     * the next draw reuses exactly the same SRV ids. */
+    rc = dxEnsureResourcesAndViews(pThisCC, pDXContext);
+    if (RT_FAILURE(rc))
+        return rc;
 
     /*
      * State objects
@@ -9531,7 +9601,7 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
             {
                 DXVIEW *pDXView;
                 rc = dxEnsureShaderResourceView(pThisCC, pDXContext, shaderResourceViewId, &pDXView);
-                AssertContinue(RT_SUCCESS(rc));
+                AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
                 SVGACOTableDXSRViewEntry const *pSRViewEntry = &pDXContext->cot.paSRView[shaderResourceViewId];
@@ -9613,7 +9683,7 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
         {
             DXVIEW *pDXView;
             rc = dxEnsureUnorderedAccessView(pThisCC, pDXContext, viewId, &pDXView);
-            AssertContinue(RT_SUCCESS(rc));
+            AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
             SVGACOTableDXUAViewEntry const *pUAViewEntry = &pDXContext->cot.paUAView[viewId];
@@ -9624,14 +9694,14 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
 
     /* Set views. */
     rc = dxSetCSUnorderedAccessViews(pThisCC, pDXContext);
-    AssertRC(rc);
+    AssertRCReturn(rc, rc);
 
     /*
      * Render targets and unordered access views.
      */
 
     DXDEVICE *pDevice = dxDeviceGet(pThisCC->svga.p3dState);
-    AssertReturnVoid(pDevice->pDevice);
+    AssertReturn(pDevice->pDevice, VERR_INVALID_STATE);
 
     /* Make sure that the render target views exist. */
     uint32_t depthStencilViewId = dxDepthStencilViewId(pDXContext, pDXContext->svgaDXContext.renderState.depthStencilViewId);
@@ -9640,7 +9710,7 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
     {
         DXVIEW *pDXView;
         rc = dxEnsureDepthStencilView(pThisCC, pDXContext, depthStencilViewId, &pDXView);
-        AssertRC(rc);
+        AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
         SVGACOTableDXDSViewEntry const *pDSViewEntry = &pDXContext->cot.paDSView[depthStencilViewId];
@@ -9656,7 +9726,7 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
         {
             DXVIEW *pDXView;
             rc = dxEnsureRenderTargetView(pThisCC, pDXContext, viewId, &pDXView);
-            AssertContinue(RT_SUCCESS(rc));
+            AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
             SVGACOTableDXRTViewEntry const *pRTViewEntry = &pDXContext->cot.paRTView[viewId];
@@ -9673,7 +9743,7 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
         {
             DXVIEW *pDXView;
             rc = dxEnsureUnorderedAccessView(pThisCC, pDXContext, viewId, &pDXView);
-            AssertContinue(RT_SUCCESS(rc));
+            AssertRCReturn(rc, rc);
 
 #ifdef LOG_ENABLED
             SVGACOTableDXUAViewEntry const *pUAViewEntry = &pDXContext->cot.paUAView[viewId];
@@ -9684,10 +9754,10 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
 
     /* Set render targets. */
     rc = dxSetRenderTargets(pThisCC, pDXContext);
-    AssertRC(rc);
+    AssertRCReturn(rc, rc);
 #else /* !DX_STATE_TRACKER */
     DXDEVICE *pDevice = dxDeviceGet(pThisCC->svga.p3dState);
-    AssertReturnVoid(pDevice->pDevice);
+    AssertReturn(pDevice->pDevice, VERR_INVALID_STATE);
 
     rc = VINF_SUCCESS;
 #endif /* DX_STATE_TRACKER */
@@ -9728,7 +9798,7 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
 
                             PVMSVGA3DSURFACE pSurface;
                             rc = vmsvga3dSurfaceFromSid(pThisCC->svga.p3dState, pSRViewEntry->sid, &pSurface);
-                            AssertRCReturnVoid(rc);
+                            AssertRCReturn(rc, rc);
 
                             aResourceReturnType[idxSR] = DXShaderResourceReturnTypeFromFormat(pSRViewEntry->format);
 
@@ -9773,7 +9843,7 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
                     }
 
                     rc = DXShaderUpdateResources(&pDXShader->shaderInfo, aResourceDimension, aResourceReturnType, cResources);
-                    AssertRC(rc); /* Ignore rc because the shader will most likely work anyway. */
+                    AssertRCReturn(rc, rc);
 
                     /* Update componentType of the pixel shader output signature to correspond to the bound resources. */
                     for (uint32_t idxRT = 0;
@@ -9822,7 +9892,12 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
 
                     HRESULT hr = dxShaderCreate(pThisCC, pDXContext, pDXShader);
                     if (FAILED(hr))
+                    {
+                        RTMemFree(pDXShader->pvDXBC);
+                        pDXShader->pvDXBC = NULL;
+                        pDXShader->cbDXBC = 0;
                         rc = VERR_INVALID_STATE;
+                    }
                 }
             }
 
@@ -9831,10 +9906,12 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
         else
             pDXShader = NULL;
 
-        if (RT_SUCCESS(rc))
-            dxShaderSet(pThisCC, pDXContext, shaderType, pDXShader);
-
-        AssertRC(rc);
+        if (RT_FAILURE(rc))
+        {
+            dxShaderSet(pThisCC, pDXContext, shaderType, NULL);
+            return rc;
+        }
+        dxShaderSet(pThisCC, pDXContext, shaderType, pDXShader);
     }
 
     /*
@@ -9886,6 +9963,7 @@ static void dxSetupPipeline(PVGASTATECC pThisCC, PVMSVGA3DDXCONTEXT pDXContext)
     LogFunc(("Input layout id %u\n", pDXContext->svgaDXContext.inputAssembly.layoutId));
     LogFunc(("Topology %u\n", pDXContext->svgaDXContext.inputAssembly.topology));
     LogFunc(("Blend id %u\n", pDXContext->svgaDXContext.renderState.blendStateId));
+    return VINF_SUCCESS;
 }
 
 
@@ -9903,7 +9981,9 @@ static DECLCALLBACK(int) vmsvga3dBackDXDraw(PVGASTATECC pThisCC, PVMSVGA3DDXCONT
     DXDEVICE *pDevice = dxDeviceGet(pThisCC->svga.p3dState);
     AssertReturn(pDevice->pDevice, VERR_INVALID_STATE);
 
-    dxSetupPipeline(pThisCC, pDXContext);
+    int const rcSetup = dxSetupPipeline(pThisCC, pDXContext);
+    if (RT_FAILURE(rcSetup))
+        return rcSetup;
 
 #ifdef LOG_ENABLED
     if (LogIs8Enabled())
@@ -10186,7 +10266,9 @@ static DECLCALLBACK(int) vmsvga3dBackDXDrawIndexed(PVGASTATECC pThisCC, PVMSVGA3
     DXDEVICE *pDevice = dxDeviceGet(pThisCC->svga.p3dState);
     AssertReturn(pDevice->pDevice, VERR_INVALID_STATE);
 
-    dxSetupPipeline(pThisCC, pDXContext);
+    int const rcSetup = dxSetupPipeline(pThisCC, pDXContext);
+    if (RT_FAILURE(rcSetup))
+        return rcSetup;
 
 #ifdef LOG_ENABLED
     if (LogIs8Enabled())
@@ -10219,7 +10301,9 @@ static DECLCALLBACK(int) vmsvga3dBackDXDrawInstanced(PVGASTATECC pThisCC, PVMSVG
     DXDEVICE *pDevice = dxDeviceGet(pThisCC->svga.p3dState);
     AssertReturn(pDevice->pDevice, VERR_INVALID_STATE);
 
-    dxSetupPipeline(pThisCC, pDXContext);
+    int const rcSetup = dxSetupPipeline(pThisCC, pDXContext);
+    if (RT_FAILURE(rcSetup))
+        return rcSetup;
 
 #ifdef LOG_ENABLED
     if (LogIs8Enabled())
@@ -10249,7 +10333,9 @@ static DECLCALLBACK(int) vmsvga3dBackDXDrawIndexedInstanced(PVGASTATECC pThisCC,
     DXDEVICE *pDevice = dxDeviceGet(pThisCC->svga.p3dState);
     AssertReturn(pDevice->pDevice, VERR_INVALID_STATE);
 
-    dxSetupPipeline(pThisCC, pDXContext);
+    int const rcSetup = dxSetupPipeline(pThisCC, pDXContext);
+    if (RT_FAILURE(rcSetup))
+        return rcSetup;
 
 #ifdef LOG_ENABLED
     if (LogIs8Enabled())
@@ -10278,7 +10364,9 @@ static DECLCALLBACK(int) vmsvga3dBackDXDrawAuto(PVGASTATECC pThisCC, PVMSVGA3DDX
     DXDEVICE *pDevice = dxDeviceGet(pThisCC->svga.p3dState);
     AssertReturn(pDevice->pDevice, VERR_INVALID_STATE);
 
-    dxSetupPipeline(pThisCC, pDXContext);
+    int const rcSetup = dxSetupPipeline(pThisCC, pDXContext);
+    if (RT_FAILURE(rcSetup))
+        return rcSetup;
 
     Assert(pDXContext->svgaDXContext.inputAssembly.topology != SVGA3D_PRIMITIVE_TRIANGLEFAN);
 
@@ -13108,7 +13196,9 @@ static DECLCALLBACK(int) vmsvga3dBackDXDrawIndexedInstancedIndirect(PVGASTATECC 
     else
         pBufferForArgs = NULL;
 
-    dxSetupPipeline(pThisCC, pDXContext);
+    int const rcSetup = dxSetupPipeline(pThisCC, pDXContext);
+    if (RT_FAILURE(rcSetup))
+        return rcSetup;
 
     Assert(pDXContext->svgaDXContext.inputAssembly.topology != SVGA3D_PRIMITIVE_TRIANGLEFAN);
 
@@ -13147,7 +13237,9 @@ static DECLCALLBACK(int) vmsvga3dBackDXDrawInstancedIndirect(PVGASTATECC pThisCC
     else
         pBufferForArgs = NULL;
 
-    dxSetupPipeline(pThisCC, pDXContext);
+    int const rcSetup = dxSetupPipeline(pThisCC, pDXContext);
+    if (RT_FAILURE(rcSetup))
+        return rcSetup;
 
     Assert(pDXContext->svgaDXContext.inputAssembly.topology != SVGA3D_PRIMITIVE_TRIANGLEFAN);
 
@@ -13185,7 +13277,9 @@ static DECLCALLBACK(int) vmsvga3dBackDXDispatch(PVGASTATECC pThisCC, PVMSVGA3DDX
     }
 #endif
 
-    dxSetupPipeline(pThisCC, pDXContext);
+    int const rcSetup = dxSetupPipeline(pThisCC, pDXContext);
+    if (RT_FAILURE(rcSetup))
+        return rcSetup;
 
     pDevice->pImmediateContext->Dispatch(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 

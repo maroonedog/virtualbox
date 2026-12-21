@@ -288,6 +288,10 @@ struct svga_winsys_context
     */
    unsigned
    (*get_command_buffer_size)(struct svga_winsys_context *swc);
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+   /* A rebind can carry validation references without command bytes. */
+   bool (*batch_idle)(struct svga_winsys_context *swc);
+#endif
 
    /**
     * Emit a relocation for a host surface.

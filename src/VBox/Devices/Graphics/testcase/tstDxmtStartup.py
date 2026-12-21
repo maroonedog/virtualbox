@@ -583,3 +583,129 @@ int main(){
     puts("D3D9 pending, signalled and failed fences, map and destination failures passed");
 }
 """)
+
+# Execute the production view lookup and upload paths with an instrumented D3D device.
+run(r"""
+#include <cassert>
+#include <cstdint>
+enum { VINF_SUCCESS = 0, VERR_INVALID_PARAMETER = -1, VERR_INVALID_STATE = -2,
+       VERR_NOT_SUPPORTED = -3, VERR_NOT_AVAILABLE = -4, SVGA3D_INVALID_ID = -1,
+       VMSVGA3D_VIEWTYPE_SHADERRESOURCE, VMSVGA3D_RESTYPE_TEXTURE_2D = 1,
+       D3D11_USAGE_DEFAULT = 0, SVGA3D_SURFACE_BIND_DEPTH_STENCIL = 8 };
+#define AssertReturn(c,r) do { if (!(c)) return (r); } while (0)
+#define AssertRCReturn(c,r) AssertReturn((c) >= 0,r)
+#define ASSERT_GUEST_RETURN AssertReturn
+#define SUCCEEDED(c) ((c) >= 0)
+#define FAILED(c) ((c) < 0)
+#define RT_SUCCESS SUCCEEDED
+#define RT_UNTRUSTED_VALIDATED_FENCE()
+using UINT = uint32_t;
+using HRESULT = int;
+using SVGA3dShaderResourceViewId = int;
+struct DXVIEW { struct { void *pView; } u; };
+struct SVGACOTableDXSRViewEntry { int sid; };
+struct Backend { DXVIEW paShaderResourceView[1]; };
+struct Context { struct { SVGACOTableDXSRViewEntry paSRView[1]; } cot; Backend *pBackendDXContext; };
+using PVMSVGA3DDXCONTEXT = Context*;
+int dxShaderResourceViewId(Context*, int id) { return id; }
+int svgaShaderResourceViewId(Context*, int id) { return id; }
+enum Format {
+""" + ", ".join(sorted(set(re.findall(r"case (DXGI_FORMAT_\w+):", function(dx, "static bool dxUploadLayout("))))) + r"""
+};
+struct ID3D11Resource {};
+struct ID3D11ShaderResourceView {};
+struct Texture {
+    int enmResType;
+    struct { ID3D11Resource *pResource; } u;
+    int enmD3D11Usage;
+    Format enmDxgiFormat;
+};
+using PVMSVGA3DBACKENDSURFACE = Texture*;
+struct Surface {
+    Texture *pBackendSurface;
+    UINT multiSampleCount;
+    struct { UINT surfaceFlags; } f;
+    UINT cxBlock, cyBlock, cbBlock, cbPitchBlock, cLevels;
+} surf;
+using PVMSVGA3DSURFACE = Surface*;
+struct State { bool pBackend; };
+using PVMSVGA3DSTATE = State*;
+struct Host { struct { State *p3dState; } svga; };
+using PVGASTATECC = Host*;
+int attempts, creates;
+int dxEnsureResource(Host*, int, Surface **s, ID3D11Resource**) {
+    *s = &surf;
+    return ++attempts == 1 ? -7 : 0;
+}
+int dxShaderResourceViewCreate(Host*, const SVGACOTableDXSRViewEntry*, Surface*, ID3D11ShaderResourceView **v) {
+    static ID3D11ShaderResourceView view;
+    *v = &view;
+    return ++creates == 1 ? -1 : 0;
+}
+int dxViewInit(DXVIEW *v, Surface*, Context*, int, int, ID3D11ShaderResourceView *p) {
+    v->u.pView = p;
+    return 0;
+}
+bool dxCanUploadColor2D(Surface*) { return false; }
+struct SVGA3dSurfaceImageId { UINT sid, face, mipmap; };
+struct SVGA3dBox { UINT x, y, z, w, h, d; };
+struct VMSVGA3D_MAPPED_SURFACE { UINT cbRow; const void *pvData; };
+struct Size { UINT width, height; };
+struct Mip { Size mipmapSize; } mip;
+using PVMSVGA3DMIPMAPLEVEL = Mip*;
+int vmsvga3dSurfaceFromSid(State*, UINT, Surface **p) { *p = &surf; return 0; }
+int vmsvga3dMipmapLevel(Surface*, UINT, UINT, Mip **m) { *m = &mip; return 0; }
+void vmsvgaR3ClipBox(Size*, SVGA3dBox*) {}
+struct D3D11_BOX { UINT left, top, front, right, bottom, back; } last;
+UINT D3D11CalcSubresource(UINT level, UINT face, UINT levels) { return level + face * levels; }
+struct Device {
+    int calls, error;
+    int GetDeviceRemovedReason() { return error; }
+    void UpdateSubresource(ID3D11Resource*, UINT, const D3D11_BOX *box, const void*, UINT, UINT) {
+        ++calls;
+        last = *box;
+    }
+} dev;
+struct DXDEVICE { Device *pImmediateContext, *pDevice; } backend{&dev, &dev};
+DXDEVICE *dxDeviceGet(State*) { return &backend; }
+""" + function(dx, "static int dxEnsureShaderResourceView(") + function(dx, "static bool dxUploadLayout(")
+    + "int " + function(dx, "vmsvga3dBackUploadTexture2D(") + r"""
+int main() {
+    State state{true};
+    Host host{{&state}};
+    Backend b{};
+    Context ctx{{}, &b};
+    DXVIEW *view = nullptr;
+    assert(dxEnsureShaderResourceView(&host, &ctx, 0, &view) == -7 && !view && !creates);
+    assert(dxEnsureShaderResourceView(&host, &ctx, 0, &view) == VERR_INVALID_STATE && !view);
+    assert(!dxEnsureShaderResourceView(&host, &ctx, 0, &view) && view && view->u.pView);
+    assert(!dxEnsureShaderResourceView(&host, &ctx, 0, &view) && attempts == 4 && creates == 2);
+    ID3D11Resource resource;
+    Texture tex{1, {&resource}, 0, DXGI_FORMAT_BC1_UNORM};
+    surf = {&tex, 1, {}, 4, 4, 8, 8, 1};
+    mip = {{7, 5}};
+    SVGA3dSurfaceImageId id{};
+    uint8_t data[64]{};
+    VMSVGA3D_MAPPED_SURFACE buffer{42, data};
+    SVGA3dBox box{0, 0, 0, 7, 5, 1};
+    auto upload = [&](UINT pitch){ return vmsvga3dBackUploadTexture2D(&host, &id, &box, &buffer, 2, pitch); };
+    assert(!upload(24) && last.right == 8 && last.bottom == 8 && dev.calls == 1);
+    buffer.cbRow--;
+    assert(upload(24) == VERR_INVALID_PARAMETER && dev.calls == 1);
+    assert(upload(15) == VERR_NOT_SUPPORTED);
+    box.w = 3;
+    assert(upload(24) == VERR_NOT_SUPPORTED);
+    box.x = 4;
+    assert(!upload(8) && last.left == 4 && last.right == 8);
+    surf.cbPitchBlock = 4;
+    assert(upload(8) == VERR_NOT_SUPPORTED);
+    surf = {&tex, 1, {}, 1, 1, 2, 2, 1};
+    tex.enmDxgiFormat = DXGI_FORMAT_B5G5R5A1_UNORM;
+    assert(!upload(8) && last.right == 7 && last.bottom == 5);
+    surf.multiSampleCount = 2;
+    assert(upload(8) == VERR_NOT_SUPPORTED);
+    surf.multiSampleCount = 1;
+    dev.error = -1;
+    assert(upload(8) == VERR_NOT_AVAILABLE);
+}
+""")

@@ -2859,17 +2859,23 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
           [&effect](InstGather sample) {
             effect << make_effect_bind([=](struct context ctx) -> IREffect {
               // min_lod_clamp ignored
-              auto &[res, res_handle_fn, __] =
+              auto &[res, res_handle_fn, res_metadata] =
                 ctx.resource.srv_range_map[sample.src_resource.range_id];
               // sampler bias ignored
-              auto &[sampler_handle_fn, _, unused_border] =
+              auto &[sampler_handle_fn, sampler_metadata, border] =
                 ctx.resource.sampler_range_map[sample.src_sampler.range_id];
               auto res_h = co_yield res_handle_fn(nullptr);
-              auto sampler_h = co_yield sampler_handle_fn(nullptr);
+              air::FilteredSampler sampler_h{};
+              sampler_h.base = co_yield sampler_handle_fn(nullptr);
+              sampler_h.metadata = co_yield sampler_metadata(nullptr);
+              sampler_h.white = co_yield border(0);
+              sampler_h.rg = co_yield border(1);
+              sampler_h.b = co_yield border(2);
+              sampler_h.texture_metadata = co_yield res_metadata(nullptr);
+              sampler_h.zero_offset = false;
               auto coord = co_yield load_src_op<true>(sample.src_address);
               auto offset = co_yield load_src_op<false>(sample.offset);
-              auto component =
-                co_yield get_int(sample.src_sampler.gather_channel);
+              unsigned component = unsigned(sample.src_sampler.gather_channel);
               pvalue ret;
               switch (res.resource_kind_logical) {
               case air::TextureKind::depth_2d:

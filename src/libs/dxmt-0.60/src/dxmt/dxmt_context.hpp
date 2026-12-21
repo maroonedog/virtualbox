@@ -356,7 +356,7 @@ public:
     entry.border_rg = entry.border_b = 0;
     if (white && border) {
       entry.border_rg = uint64_t(std::bit_cast<uint32_t>(border[0])) | (uint64_t(std::bit_cast<uint32_t>(border[1])) << 32);
-      entry.border_b = std::bit_cast<uint32_t>(border[2]);
+      entry.border_b = uint64_t(std::bit_cast<uint32_t>(border[2])) | (uint64_t(std::bit_cast<uint32_t>(border[3])) << 32);
     }
   }
 

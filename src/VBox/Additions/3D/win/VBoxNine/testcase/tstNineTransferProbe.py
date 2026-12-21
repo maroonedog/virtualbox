@@ -309,8 +309,146 @@ void check() {
 """
 
 
-CASES = r"""
+ddi = (Path(__file__).resolve().parents[4] / "win/Graphics/Video/disp/wddm/gallium/GaDdi.cpp").read_text(encoding="utf-8")
+layout = ddi.index("static bool gaSharedAlphaLayout(")
+upload = ddi.index("static HRESULT gaUploadMip(")
+MIP_LAYOUT = r"""
+#include <cstring>
+namespace mip_layout {
+using UINT = unsigned;
+struct Alloc { struct { UINT d3dWidth, height, pitch, width, format, cbSize; } SurfDesc; void *pvMem; };
+struct Resource { Alloc *aAllocations; UINT cAllocations; };
+using PVBOXWDDMDISP_RESOURCE = Resource*;
+using PVBOXWDDMDISP_ALLOCATION = Alloc*;
+""" + ddi[layout:ddi.index("\n}", layout) + 2] + r"""
+using HANDLE = void*;
+using HRESULT = int;
+enum { E_FAIL = -1, E_INVALIDARG = -2, D3DPOOL_SYSTEMMEM = 2 };
+struct RECT { int left, top, right, bottom; };
+struct POINT {};
+bool SUCCEEDED(int hr) { return hr >= 0; }
+UINT vboxWddmCalcRowSize(UINT x, UINT w, UINT bpp) { return (w-x) * bpp; }
+UINT vboxDDI2D3DFormat(UINT f) { return f; }
+struct D3DLOCKED_RECT { int Pitch; void *pBits; };
+struct IDirect3DSurface9 {
+    int releases = 0;
+    void Release() { ++releases; }
+};
+struct IDirect3DTexture9 {
+    int releases = 0, unlock = 0;
+    uint8_t bytes[32]{};
+    IDirect3DSurface9 surface;
+    int LockRect(UINT, D3DLOCKED_RECT *lock, const RECT *r, UINT) {
+        *lock = {8, bytes + 8*r->top + r->left};
+        return 0;
+    }
+    int UnlockRect(UINT) { return unlock; }
+    int GetSurfaceLevel(UINT, IDirect3DSurface9 **p) { *p = &surface; return 0; }
+    void Release() { ++releases; }
+};
+struct IDirect3DDevice9 {
+    IDirect3DTexture9 tex;
+    int updates = 0, result = 0;
+    HANDLE alias = nullptr;
+    int CreateTexture(UINT,UINT,UINT,UINT,UINT,int,IDirect3DTexture9 **out,HANDLE *ptr) {
+        alias = ptr ? *ptr : nullptr;
+        *out = &tex;
+        return 0;
+    }
+    int UpdateSurface(IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const POINT*) {
+        ++updates;
+        return result;
+    }
+};
+""" + ddi[upload:ddi.index("\n}", upload) + 2] + r"""
+void check() {
+    uint8_t data[72]{};
+    data[5] = 37;
+    Alloc src{{5,2,5,5,1,10}, data};
+    IDirect3DDevice9 dev;
+    RECT rect{0,0,5,2};
+    auto send = [&](){ return gaUploadMip(&dev, &src, &rect, nullptr, nullptr); };
+    assert(!send() && !dev.alias && dev.tex.bytes[8] == 37 && dev.tex.bytes[5] == 0);
+    dev.tex.unlock = -9;
+    assert(send() == -9 && dev.updates == 1 && dev.tex.releases == 2);
+    rect.right = 2;
+    src.SurfDesc = {2,2,4,2,2,8};
+    src.pvMem = data + 48;
+    dev.result = -7;
+    assert(send() == -7 && dev.alias == data + 48 && dev.updates == 2);
+    assert(dev.tex.releases == 3 && dev.tex.surface.releases == 2);
+    src.SurfDesc.cbSize = 7;
+    assert(send() == E_INVALIDARG && dev.updates == 2);
+    src = {{5,2,5,5,1,10}, data};
+    rect = {1,1,3,2};
+    data[5] = 11;
+    data[6] = 27;
+    data[8] = 39;
+    dev.tex.unlock = dev.result = 0;
+    assert(!send() && dev.tex.bytes[8] == 37 && dev.tex.bytes[9] == 27 && dev.tex.bytes[11] == 0);
+    rect.left = -1;
+    assert(send() == E_INVALIDARG && dev.updates == 3);
+    Alloc mips[] = {{{6,4,12},data}, {{2,2,4},data+48}, {{1,1,4},data+56}};
+    Resource r{mips, 3};
+    assert(!gaSharedAlphaLayout(&r, 2)); // A8L8, logical width 5. Nine predicts offset 64.
+    mips[1].SurfDesc.pitch = 8;
+    assert(!gaSharedAlphaLayout(&r, 2)); // Right pitch but different pointer.
+    mips[2].pvMem = data+64;
+    assert(gaSharedAlphaLayout(&r, 2));
+    mips[2].pvMem = nullptr;
+    assert(!gaSharedAlphaLayout(&r, 2));
+    r.cAllocations = 1;
+    mips[0].SurfDesc = {5,4,5};
+    assert(!gaSharedAlphaLayout(&r, 1)); // Unaligned A4L4.
+    mips[0].SurfDesc.pitch = 8;
+    assert(gaSharedAlphaLayout(&r, 1));
+}
+}
+"""
+
+IDLE = r"""
+namespace idle {
+enum { PIPE_OK = 0, SVGA_HINT_FLAG_EXPORT_FENCE_FD = 1 };
+struct svga_winsys_context { int imported_fence_fd = -1; unsigned hints = 0; };
+struct vmw_svga_winsys_context {
+    svga_winsys_context base;
+    struct Counts { unsigned used, reserved, staged; } command, surface, shader, region;
+    int batch_error;
+    bool preemptive_flush, reserved_fence, must_flush;
+};
+#define vmw_svga_winsys_context(p) reinterpret_cast<struct vmw_svga_winsys_context *>(p)
+""" + function(GALLIUM / "winsys/svga/drm/vmw_context.c", "vmw_swc_batch_idle") + r"""
+#undef vmw_svga_winsys_context
+void check() {
+    vmw_svga_winsys_context v{};
+    assert(vmw_swc_batch_idle(&v.base));
+    for (auto *item : {&v.command.used, &v.command.reserved, &v.surface.used, &v.surface.staged,
+                       &v.surface.reserved, &v.region.staged, &v.region.used, &v.region.reserved,
+                       &v.shader.used, &v.shader.reserved, &v.shader.staged, &v.base.hints}) {
+        *item = 1;
+        assert(!vmw_swc_batch_idle(&v.base));
+        *item = 0;
+    }
+    v.base.imported_fence_fd = 0;
+    assert(!vmw_swc_batch_idle(&v.base));
+    v.base.imported_fence_fd = -1;
+    v.batch_error = -1;
+    assert(!vmw_swc_batch_idle(&v.base));
+    v.batch_error = 0;
+    for (auto *flag : {&v.reserved_fence, &v.preemptive_flush}) {
+        *flag = true;
+        assert(!vmw_swc_batch_idle(&v.base));
+        *flag = false;
+    }
+    assert(vmw_swc_batch_idle(&v.base));
+}
+}
+"""
+
+CASES = MIP_LAYOUT + IDLE + r"""
 int main() {
+    mip_layout::check();
+    idle::check();
     NineBuffer9 b;
     const int poll = D3DLOCK_NOOVERWRITE | D3DLOCK_DONOTWAIT;
     no_fence = true;

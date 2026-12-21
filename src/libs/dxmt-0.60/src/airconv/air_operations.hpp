@@ -74,8 +74,8 @@ AIRBuilderResult call_sample_compare(
 );
 
 AIRBuilderResult call_gather(
-  MSLTexture texture_type, pvalue handle, pvalue sampler_handle, pvalue coord,
-  pvalue array_index, pvalue offset = nullptr, pvalue component = nullptr
+  MSLTexture texture_type, pvalue handle, FilteredSampler sampler, pvalue coord,
+  pvalue array_index, pvalue offset = nullptr, unsigned component = 0
 );
 
 AIRBuilderResult call_gather_compare(

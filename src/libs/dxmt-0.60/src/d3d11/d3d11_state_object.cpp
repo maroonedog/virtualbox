@@ -800,6 +800,10 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
     } else if (desc.BorderColor[0] == 1.0f && desc.BorderColor[1] == 1.0f &&
                desc.BorderColor[2] == 1.0f && desc.BorderColor[3] == 1.0f) {
       info.border_color = WMTSamplerBorderColorOpaqueWhite;
+    } else if (!D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter)) {
+      // Reconstruct arbitrary RGBA using the existing uniform border path.
+      info.border_color = WMTSamplerBorderColorTransparentBlack;
+      needs_white = true;
     } else {
       WARN("CreateSamplerState: Unsupported border color (",
            desc.BorderColor[0], ", ", desc.BorderColor[1], ", ",

@@ -432,8 +432,17 @@ svga_context_flush(struct svga_context *svga,
     */
    svga_context_flush_buffers(svga);
 
-   svga->hud.command_buffer_size +=
-      svga->swc->get_command_buffer_size(svga->swc);
+   const unsigned command_size = svga->swc->get_command_buffer_size(svga->swc);
+#if defined(VBOX_WITH_MESA3D_NINE_SVGA) && defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+   /* Present after a flush can leave an empty batch. Drain uploads first,
+    * never elide a requested fence, nor retire cached surfaces without one. */
+   if (!command_size && !pfence && !(SVGA_DEBUG & DEBUG_SYNC) &&
+       svga->swc->batch_idle && svga->swc->batch_idle(svga->swc)) {
+      SVGA_STATS_TIME_POP(svga_sws(svga));
+      return;
+   }
+#endif
+   svga->hud.command_buffer_size += command_size;
 
    /* Flush pending commands to hardware:
     */

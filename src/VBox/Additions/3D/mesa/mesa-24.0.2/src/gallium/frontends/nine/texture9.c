@@ -116,7 +116,8 @@ NineTexture9_ctor( struct NineTexture9 *This,
 
     pf = d3d9_to_pipe_format_checked(screen, Format, PIPE_TEXTURE_2D, 0,
                                      PIPE_BIND_SAMPLER_VIEW, false,
-                                     Pool == D3DPOOL_SCRATCH);
+                                     Pool == D3DPOOL_SCRATCH ||
+                                     (Pool == D3DPOOL_SYSTEMMEM && nine_legacy_alpha(Format)));
 
     if (Format != D3DFMT_NULL && pf == PIPE_FORMAT_NONE)
         return D3DERR_INVALIDCALL;

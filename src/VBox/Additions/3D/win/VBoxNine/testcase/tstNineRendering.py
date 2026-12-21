@@ -17,6 +17,38 @@ def function(path, name):
 
 
 class NineRendering(unittest.TestCase):
+    def test_legacy_alpha_format_contract(self):
+        caps = (WDDM / "gallium/GaWddm.cpp").read_text(encoding="utf-8")
+        pipe = (NINE / "nine_pipe.h").read_text(encoding="utf-8")
+        for fmt in ("A4R4G4B4", "A8L8", "A4L4"):
+            self.assertIn("{D3DDDIFMT_" + fmt + ", FORMATOP_TEXTURE, 0, 0, 0}", caps)
+            self.assertIn("format == D3DFMT_" + fmt, pipe)
+        self.assertIn("nine_legacy_alpha(format) && target == PIPE_TEXTURE_2D", pipe)
+        self.assertIn("format_check_internal(PIPE_FORMAT_B8G8R8A8_UNORM)", pipe)
+        for path in ("texture9.c", "surface9.c"):
+            self.assertIn("nine_legacy_alpha(", (NINE / path).read_text(encoding="utf-8"))
+
+    def test_failed_copy_keeps_dirty_state(self):
+        update = function(NINE / "device9.c", "NineDevice9_UpdateTexture")
+        self.assertEqual(update.count("if (FAILED(NineSurface9_CopyMemToDefault("), 2)
+        self.assertIn("if (FAILED(NineVolume9_CopyMemToDefault(", update)
+        for part in update.split("if (FAILED(Nine")[1:]:
+            self.assertLess(part.index("return D3DERR_DRIVERINTERNALERROR;"), part.index("u_box_3d(" if part.startswith("Volume") else "u_box_origin_2d("))
+        for kind in ("Surface", "Volume"):
+            copy = function(NINE / (kind.lower() + "9.c"), "Nine" + kind + "9_CopyMemToDefault")
+            self.assertIn("nine_context_managed_upload(", copy)
+            self.assertLess(copy.index("return D3DERR_DRIVERINTERNALERROR;"), copy.index("MarkContainerDirty("))
+
+    def test_blt_guards(self):
+        ddi = (WDDM / "gallium/GaDdi.cpp").read_text(encoding="utf-8")
+        self.assertIn("fNeedsStaging && (!fDirect || hr == D3DERR_INVALIDCALL)", ddi)
+        self.assertIn("!gaSharedAlphaLayout(pSrcRc, cbPixel)", ddi)
+        self.assertIn("cLevels = fFull && f2D && cbPixel ?", ddi)
+        self.assertRegex(ddi, r"if \(fSeparate\)\s+hr = gaUploadMip\(")
+        self.assertIn("i < cLevels && SUCCEEDED(hr)", ddi)
+        self.assertIn("rect.right = (LONG)pSrcRc->aAllocations[i].SurfDesc.width", ddi)
+        self.assertIn("VBoxD3DIfSurfGet(pDstRc, i, &pDstSurfIf)", ddi)
+
     def test_resize_present_allocation_failure(self):
         path = NINE / "swapchain9.c"
         resize = function(path, "NineSwapChain9_Resize")
