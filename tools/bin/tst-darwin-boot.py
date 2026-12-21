@@ -18,7 +18,14 @@ def paint_code(source, namespace):
         i = source.index(marker)
         return source[i:source.index('\n}', i) + 2]
 
-    code = ['namespace ' + namespace + ' {', HARNESS]
+    code = ['namespace ' + namespace + ' {']
+    if 'struct UIMacScaleDamage' in source:
+        code.append(function('struct UIMacScaleDamage') + ';')
+        for name in ('static void copyOpaqueBand(', 'static bool drawOpaqueBands(', 'static bool patchSmoothDouble('):
+            code.append(function(name))
+    else:
+        code.append('struct UIMacScaleDamage {};')
+    code.append(HARNESS)
     if 'static void drawScaledGuestImage(' in source:
         code.append(function('static void drawScaledGuestImage('))
     for marker in ('void UIFrameBufferPrivate::paintDefault(',
@@ -39,6 +46,10 @@ HEADERS = r"""
 #include <QtGui/QRegion>
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <cstring>
+#include <random>
+#include <vector>
 #include <cstdint>
 #include <chrono>
 static uint64_t RTTimeNanoTS() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
@@ -77,6 +88,9 @@ struct UIFrameBufferPrivate {
     QRect m_cursorRectangle;
     QRegion m_syncVisibleRegion;
     std::atomic<uint64_t> m_uImageGeneration{1};
+    std::mutex m_notifyMutex;
+    UIMacScaleDamage m_scaleDamage;
+    uint64_t m_cPatchedScales = 0, m_cOpaqueDoubles = 0, m_cOpaqueCopies = 0;
     QImage m_scaledFrame;
     uint64_t m_uScaledGeneration = 0, m_nsScaling = 0, m_cScales = 0, m_cScaleHits = 0;
     Qt::TransformationMode m_scaledMode = Qt::FastTransformation;
@@ -122,9 +136,68 @@ QImage draw(const QImage &src, QSize size, int dpr, bool partial, ViewType mode,
     return dst;
 }
 
+/* Time whole paint events on the same Qt raster backend. Timing is
+ * diagnostic, not a pass/fail criterion on shared CI machines. */
+#ifdef VBOX_PAINT_BENCHMARK
+static int benchmark(int width, int height, bool smooth, bool partial, int dpr)
+{
+    QImage src(width,height,QImage::Format_RGB32);
+    std::mt19937 rng(604);
+    for(int y=0;y<height;y++) for(int x=0;x<width;x++)
+        reinterpret_cast<QRgb *>(src.scanLine(y))[x]=rng();
+    QImage a(src.size()*dpr,QImage::Format_ARGB32_Premultiplied), b(a.size(),a.format());
+    a.fill(sentinel); b.fill(sentinel);
+    a.setDevicePixelRatio(dpr); b.setDevicePixelRatio(dpr);
+    View va{&a,UIVisualStateType_Scale}, vb{&b,UIVisualStateType_Scale};
+    const auto policy=smooth?Auto:ScalingOptimizationType_Performance;
+    before::UIFrameBufferPrivate oldFrame{&va,src,src.size(),policy};
+    after::UIFrameBufferPrivate newFrame{&vb,src,src.size(),policy};
+    QPaintEvent full(src.rect());
+    oldFrame.paintDefault(&full);
+    newFrame.paintDefault(&full);
+    std::vector<double> samples[2];
+    for(int i=0;i<68;++i) {
+        QRect dirty=partial?QRect((i*13)%(width-256),(i*7)%(height-192),256,192):src.rect();
+        QPaintEvent ev(dirty.adjusted(-1,-1,1,1).intersected(src.rect()));
+        QRgb value=rng();
+        for(QImage *im : {&oldFrame.m_image,&newFrame.m_image})
+            for(int y=dirty.top(); y<=dirty.bottom(); ++y)
+                std::fill_n(reinterpret_cast<QRgb *>(im->scanLine(y))+dirty.left(),dirty.width(),value);
+        newFrame.m_scaleDamage.add(dirty.x(),dirty.y(),dirty.width(),dirty.height());
+        ++oldFrame.m_uImageGeneration;
+        ++newFrame.m_uImageGeneration;
+        for(int j=0;j<2;++j) {
+            int k=(i+j)%2;
+            auto t=std::chrono::steady_clock::now();
+            if(k) newFrame.paintDefault(&ev); else oldFrame.paintDefault(&ev);
+            double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
+            if(i>=7) samples[k].push_back(ms);
+        }
+        if(a!=b) return 9;
+    }
+    if(smooth && newFrame.m_cPatchedScales!=(partial ? 68u : 0u)) return 10;
+    if((smooth || dpr==1 ? newFrame.m_cOpaqueCopies : newFrame.m_cOpaqueDoubles)!=(partial ? 1u : 69u)) return 11;
+    for(auto &v:samples)std::sort(v.begin(),v.end());
+    std::printf("%dx%d DPR%d %s: median %.3f -> %.3f ms, p90 %.3f -> %.3f ms\n",
+                width,height,dpr,smooth ? (partial?"smooth 256x192":"smooth full") : (partial?"fast 256x192":"fast full"),
+                samples[0][30],samples[1][30],samples[0][54],samples[1][54]);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
+#ifdef VBOX_PAINT_BENCHMARK
+    for (QSize size : {QSize(1280,720), QSize(1920,1080)})
+        if (int rc=benchmark(size.width(),size.height(),false,false,1))
+            return rc;
+    for (bool smooth : {false,true})
+        for (QSize size : {QSize(1280,720), QSize(1920,1080)})
+            for (bool partial : {false,true})
+                if (int rc=benchmark(size.width(),size.height(),smooth,partial,2))
+                    return rc;
+#endif
     {
         QImage src(40, 33, QImage::Format_RGB32), dst(71, 54, QImage::Format_ARGB32_Premultiplied);
         src.fill(Qt::red);
@@ -144,6 +217,52 @@ int main(int argc, char **argv)
         fb.paintDefault(&event);
         if (fb.m_cScales != 3)
             return 4;
+    }
+    /* Compare incremental updates with a fresh full rescale, including
+       source edges and an odd final band. Verify the fast path also
+       preserves a hole in the clip and normalizes the unused X byte. */
+    {
+        QImage src(641, 359, QImage::Format_RGB32);
+        std::mt19937 rng(1337);
+        for (int y=0; y<src.height(); ++y)
+            for (int x=0; x<src.width(); ++x)
+                reinterpret_cast<QRgb *>(src.scanLine(y))[x] = rng();
+        QImage dst(src.size()*2, QImage::Format_ARGB32_Premultiplied);
+        View view{&dst, UIVisualStateType_Scale};
+        after::UIFrameBufferPrivate fb{&view, src, dst.size(), Auto};
+        QPaintEvent event(dst.rect());
+        fb.paintDefault(&event);
+        for (int i=0; i<60; ++i) {
+            QRect r(int(rng()%641),int(rng()%359),int(rng()%130)+1,int(rng()%90)+1);
+            if (!i) r=QRect(0,0,1,1);
+            if (i==1) r=QRect(640,358,1,1);
+            r &= src.rect();
+            for (int y=r.top(); y<=r.bottom(); ++y)
+                for (int x=r.left(); x<=r.right(); ++x)
+                    reinterpret_cast<QRgb *>(fb.m_image.scanLine(y))[x] = rng();
+            fb.m_scaleDamage.add(r.x(),r.y(),r.width(),r.height());
+            ++fb.m_uImageGeneration;
+            fb.paintDefault(&event);
+            QImage expected=fb.m_image.scaled(dst.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            if (fb.m_scaledFrame != expected || fb.m_cPatchedScales!=uint64_t(i+1))
+                return 5;
+        }
+        fb.m_scaleDamage.add(0,0,641,359);
+        ++fb.m_uImageGeneration;
+        fb.paintDefault(&event);
+        if (fb.m_cPatchedScales!=60 || fb.m_scaledFrame!=fb.m_image.scaled(dst.size(),Qt::IgnoreAspectRatio,Qt::SmoothTransformation))
+            return 6;
+        dst.fill(sentinel);
+        fb.policy=ScalingOptimizationType_Performance;
+        QRegion region=QRegion(QRect(11,3,1261,715))-QRect(88,100,127,33);
+        QPaintEvent clipped(region);
+        fb.paintDefault(&clipped);
+        if (fb.m_cOpaqueDoubles!=1) return 7;
+        for(int y=0;y<dst.height();++y) for(int x=0;x<dst.width();++x){
+            QRgb const expected=region.contains(QPoint(x,y)) ? fb.m_image.pixel(x/2,y/2)|0xff000000u : sentinel;
+            if(dst.pixel(x,y)!=expected) return 8;
+        }
+        std::puts("60 smooth 2x patches, full invalidation and clipped opaque 2x paint passed");
     }
     int cases = 0, differences = 0, blank = 0, incomplete = 0, alphaLoss = 0;
     struct Scenario { int w,h,ow,oh; ViewType mode; };
@@ -195,7 +314,7 @@ int main(int argc, char **argv)
                     }
         }
     }
-    std::printf("Mac framebuffer vs #17: %d cases, %d different frames, %d black, %d incomplete, %d with transparent pixels\n",
+    std::printf("Mac framebuffer comparison: %d cases, %d different frames, %d black, %d incomplete, %d with transparent pixels\n",
                 cases,differences,blank,incomplete,alphaLoss);
     return differences || blank || incomplete || alphaLoss || cases!=96;
 }
@@ -205,9 +324,18 @@ int main(int argc, char **argv)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('qt', type=Path, help='Homebrew qtbase prefix')
+    parser.add_argument('--benchmark', action='store_true',
+                        help='Compare timings with the local pre-change paint implementation (ac5a74a).')
     args = parser.parse_args()
     frameworks = args.qt / 'lib'
-    code = '\n'.join((HEADERS, paint_code(reference(UI), 'before'),
+    baseline = BASE
+    if args.benchmark:
+        baseline = 'ac5a74a091d6d7730eb128235f0f04573ad9ad32'
+        old = subprocess.check_output(['git', 'show', f'{baseline}:{UI.as_posix()}'], cwd=ROOT, encoding='utf-8')
+    else:
+        old = reference(UI)
+    code = '\n'.join(('#define VBOX_PAINT_BENCHMARK' if args.benchmark else '',
+                      HEADERS, paint_code(old, 'before'),
                       paint_code((ROOT / UI).read_text(encoding='utf-8'), 'after'), CASES))
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / 'framebuffer.cpp'
@@ -216,7 +344,7 @@ def main():
         subprocess.run(['xcrun', 'clang++', '-std=c++17', '-O2', '-F', str(frameworks),
                         '-framework', 'QtCore', '-framework', 'QtGui',
                         '-Wl,-rpath,' + str(frameworks), str(src), '-o', str(exe)], check=True)
-        print(f'Comparing macOS paintDefault against {BASE}', flush=True)
+        print(f'Comparing macOS paintDefault against {baseline}', flush=True)
         subprocess.run([str(exe)], check=True, timeout=120,
                        env=dict(os.environ, QT_QPA_PLATFORM='offscreen',
                                 QT_PLUGIN_PATH=str(args.qt / 'share/qt/plugins')))

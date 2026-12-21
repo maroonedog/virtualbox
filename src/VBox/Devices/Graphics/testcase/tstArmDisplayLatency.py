@@ -839,7 +839,9 @@ namespace gui {
 using ULONG=unsigned;
 enum { S_OK=0,E_FAIL=-1 };
 uint64_t RTTimeNanoTS(){return std::chrono::steady_clock::now().time_since_epoch().count();}
+""" + function(qt,"struct UIMacScaleDamage\n") + r""";
 struct UIFrameBufferPrivate {
+    UIMacScaleDamage m_scaleDamage;
     std::mutex m_notifyMutex,paint;
     std::atomic<uint64_t> m_uImageGeneration{1};
     bool m_fUnused=false;
@@ -861,7 +863,14 @@ void check(){
     for(auto &t:workers)t.join();
     ui.paint.unlock();
     assert(ui.queued==8000 && ui.m_uImageGeneration==8001);
+    assert(!ui.m_scaleDamage.full && ui.m_scaleDamage.right==1);
+    ui.m_scaleDamage.add(40,30,10,5);
+    assert(ui.m_scaleDamage.left==0 && ui.m_scaleDamage.top==0 && ui.m_scaleDamage.right==50 && ui.m_scaleDamage.bottom==35);
     ui.setMarkAsUnused(true);
+    assert(ui.m_scaleDamage.full);
+    ui.m_scaleDamage={};
+    ui.m_scaleDamage.add(UINT32_MAX,10,42,21);
+    assert(ui.m_scaleDamage.full);
     assert(ui.NotifyUpdate(0,0,1,1)==E_FAIL && ui.queued==8000);
     ui.setMarkAsUnused(false);
     assert(!ui.NotifyUpdate(0,0,1,1) && ui.queued==8001);
