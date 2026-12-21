@@ -63,6 +63,11 @@
 # include <atomic>
 # include <mutex>
 # include <iprt/time.h>
+# if defined(__aarch64__)
+#  include <arm_neon.h>
+# elif defined(__SSE2__) || defined(_M_X64)
+#  include <emmintrin.h>
+# endif
 #endif
 #ifdef VBOX_WS_NIX
 # include <X11/Xlib.h>
@@ -339,6 +344,7 @@ protected:
      * order with resize/detach without waiting for Qt to paint a frame. */
     std::mutex m_notifyMutex;
     UIMacScaleDamage m_scaleDamage;
+    uint64_t m_cSmoothDoubles = 0;
     uint64_t m_cPatchedScales = 0;
     uint64_t m_cOpaqueDoubles = 0;
     uint64_t m_cOpaqueCopies = 0;
@@ -472,8 +478,8 @@ UIFrameBufferPrivate::~UIFrameBufferPrivate()
         cleanupConnections();
 
 #ifdef VBOX_WS_MAC
-    LogRel(("GUI: display paints=%RU64 totalPaintNs=%RU64 maxPaintNs=%RU64 partialSmooth2x=%RU64 opaqueFast2x=%RU64 opaqueCopies=%RU64\n",
-            m_cPaints, m_nsPaints, m_nsSlowestPaint, m_cPatchedScales, m_cOpaqueDoubles, m_cOpaqueCopies));
+    LogRel(("GUI: display paints=%RU64 totalPaintNs=%RU64 maxPaintNs=%RU64 fullSmooth2x=%RU64 partialSmooth2x=%RU64 opaqueFast2x=%RU64 opaqueCopies=%RU64\n",
+            m_cPaints, m_nsPaints, m_nsSlowestPaint, m_cSmoothDoubles, m_cPatchedScales, m_cOpaqueDoubles, m_cOpaqueCopies));
     LogRel(("GUI: display scales=%RU64 reused=%RU64 scaleNs=%RU64 notifications=%RU64 notifyWaitNs=%RU64\n",
             m_cScales, m_cScaleHits, m_nsScaling, m_cNotify, m_nsNotifyWait));
 #endif
@@ -1406,7 +1412,7 @@ static bool drawOpaqueBands(QPainter &painter, const QImage &image, const QRect 
     const int h = physical.bottom() / scale + 1 - y;
     if (!image.rect().contains(QRect(x, y, w, h)))
         return false;
-    QImage band(w, qMin(128, h), QImage::Format_ARGB32_Premultiplied);
+    QImage band(w, qMin(scale == 1 ? 32 : 128, h), QImage::Format_ARGB32_Premultiplied);
     if (band.isNull())
         return false;
 
@@ -1427,28 +1433,136 @@ static bool drawOpaqueBands(QPainter &painter, const QImage &image, const QRect 
 }
 
 
-/* At exactly 2x the smooth resampler has the same phase at every integer
- * source origin. Expand the changed area for bilinear influence, then read
- * another pixel of context to avoid clamping at internal patch boundaries. */
+/* Exact 2x smooth scaling. Qt's ARM NEON and SSE2 rasterizers truncate
+ * after vertical interpolation, then after horizontal interpolation.
+ * Two floor averages give floor((3*a + b)/4) without widening channels.
+ * Keep all four bytes identical to QImage::scaled, including guest X. */
+#if defined(__aarch64__)
+using MacPixels = uint8x16_t;
+static inline MacPixels macLoad(const QRgb *src) { return vld1q_u8(reinterpret_cast<const uint8_t *>(src)); }
+static inline MacPixels macAvg(MacPixels a, MacPixels b) { return vhaddq_u8(a, b); }
+static inline void macZip(QRgb *dst, MacPixels a, MacPixels b)
+{
+    uint32x4x2_t v = { { vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b) } };
+    vst2q_u32(dst, v);
+}
+#elif defined(__SSE2__) || defined(_M_X64)
+using MacPixels = __m128i;
+static inline MacPixels macLoad(const QRgb *src)
+{
+    return _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const MacPixels *>(src)), _mm_set1_epi8(-1));
+}
+static inline MacPixels macAvg(MacPixels a, MacPixels b)
+{
+    /* SSE2 rounds up. Work on complemented inputs until the final store. */
+    return _mm_avg_epu8(a, b);
+}
+static inline void macZip(QRgb *dst, MacPixels a, MacPixels b)
+{
+    a = _mm_xor_si128(a, _mm_set1_epi8(-1));
+    b = _mm_xor_si128(b, _mm_set1_epi8(-1));
+    _mm_storeu_si128(reinterpret_cast<MacPixels *>(dst), _mm_unpacklo_epi32(a, b));
+    _mm_storeu_si128(reinterpret_cast<MacPixels *>(dst + 4), _mm_unpackhi_epi32(a, b));
+}
+#endif
+static inline QRgb macFloorAvg(QRgb a, QRgb b)
+{
+    return (a & b) + (((a ^ b) & 0xfefefefeU) >> 1);
+}
+static void macSmoothRow(QRgb *dst, const QRgb *a, const QRgb *b, int w, bool leftEdge, bool rightEdge)
+{
+    if (leftEdge)
+        dst[0] = macFloorAvg(a[0], macFloorAvg(a[0], b[0]));
+    int x = 0;
+#if defined(__aarch64__) || defined(__SSE2__) || defined(_M_X64)
+    for (; x + 4 < w; x += 4)
+    {
+        const MacPixels left = macLoad(a + x), right = macLoad(a + x + 1);
+        const MacPixels l = macAvg(left, macAvg(left, macLoad(b + x)));
+        const MacPixels r = macAvg(right, macAvg(right, macLoad(b + x + 1)));
+        const MacPixels mid = macAvg(l, r);
+        macZip(dst + x * 2 + 1, macAvg(l, mid), macAvg(r, mid));
+    }
+#endif
+    for (; x + 1 < w; ++x)
+    {
+        const QRgb l = macFloorAvg(a[x], macFloorAvg(a[x], b[x]));
+        const QRgb r = macFloorAvg(a[x + 1], macFloorAvg(a[x + 1], b[x + 1]));
+        const QRgb mid = macFloorAvg(l, r);
+        dst[x * 2 + 1] = macFloorAvg(l, mid);
+        dst[x * 2 + 2] = macFloorAvg(r, mid);
+    }
+    if (rightEdge)
+        dst[2 * w - 1] = macFloorAvg(a[w - 1], macFloorAvg(a[w - 1], b[w - 1]));
+}
+
+static bool macSmoothDouble(QImage &frame, const QImage &image, const QRect &update = QRect())
+{
+    if (   image.format() != QImage::Format_RGB32 || (image.bytesPerLine() & 3)
+        || (uintptr_t(image.constBits()) & 3) || image.width() > INT32_MAX / 8 || image.height() > INT32_MAX / 2)
+        return false;
+    const QSize size = image.size() * 2;
+    if (frame.size() != size || frame.format() != image.format() || !frame.isDetached())
+    {
+        if (!update.isEmpty())
+            return false;
+        frame = QImage();
+        frame = QImage(size, image.format());
+        if (frame.isNull())
+            return false;
+    }
+    /* For a changed texel, exactly one output pixel beyond each side
+     * uses that texel. Read one adjacent input on each side, clamping
+     * only at the real image edges, never at an internal patch edge. */
+    const QRect dirty = update.isEmpty() ? image.rect() : update;
+    if (!image.rect().contains(dirty))
+        return false;
+    const int x0 = qMax(0, dirty.left() - 1);
+    const int x1 = qMin(image.width() - 1, dirty.right() + 1);
+    const int y0 = qMax(0, dirty.top() * 2 - 1);
+    const int y1 = qMin(size.height() - 1, dirty.bottom() * 2 + 2);
+    for (int y = y0; y <= y1; ++y)
+    {
+        const int adjacent = qBound(0, y / 2 + ((y & 1) ? 1 : -1), image.height() - 1);
+        const QRgb *line = reinterpret_cast<const QRgb *>(image.constScanLine(y / 2)) + x0;
+        const QRgb *other = reinterpret_cast<const QRgb *>(image.constScanLine(adjacent)) + x0;
+        macSmoothRow(reinterpret_cast<QRgb *>(frame.scanLine(y)) + x0 * 2, line, other, x1 - x0 + 1,
+                     x0 == 0, x1 == image.width() - 1);
+    }
+    return true;
+}
+
+/* Keep the Qt fallback if another backend uses different rounding. */
+static bool macSmoothMatchesQt()
+{
+    QImage source(17, 7, QImage::Format_RGB32), actual;
+    if (source.isNull())
+        return false;
+    uint32_t value = 0x253167U;
+    for (int y = 0; y < source.height(); ++y)
+        for (int x = 0; x < source.width(); ++x)
+        {
+            value = value * 1664525U + 1013904223U;
+            reinterpret_cast<QRgb *>(source.scanLine(y))[x] = value;
+        }
+    return macSmoothDouble(actual, source)
+        && actual == source.scaled(actual.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+}
+
+static bool macCanSmoothDouble()
+{
+    static const bool s_fCompatible = macSmoothMatchesQt();
+    return s_fCompatible;
+}
+
 static bool patchSmoothDouble(QImage &frame, const QImage &image, const UIMacScaleDamage &damage)
 {
     if (   damage.full || !damage.right || damage.right > image.width() || damage.bottom > image.height()
-        || frame.size() != image.size() * 2 || !frame.isDetached()
-        || image.format() != QImage::Format_RGB32 || frame.format() != QImage::Format_RGB32)
+        || frame.size() != image.size() * 2 || !frame.isDetached() || !macCanSmoothDouble())
         return false;
     const QRect dirty(damage.left, damage.top, damage.right - damage.left, damage.bottom - damage.top);
-    const QRect core = dirty.adjusted(-1, -1, 1, 1).intersected(image.rect());
-    const QRect sample = core.adjusted(-1, -1, 1, 1).intersected(image.rect());
-    if (qint64(sample.width()) * sample.height() > qint64(image.width()) * image.height() / 4)
-        return false;
-    const QImage patch = image.copy(sample).scaled(sample.size() * 2, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-    if (patch.isNull() || patch.format() != frame.format())
-        return false;
-    const QPoint offset = (core.topLeft() - sample.topLeft()) * 2;
-    for (int i = 0; i < core.height() * 2; ++i)
-        memcpy(frame.scanLine(2 * core.y() + i) + size_t(core.x()) * 8,
-               patch.constScanLine(offset.y() + i) + size_t(offset.x()) * 4, size_t(core.width()) * 8);
-    return true;
+    return qint64(dirty.width()) * dirty.height() <= qint64(image.width()) * image.height() / 4
+        && macSmoothDouble(frame, image, dirty);
 }
 
 
@@ -1536,6 +1650,9 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
             if (   m_scaledMode == Qt::SmoothTransformation && enmMode == m_scaledMode
                 && m_scaledFrame.size() == effectiveSize && patchSmoothDouble(m_scaledFrame, m_image, damage))
                 ++m_cPatchedScales;
+            else if (   enmMode == Qt::SmoothTransformation && effectiveSize == m_image.size() * 2
+                     && macCanSmoothDouble() && macSmoothDouble(m_scaledFrame, m_image))
+                ++m_cSmoothDoubles;
             else
             {
                 m_scaledFrame = QImage();

@@ -19,6 +19,9 @@ def paint_code(source, namespace):
         return source[i:source.index('\n}', i) + 2]
 
     code = ['namespace ' + namespace + ' {']
+    if 'static bool macSmoothDouble(' in source:
+        start = source.index("/* Exact 2x smooth scaling.")
+        code.append(source[start:source.index("static bool patchSmoothDouble(", start)])
     if 'struct UIMacScaleDamage' in source:
         code.append(function('struct UIMacScaleDamage') + ';')
         for name in ('static void copyOpaqueBand(', 'static bool drawOpaqueBands(', 'static bool patchSmoothDouble('):
@@ -47,6 +50,11 @@ HEADERS = r"""
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+# if defined(__aarch64__)
+#  include <arm_neon.h>
+# elif defined(__SSE2__) || defined(_M_X64)
+#  include <emmintrin.h>
+# endif
 #include <cstring>
 #include <random>
 #include <vector>
@@ -90,7 +98,7 @@ struct UIFrameBufferPrivate {
     std::atomic<uint64_t> m_uImageGeneration{1};
     std::mutex m_notifyMutex;
     UIMacScaleDamage m_scaleDamage;
-    uint64_t m_cPatchedScales = 0, m_cOpaqueDoubles = 0, m_cOpaqueCopies = 0;
+    uint64_t m_cSmoothDoubles = 0, m_cPatchedScales = 0, m_cOpaqueDoubles = 0, m_cOpaqueCopies = 0;
     QImage m_scaledFrame;
     uint64_t m_uScaledGeneration = 0, m_nsScaling = 0, m_cScales = 0, m_cScaleHits = 0;
     Qt::TransformationMode m_scaledMode = Qt::FastTransformation;
@@ -162,7 +170,12 @@ static int benchmark(int width, int height, bool smooth, bool partial, int dpr)
         QRgb value=rng();
         for(QImage *im : {&oldFrame.m_image,&newFrame.m_image})
             for(int y=dirty.top(); y<=dirty.bottom(); ++y)
-                std::fill_n(reinterpret_cast<QRgb *>(im->scanLine(y))+dirty.left(),dirty.width(),value);
+            {
+                auto *p=reinterpret_cast<QRgb *>(im->scanLine(y));
+                for(int x=dirty.left();x<=dirty.right();++x)
+                    p[x]^=value;
+            }
+        oldFrame.m_scaleDamage.add(dirty.x(),dirty.y(),dirty.width(),dirty.height());
         newFrame.m_scaleDamage.add(dirty.x(),dirty.y(),dirty.width(),dirty.height());
         ++oldFrame.m_uImageGeneration;
         ++newFrame.m_uImageGeneration;
@@ -175,7 +188,9 @@ static int benchmark(int width, int height, bool smooth, bool partial, int dpr)
         }
         if(a!=b) return 9;
     }
-    if(smooth && newFrame.m_cPatchedScales!=(partial ? 68u : 0u)) return 10;
+    if(smooth && newFrame.m_cSmoothDoubles!=(partial ? 1u : 69u)) return 12;
+    if(smooth && (newFrame.m_cPatchedScales!=(partial ? 68u : 0u)
+                  || oldFrame.m_cPatchedScales!=newFrame.m_cPatchedScales)) return 10;
     if((smooth || dpr==1 ? newFrame.m_cOpaqueCopies : newFrame.m_cOpaqueDoubles)!=(partial ? 1u : 69u)) return 11;
     for(auto &v:samples)std::sort(v.begin(),v.end());
     std::printf("%dx%d DPR%d %s: median %.3f -> %.3f ms, p90 %.3f -> %.3f ms\n",
@@ -217,6 +232,44 @@ int main(int argc, char **argv)
         fb.paintDefault(&event);
         if (fb.m_cScales != 3)
             return 4;
+    }
+    /* Compare all channels on padded scan lines, including SIMD tails,
+       single-pixel edges, buffer reuse, resize and an outstanding snapshot. */
+    {
+        std::mt19937 rng(4421);
+        QImage cache;
+        int compared=0;
+        for (int w : {1,2,3,4,5,6,7,8,9,15,16,17,31,32,33,641,1280,1920})
+            for (int h : {1,2,3,11}) {
+                const int pitch=w+7;
+                std::vector<QRgb> data(pitch*h);
+                QImage src(reinterpret_cast<uchar *>(data.data()),w,h,pitch*4,QImage::Format_RGB32);
+                for (int i=0;i<3;++i) {
+                    for(auto &pixel:data) pixel=rng();
+                    QImage snapshot=i==2 ? cache : QImage();
+                    QImage saved=snapshot.copy();
+                    const auto *previous=cache.constBits();
+                    if(!after::macSmoothDouble(cache,src)) return 13;
+                    if(i==1 && previous!=cache.constBits()) return 14;
+                    if(i==2 && snapshot!=saved) return 15;
+                    auto expected=src.scaled(src.size()*2,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+                    if(cache.size()!=expected.size() || cache.format()!=expected.format()) return 16;
+                    for(int y=0; y<expected.height(); ++y)
+                        if(std::memcmp(cache.constScanLine(y),expected.constScanLine(y),size_t(w)*8)) return 17;
+                    if (i==2) {
+                        const int x=w/2, y=h/2;
+                        data[y*pitch+x]^=0xff375a31u;
+                        if(!after::macSmoothDouble(cache,src,QRect(x,y,1,1))) return 19;
+                        expected=src.scaled(src.size()*2, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                        for(int row=0;row<expected.height();++row)
+                            if(std::memcmp(cache.constScanLine(row),expected.constScanLine(row),size_t(w)*8)) return 20;
+                        if(after::macSmoothDouble(cache,src,QRect(x,y,w+1,h+1))) return 21;
+                    }
+                    ++compared;
+                }
+            }
+        if(after::macSmoothDouble(cache,QImage(12,10,QImage::Format_ARGB32))) return 18;
+        std::printf("%d smooth 2x images match Qt byte for byte, including padded rows and SIMD tails\n",compared);
     }
     /* Compare incremental updates with a fresh full rescale, including
        source edges and an odd final band. Verify the fast path also
@@ -325,12 +378,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('qt', type=Path, help='Homebrew qtbase prefix')
     parser.add_argument('--benchmark', action='store_true',
-                        help='Compare timings with the local pre-change paint implementation (ac5a74a).')
+                        help='Compare timings with the local pre-change paint implementation (acb479a).')
     args = parser.parse_args()
     frameworks = args.qt / 'lib'
     baseline = BASE
     if args.benchmark:
-        baseline = 'ac5a74a091d6d7730eb128235f0f04573ad9ad32'
+        baseline = 'acb479ae130d54b165ad66d5d73f8d564c18fae2'
         old = subprocess.check_output(['git', 'show', f'{baseline}:{UI.as_posix()}'], cwd=ROOT, encoding='utf-8')
     else:
         old = reference(UI)
