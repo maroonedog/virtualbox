@@ -20,7 +20,12 @@ def function(text, marker):
     return text[start:text.index("\n}", start) + 2] + "\n"
 
 
+em = read("VMM/VMMAll/EMAll.cpp")
+em_header = (root.parent / "include/VBox/vmm/em.h").read_text(encoding="utf-8")
+em_flags = "\n".join(line for line in em_header.splitlines() if line.startswith(("#define EMEXIT_F_", "#define EMEXIT_MAKE_FT")))
+emt = read("VMM/VMMR3/VMR3Emt.cpp")
 nem = read("VMM/VMMR3/target-armv8/NEMR3Native-darwin-armv8.cpp")
+assert "EMHistoryAddExit(pVCpu, EMEXIT_F_HISTORY_ONLY" in nem
 gic = read("VMM/VMMAll/target-armv8/GICAll-armv8.cpp")
 mp = read("Additions/win/Graphics/Video/mp/wddm/VBoxMPMisc.cpp")
 dx = read("Devices/Graphics/DevVGA-SVGA3d-dx-dx11.cpp")
@@ -63,9 +68,30 @@ code = r"""
 namespace icc {
 constexpr uint64_t CPUMCTX_EXTRN_GPRS_MASK = 0x7f00;
 constexpr uint64_t CPUMCTX_EXTRN_X4_X28 = 0x4000;
-constexpr uint64_t NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM = 0x17f0c;
+constexpr uint64_t CPUMCTX_EXTRN_SP=32, CPUMCTX_EXTRN_SPSR=8, CPUMCTX_EXTRN_ELR=16;
+constexpr uint64_t NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM = 0x17f3c;
 constexpr unsigned ARMV8_A64_REG_XZR=31;
-struct Reg { uint64_t fCpumExtrn; } s_aCpumRegs[31];
+struct Reg { uint64_t fCpumExtrn; unsigned enmHvReg; } s_aCpumRegs[34];
+#define AssertCompile(x) static_assert(x)
+struct Cpu {
+    struct { struct { uint64_t fExtrn=0; } GstCtx; } cpum;
+    struct { struct { unsigned hVCpu=0; } s; } nem;
+};
+using PVMCPU=Cpu*;
+constexpr int VINF_SUCCESS=0;
+uint64_t values[31],local[31];
+unsigned writes=0;
+int error=0;
+int nemR3DarwinHvSts2Rc(int rc){return rc;}
+int hv_vcpu_set_reg(unsigned,unsigned reg,uint64_t val){
+    ++writes;
+    if(!error) values[reg]=val;
+    return error;
+}
+void nemR3DarwinSetGReg(Cpu *c,unsigned i,bool wide,bool sign,uint64_t val){
+    assert(wide && !sign && !(c->cpum.GstCtx.fExtrn&s_aCpumRegs[i].fCpumExtrn));
+    local[i]=val;
+}
 #define RT_BOOL(x) (!!(x))
 #define RT_BIT_32(x) (1U<<(x))
 struct hv_vcpu_exit_t { int reason; struct { uint32_t syndrome; } exception; };
@@ -78,8 +104,10 @@ enum { HV_EXIT_REASON_EXCEPTION=1, HV_EXIT_REASON_VTIMER_ACTIVATED=2,
 bool tracing=false;
 bool LogIs3Enabled(){return tracing;}
 """ + fields + "\n" + function(nem, "static uint64_t nemDarwinIccImportMask(") + \
-    function(nem, "static uint64_t nemDarwinExitImportMask(") + r"""
+    function(nem, "static uint64_t nemDarwinExitImportMask(") + \
+    function(nem, "static uint32_t nemDarwinFirstReg(") + function(nem, "static int nemDarwinStoreMrsResult(") + r"""
 #undef LOG_ENABLED
+#undef AssertCompile
 void check() {
     for(unsigned i=0;i<31;i++)
         s_aCpumRegs[i].fCpumExtrn = i<4 ? 256u<<i : i==29 ? 8192 : i==30 ? 4096 : 16384;
@@ -89,7 +117,7 @@ void check() {
         unsigned skipped=99;
         auto mask=nemDarwinExitImportMask(&event,mode&1,&skipped);
         bool partial=mode==1 && reason!=0;
-        assert(mask==(partial ? 0x1000c : 0x17f0c));
+        assert(mask==(partial ? (reason==1 ? 0x10004 : 0x1003c) : 0x17f3c));
         assert(skipped==(partial && reason==1 ? 30 : 0));
     }
     for(unsigned id=0;id<=4;id++) for(unsigned read=0;read<2;read++) for(unsigned rt=0;rt<=31;rt++) {
@@ -97,19 +125,191 @@ void check() {
         constexpr unsigned traps[] = {0, 0x30100c, 0x303018, 0x323018, 0x301018};
         uint64_t mask = nemDarwinIccImportMask(traps[id] | (rt<<5) | read,&skipped);
         const bool fast = id==1 || id==(read?2:3);
-        assert((mask & ~CPUMCTX_EXTRN_GPRS_MASK)==0x1000c);
+        assert((mask & ~CPUMCTX_EXTRN_GPRS_MASK)==(fast?0x10004:0x1003c));
+        assert(nemDarwinFirstReg(mask)==((mask&0x7f00)?0:31));
         unsigned calls = 0;
         for(unsigned i=0;i<31;i++) {
             bool imported = (s_aCpumRegs[i].fCpumExtrn & mask)!=0;
             calls += imported;
-            if (!fast || (read && i==rt)) assert(imported);
-            if (fast && (!read || rt==31)) assert(!imported);
+            if (!fast || (read && id==2 && i==rt)) assert(imported);
+            if (fast && (!read || rt==31 || id==1)) assert(!imported);
         }
         if(fast && !read && rt!=31) ++calls;
         assert(skipped+calls==31);
     }
+    Cpu cpu;
+    for(unsigned i=0;i<31;i++)s_aCpumRegs[i].enmHvReg=i;
+    for(unsigned r=0;r<32;++r){
+        cpu.cpum.GstCtx.fExtrn=0x7f00;
+        for(unsigned i=0;i<31;++i) values[i]=local[i]=i;
+        assert(!nemDarwinStoreMrsResult(&cpu,ARMV8_AARCH64_SYSREG_ICC_PMR_EL1,r,999));
+        assert(cpu.cpum.GstCtx.fExtrn==0x7f00);
+        for(unsigned i=0;i<31;++i) assert(values[i]==(i==r?999:i) && local[i]==i);
+        cpu.cpum.GstCtx.fExtrn=0;
+        assert(!nemDarwinStoreMrsResult(&cpu,ARMV8_AARCH64_SYSREG_ICC_IAR1_EL1,r,123));
+        if(r<31)assert(local[r]==123);
+        assert(!nemDarwinStoreMrsResult(&cpu,ARMV8_AARCH64_SYSREG_ICC_PMR_EL1,r,124));
+        if(r<31)assert(local[r]==124);
+    }
+    assert(writes==31);
+    cpu.cpum.GstCtx.fExtrn=0x7f00;
+    error=-11;
+    assert(nemDarwinStoreMrsResult(&cpu,ARMV8_AARCH64_SYSREG_ICC_PMR_EL1,8,42)==-11);
+    assert(values[8]==8 && cpu.cpum.GstCtx.fExtrn==0x7f00);
+    error=0;
+    writes=0;
+    unsigned reads=0;
+    for(unsigned i=0;i<1000;++i){
+        unsigned skipped=0;
+        unsigned rt=4+i%25;
+        uint64_t mask=nemDarwinIccImportMask(0x30100du|(rt<<5),&skipped);
+        assert(nemDarwinFirstReg(mask)==31 && (mask&0x38)==0);
+        reads+=31-skipped;
+        assert(!nemDarwinStoreMrsResult(&cpu,ARMV8_AARCH64_SYSREG_ICC_PMR_EL1,rt,i));
+    }
+    assert(!reads && writes==1000);
+    std::printf("1000 synthetic PMR reads into X4..X28: GPR gets=%u sets=%u (previously 25000 each)\n",reads,writes);
 }
 }
+namespace history {
+#define VMM_INT_DECL(t) t
+#define VMCPU_ASSERT_EMT(c) ((void)0)
+#define AssertCompile(x) static_assert(x)
+struct Entry {
+    uint64_t uFlatPC,uTimestamp;
+    uint16_t uFlagsAndType,idxSlot;
+    uint32_t uInfo;
+};
+struct Cpu {
+    struct { struct {
+        Entry aExitHistory[256]{};
+        uint64_t iNextExit=0;
+        bool fExitOptimizationEnabled=true;
+    } s; } em;
+};
+using PEMEXITENTRY=Entry*;
+using PVMCPUCC=Cpu*;
+using PCEMEXITREC=const Entry*;
+unsigned probes=0;
+PCEMEXITREC emHistoryAddOrUpdateRecord(Cpu*,uint16_t,uint64_t,Entry *e,uint64_t){
+    ++probes;e->idxSlot=9;return e;
+}
+""" + em_flags + "\n" + function(em,"VMM_INT_DECL(PCEMEXITREC) EMHistoryAddExit(") + r"""
+void check(){
+    Cpu ref{},fast{};
+    for(unsigned i=0;i<5220;i++){
+        auto ft=EMEXIT_MAKE_FT_EX(EMEXIT_F_KIND_EM,i%2?5:6,UINT32_MAX-i);
+        auto p=EMHistoryAddExit(&ref,ft,4*i,i);
+        assert(p && p->idxSlot==9);
+        assert(!EMHistoryAddExit(&fast,ft|EMEXIT_F_HISTORY_ONLY,4*i,i));
+        auto &entry=fast.em.s.aExitHistory[i%256];
+        assert(entry.idxSlot==UINT16_MAX && entry.uFlagsAndType==p->uFlagsAndType);
+        assert(entry.uFlatPC==p->uFlatPC && entry.uTimestamp==p->uTimestamp && entry.uInfo==p->uInfo);
+        assert(probes==i+1 && fast.em.s.iNextExit==ref.em.s.iNextExit);
+    }
+    assert(EMHistoryAddExit(&fast,5,42,7) && probes==5221);
+    fast.em.s.fExitOptimizationEnabled=false;
+    assert(!EMHistoryAddExit(&fast,5,42,8) && probes==5221);
+    std::puts("Synthetic 5220 sysreg exits: optimization table calls 5220 -> 0, history preserved across wrap");
+}
+}
+#undef AssertCompile
+namespace halt {
+#define VBOX_VMM_TARGET_ARMV8
+#define DECLCALLBACK(t) t
+#define VMCPU_FF_IS_SET(c,m) ((c)->flags & (m))
+#define VM_FF_IS_SET(c,m) ((c)->flags & (m))
+#define VMCPU_FF_IS_ANY_SET(c,m) VMCPU_FF_IS_SET(c,m)
+#define VM_FF_IS_ANY_SET(c,m) VM_FF_IS_SET(c,m)
+#define VMCPU_FF_SET(c,m) ((c)->flags|=(m))
+#define RT_MIN(a,b) ((a)<(b)?(a):(b))
+#define RT_MAX(a,b) ((a)>(b)?(a):(b))
+#define RT_FAILURE(rc) ((rc)<0)
+#define STAM_REL_PROFILE_ADD_PERIOD(a,b) ((void)(b))
+enum { VINF_SUCCESS=0, VERR_TIMEOUT=-1, VERR_INTERRUPTED=-2,
+       VMCPU_FF_TIMER=1, VM_FF_PGM_NO_MEMORY=2, VMCPU_FF_VTIMER_ACTIVATED=4,
+       VM_FF_EXTERNAL_HALTED_MASK=8, RTSEMWAIT_FLAGS_RELATIVE=1, RTSEMWAIT_FLAGS_NANOSECS=2,
+       RTSEMWAIT_FLAGS_NORESUME=4 };
+struct Node {
+    Node *pUVM=this,*pVM=this,*pVCpu=this;
+    unsigned flags=0;
+    uint64_t timer=UINT64_MAX;
+    struct { struct { bool fYieldedToTimer=false; } s; } nem;
+    struct { struct {
+        bool fWait=false;
+        unsigned EventSemWait=0;
+        struct { struct {
+            uint64_t u64StartSpinTS=0,u64LastBlockTS=0,cNSBlockedTooLongAvg=0,cNSBlocked=0,cNSBlockedTooLong=0,cBlocks=0;
+            uint64_t u32StopSpinningCfg=20,u32StartSpinningCfg=30,u32MinBlockIntervalCfg=1000000,
+                     u32LagBlockIntervalDivisorCfg=4,u32MaxBlockIntervalCfg=75000000,cSemWaitNsMin=1000000;
+        } Method12; } Halt;
+    } s; } vm;
+};
+using PUVM=Node*;
+using PUVMCPU=Node*;
+using PVM=Node*;
+using PVMCPU=Node*;
+uint64_t now,queueCost,pollCost,yieldCost,waited;
+unsigned loops,stopAt,polls;
+bool postTimer;
+uint64_t RTTimeNanoTS(){return now;}
+unsigned TMVirtualSyncGetCatchUpPct(Node*){return 0;}
+unsigned TMVirtualSyncGetLag(Node*){return 0;}
+uint64_t TMCpuGetVTimerActivationNano(Node *c){return c->timer;}
+void TMCpuSetVTimerNextActivation(Node *c,uint64_t budget){c->timer=budget;}
+void ASMAtomicWriteBool(bool *v,bool b){*v=b;}
+void ASMAtomicUoWriteBool(bool *v,bool b){*v=b;}
+void TMR3TimerQueuesDo(Node *v){
+    assert(v->vm.s.fWait && loops<1000);
+    now+=queueCost;
+    if(++loops==stopAt) v->flags|=8;
+}
+void TMTimerPollGIP(Node*,Node*,uint64_t *ns){now+=pollCost;*ns=1000000000;}
+void TMTimerPollVoid(Node*,Node *c){++polls;if(postTimer)c->flags|=1;}
+void VMMR3YieldStop(Node*){now+=yieldCost;}
+int RTSemEventWaitEx(unsigned,unsigned,uint64_t ns){waited+=ns;now+=ns;return VERR_TIMEOUT;}
+int vmR3FatalWaitError(Node*,const char*,int rc){return rc;}
+""" + function(emt,"static uint64_t vmR3HaltTimerLeft(") + function(emt,"static DECLCALLBACK(int) vmR3HaltMethod1Halt(") + \
+    function(nem,"static bool nemDarwinTimerBeforeEntry(") + r"""
+void check(){
+    Node cpu;
+    assert(!nemDarwinTimerBeforeEntry(&cpu,&cpu) && polls==1);
+    postTimer=true;
+    for(unsigned i=0;i<1000;++i)
+        assert(nemDarwinTimerBeforeEntry(&cpu,&cpu)==!(i%2));
+    assert(polls==2);
+    cpu.flags=3;
+    assert(!nemDarwinTimerBeforeEntry(&cpu,&cpu));
+    assert(vmR3HaltTimerLeft(100,UINT64_MAX-10,9)==80);
+    auto run=[](uint64_t initial,unsigned stop,uint64_t budget,uint64_t avg=0){
+        Node c;
+        now=100;loops=0;waited=0;stopAt=stop;
+        c.timer=initial;
+        c.vm.s.Halt.Method12.cNSBlockedTooLongAvg=avg;
+        assert(vmR3HaltMethod1Halt(&c,16,now)==0);
+        assert(!c.vm.s.fWait && c.timer==budget && !!(c.flags&4)==!budget);
+    };
+    queueCost=1000;pollCost=3000;yieldCost=2000;
+    run(50000,1,49000);  // unrelated wakeup
+    run(UINT64_MAX,1,UINT64_MAX);
+    run(0,0,0);
+    run(49000,0,0);
+    assert(loops==13 && waited==0 && now==49100);
+    run(50000,5,33000); // four polls and five queue runs precede the wakeup
+    run(250000,0,0);
+    assert(waited==244000 && loops==1);
+    run(250000,0,0,300000);
+    assert(waited==244000); // minimum semaphore resolution exceeds deadline
+    pollCost=300000;
+    run(250000,0,0);
+    assert(!waited && loops==1);
+    std::puts("EMT timer: early wake, spin, oversleep clamp, disabled timer and 1000 pending handoffs passed");
+}
+}
+#undef VBOX_VMM_TARGET_ARMV8
+#undef RT_MIN
+#undef RT_MAX
+#undef RT_FAILURE
 namespace irq {
 unsigned ASMBitFirstSetU64(uint64_t bits) {
     assert(bits);
@@ -668,7 +868,7 @@ void check(){
 }
 }
 int main(){
-    icc::check();irq::check();pmr::check();hv::check();routing::check();display::check();vsync::check();gui::check();
+    icc::check();history::check();halt::check();irq::check();pmr::check();hv::check();routing::check();display::check();vsync::check();gui::check();
     std::puts("ICC, IRQ, direct source guard, VSync and concurrent GUI notifications passed");
 }
 """

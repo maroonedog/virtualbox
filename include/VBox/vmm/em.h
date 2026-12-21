@@ -184,6 +184,10 @@ AssertCompileSize(EMEXITTYPE, 4);
 #define EMEXIT_F_HM                 UINT16_C(0x0400)
 /** EMEXIT_F_KIND_XCPT: Additional record w/ the CR3 value stored as PC. */
 #define EMEXIT_F_XCPT_CR2           UINT16_C(0x0400)
+/** Input-only control above the 16-bit type and 32-bit info. Record the
+ * diagnostic history but skip the optimization table when the caller
+ * cannot consume an EMHistoryExec() recommendation. */
+#define EMEXIT_F_HISTORY_ONLY       UINT64_C(0x8000000000000000)
 /** Combines flags and exit type into EMHistoryAddExit() input. */
 #define EMEXIT_MAKE_FT(a_fFlags, a_uType)               ((a_fFlags) | (uint32_t)(a_uType))
 /** Combines flags, exit type and 32 bits of extra info into

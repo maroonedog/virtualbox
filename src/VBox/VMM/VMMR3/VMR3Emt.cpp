@@ -524,6 +524,18 @@ static DECLCALLBACK(int) vmR3HaltMethod1Init(PUVM pUVM)
 }
 
 
+#ifdef VBOX_VMM_TARGET_ARMV8
+/** Remaining guest timer budget, preserving the disabled sentinel. */
+static uint64_t vmR3HaltTimerLeft(uint64_t cNsInitial, uint64_t nsStart, uint64_t nsNow)
+{
+    if (cNsInitial == UINT64_MAX)
+        return UINT64_MAX;
+    uint64_t const cNsElapsed = nsNow - nsStart;
+    return cNsInitial > cNsElapsed ? cNsInitial - cNsElapsed : 0;
+}
+#endif
+
+
 /**
  * Method 1 - Block whenever possible, and when lagging behind
  * switch to spinning for 10-30ms with occasional blocking until
@@ -548,10 +560,10 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
     {
         if (pUVCpu->vm.s.Halt.Method12.u64StartSpinTS)
         {
-            fSpinning = TMVirtualSyncGetLag(pVM) >= pUVM->vm.s.Halt.Method12.u32StopSpinningCfg;
+            uint64_t const u64Lag = TMVirtualSyncGetLag(pVM);
+            fSpinning = u64Lag >= pUVM->vm.s.Halt.Method12.u32StopSpinningCfg;
             if (fSpinning)
             {
-                uint64_t u64Lag = TMVirtualSyncGetLag(pVM);
                 fBlockOnce = u64Now - pUVCpu->vm.s.Halt.Method12.u64LastBlockTS
                            > RT_MAX(pUVM->vm.s.Halt.Method12.u32MinBlockIntervalCfg,
                                     RT_MIN(u64Lag / pUVM->vm.s.Halt.Method12.u32LagBlockIntervalDivisorCfg,
@@ -577,8 +589,9 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
     }
 
 #ifdef VBOX_VMM_TARGET_ARMV8
-    uint64_t   cNsVTimerActivate = TMCpuGetVTimerActivationNano(pVCpu);
-    const bool fVTimerActive     = cNsVTimerActivate != UINT64_MAX;
+    /* Use a single time origin. Summing queue and block durations misses
+     * time spent polling, spinning, or descheduled between those intervals. */
+    uint64_t const cNsVTimerInitial = TMCpuGetVTimerActivationNano(pVCpu);
 #endif
 
     /*
@@ -594,23 +607,16 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
          */
         uint64_t const u64StartTimers   = RTTimeNanoTS();
         TMR3TimerQueuesDo(pVM);
-        uint64_t const cNsElapsedTimers = RTTimeNanoTS() - u64StartTimers;
+        uint64_t const u64EndTimers     = RTTimeNanoTS();
+        uint64_t const cNsElapsedTimers = u64EndTimers - u64StartTimers;
         STAM_REL_PROFILE_ADD_PERIOD(&pUVCpu->vm.s.StatHaltTimers, cNsElapsedTimers);
-        if (    VM_FF_IS_ANY_SET(pVM, VM_FF_EXTERNAL_HALTED_MASK)
-            ||  VMCPU_FF_IS_ANY_SET(pVCpu, fMask)
-#ifdef VBOX_VMM_TARGET_ARMV8
-            ||  cNsElapsedTimers >= cNsVTimerActivate
-#endif
-            )
-        {
-#ifdef VBOX_VMM_TARGET_ARMV8
-            cNsVTimerActivate = 0;
-#endif
+        if (   VM_FF_IS_ANY_SET(pVM, VM_FF_EXTERNAL_HALTED_MASK)
+            || VMCPU_FF_IS_ANY_SET(pVCpu, fMask))
             break;
-        }
-
 #ifdef VBOX_VMM_TARGET_ARMV8
-        cNsVTimerActivate -= cNsElapsedTimers;
+        uint64_t const cNsVTimerLeft = vmR3HaltTimerLeft(cNsVTimerInitial, u64Now, u64EndTimers);
+        if (!cNsVTimerLeft)
+            break;
 #endif
 
         /*
@@ -623,7 +629,7 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
             break;
 
 #ifdef VBOX_VMM_TARGET_ARMV8
-        u64NanoTS = RT_MIN(cNsVTimerActivate, u64NanoTS);
+        u64NanoTS = RT_MIN(cNsVTimerLeft, u64NanoTS);
 #endif
 
         /*
@@ -648,6 +654,14 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
 
             //RTLogRelPrintf("u64NanoTS=%RI64 cLoops=%3d sleep %08dns (%7RU64) ", u64NanoTS, cLoops, cNanoSecs, u64NanoTS);
             uint64_t const u64StartSchedHalt   = RTTimeNanoTS();
+#ifdef VBOX_VMM_TARGET_ARMV8
+            /* Polling and yield bookkeeping can exhaust a short deadline.
+             * Never lengthen a timer wait to the semaphore resolution. */
+            uint64_t const cNsBeforeWait = vmR3HaltTimerLeft(cNsVTimerInitial, u64Now, u64StartSchedHalt);
+            if (!cNsBeforeWait)
+                break;
+            cNanoSecs = RT_MIN(cNanoSecs, cNsBeforeWait);
+#endif
             rc = RTSemEventWaitEx(pUVCpu->vm.s.EventSemWait, RTSEMWAIT_FLAGS_RELATIVE | RTSEMWAIT_FLAGS_NANOSECS | RTSEMWAIT_FLAGS_NORESUME, cNanoSecs);
             uint64_t const cNsElapsedSchedHalt = RTTimeNanoTS() - u64StartSchedHalt;
             STAM_REL_PROFILE_ADD_PERIOD(&pUVCpu->vm.s.StatHaltBlock, cNsElapsedSchedHalt);
@@ -664,7 +678,8 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
              * Calc the statistics.
              * Update averages every 16th time, and flush parts of the history every 64th time.
              */
-            const uint64_t Elapsed = RTTimeNanoTS() - Start;
+            uint64_t const u64EndBlock = RTTimeNanoTS();
+            uint64_t const Elapsed = u64EndBlock - Start;
             pUVCpu->vm.s.Halt.Method12.cNSBlocked += Elapsed;
             if (Elapsed > u64NanoTS)
                 pUVCpu->vm.s.Halt.Method12.cNSBlockedTooLong += Elapsed - u64NanoTS;
@@ -688,9 +703,7 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
                 fBlockOnce = false;
 
 #ifdef VBOX_VMM_TARGET_ARMV8
-            cNsVTimerActivate -= RT_MIN(cNsVTimerActivate, Elapsed);
-            /* Did the vTimer expire? */
-            if (!cNsVTimerActivate)
+            if (!vmR3HaltTimerLeft(cNsVTimerInitial, u64Now, u64EndBlock))
                 break;
 #endif
         }
@@ -698,12 +711,13 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
     //if (fSpinning) RTLogRelPrintf("spun for %RU64 ns %u loops; lag=%RU64 pct=%d\n", RTTimeNanoTS() - u64Now, cLoops, TMVirtualSyncGetLag(pVM), u32CatchUpPct);
 
 #ifdef VBOX_VMM_TARGET_ARMV8
-    if (fVTimerActive)
+    if (cNsVTimerInitial != UINT64_MAX)
     {
-        if (!cNsVTimerActivate)
+        /* An unrelated forced action is not a timer expiry. */
+        uint64_t const cNsLeft = vmR3HaltTimerLeft(cNsVTimerInitial, u64Now, RTTimeNanoTS());
+        if (!cNsLeft)
             VMCPU_FF_SET(pVCpu, VMCPU_FF_VTIMER_ACTIVATED);
-
-        TMCpuSetVTimerNextActivation(pVCpu, cNsVTimerActivate);
+        TMCpuSetVTimerNextActivation(pVCpu, cNsLeft);
     }
 #endif
     ASMAtomicUoWriteBool(&pUVCpu->vm.s.fWait, false);
