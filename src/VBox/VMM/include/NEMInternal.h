@@ -698,6 +698,8 @@ typedef struct NEMCPU
     STAMCOUNTER                 StatExitExcpDataAbortDirty;
     STAMCOUNTER                 StatExitExcpDataAbortToIem;
     STAMCOUNTER                 StatExitExcpSysInsn;
+    STAMCOUNTER                 StatExitIccPartial;
+    STAMCOUNTER                 StatExitIccGprSkipped;
     STAMCOUNTER                 StatExitExcpHvcSmcInsn;
     STAMCOUNTER                 StatExitExcpWfxInsn;
     STAMCOUNTER                 StatExitExcpBrkInsn;

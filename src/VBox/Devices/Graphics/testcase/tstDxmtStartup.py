@@ -326,6 +326,7 @@ struct SVGASignedRect { int left,top,right,bottom; };
 struct VMSVGAHWSCREEN {
     DXVramClips vramClips{};
     bool fReadingBack=false,fReadbackDeviceLost=false,fOverflow=false,fPrimaryCopied=false;
+    uint64_t cScreenCopies=0,nsScreenCopies=0,nsSlowestCopy=0;
     uint64_t nsReadbackStarted=0,nsReadbackRetry=0,u64ReadbackFence=1;
     unsigned cUpdates=1,idxLastUpdate=0,cReadbackFailures=0,cHwScreenWidth=10,cHwScreenHeight=10;
     struct { SVGASignedRect rect; uint64_t u64ReadbackFence; } aUpdates[2]={{{2,3,5,7},1},{}};
@@ -457,6 +458,7 @@ int main(){
     pump();pump();pump();
     assert(notifications==1 && primary.u64UpdateSequenceNumber==1);
     assert(!hw.cUpdates && !hw.cReadbackFailures && !hw.nsReadbackRetry);
+    assert(hw.cScreenCopies==1 && hw.nsScreenCopies==hw.nsSlowestCopy);
     // A secondary still mapping must not force a second primary copy.
     hw={}; primary.next=&secondary; secondary.result=VINF_TRY_AGAIN;
     submit();pump();

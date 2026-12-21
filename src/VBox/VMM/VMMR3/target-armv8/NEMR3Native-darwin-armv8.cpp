@@ -1347,6 +1347,8 @@ static int nemR3DarwinStatisticsRegister(PVM pVM, VMCPUID idCpu, PNEMCPU pNemCpu
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpDataAbortDirty,"/NEM/CPU%u/Exit/Excp/DataAbort/Dirty", "For dirty region tracking rather than MMIO.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpDataAbortToIem,"/NEM/CPU%u/Exit/Excp/DataAbort/ToIem", "Handled by IEM rather than via ISS info.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpSysInsn,       "/NEM/CPU%u/Exit/Excp/SysInsn",    "Exception - system register read/write.");
+    NEM_REG_COUNTER(&pNemCpu->StatExitIccPartial,         "/NEM/CPU%u/Exit/IccPartial",      "ICC exits using selective register sync.");
+    NEM_REG_COUNTER(&pNemCpu->StatExitIccGprSkipped,      "/NEM/CPU%u/Exit/IccGprSkipped",   "General registers omitted from ICC imports.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpHvcSmcInsn,    "/NEM/CPU%u/Exit/Excp/HvcSmcInsn", "Exception - HVC/SMC instruction encountered.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpWfxInsn,       "/NEM/CPU%u/Exit/Excp/WFxInsn",    "Exception - WFx instruction encountered.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpBrkInsn,       "/NEM/CPU%u/Exit/Excp/BrkInsn",    "Exception - BRK instruction encountered.");
@@ -1892,7 +1894,7 @@ DECLINLINE(void) nemR3DarwinSetGReg(PVMCPU pVCpu, uint8_t uReg, bool f64BitReg, 
             pVCpu->cpum.GstCtx.fExtrn &= ~CPUMCTX_EXTRN_X3;
             break;
         default:
-            AssertRelease(!(pVCpu->cpum.GstCtx.fExtrn & CPUMCTX_EXTRN_X4_X28));
+            AssertRelease(!(pVCpu->cpum.GstCtx.fExtrn & s_aCpumRegs[uReg].fCpumExtrn));
             /** @todo We need to import all missing registers in order to clear this flag (or just set it in HV from here). */
     }
 }
@@ -2199,12 +2201,21 @@ nemR3DarwinHandleExitExceptionTrappedSysInsn(PVM pVM, PVMCPU pVCpu, uint32_t uIs
         Log4(("SysInsnExit/%u: %08RX64: READ %u:%u:%u:%u:%u -> %#RX64 rcStrict=%Rrc\n",
               pVCpu->idCpu, pVCpu->cpum.GstCtx.Pc.u64, uOp0, uOp1, uCRn, uCRm, uOp2, u64Val,
               VBOXSTRICTRC_VAL(rcStrict) ));
-        if (rcStrict == VINF_SUCCESS)
+        if (rcStrict == VINF_SUCCESS && uReg != ARMV8_A64_REG_XZR)
             nemR3DarwinSetGReg(pVCpu, uReg, true /*f64BitReg*/, false /*fSignExtend*/, u64Val);
     }
     else
     {
-        u64Val = nemR3DarwinGetGReg(pVCpu, uReg);
+        /* A selective MSR exit leaves its read-only source in HV. Read
+         * just Rt, without importing and re-exporting the X4-X28 group. */
+        if (uReg != ARMV8_A64_REG_XZR && (pVCpu->cpum.GstCtx.fExtrn & s_aCpumRegs[uReg].fCpumExtrn))
+        {
+            hv_return_t const hrc = hv_vcpu_get_reg(pVCpu->nem.s.hVCpu, s_aCpumRegs[uReg].enmHvReg, &u64Val);
+            if (hrc != HV_SUCCESS)
+                return nemR3DarwinHvSts2Rc(hrc);
+        }
+        else
+            u64Val = nemR3DarwinGetGReg(pVCpu, uReg);
         rcStrict = CPUMSetGuestSysReg(pVCpu, idSysReg, u64Val);
         Log4(("SysInsnExit/%u: %08RX64: WRITE %u:%u:%u:%u:%u %#RX64 -> rcStrict=%Rrc\n",
               pVCpu->idCpu, pVCpu->cpum.GstCtx.Pc.u64, uOp0, uOp1, uCRn, uCRm, uOp2, u64Val,
@@ -2514,6 +2525,33 @@ static VBOXSTRICTRC nemR3DarwinHandleExitException(PVM pVM, PVMCPU pVCpu, const 
 }
 
 
+/* Only these ICC operations use Rt and the CPU interface without
+ * interpreting another guest instruction. Preserve all non-GPR imports,
+ * including the paging and timer state, and the normal exit history.
+ * The register table starts with X0..X30 in architectural order. */
+static uint64_t nemDarwinIccImportMask(uint32_t uIss, unsigned *pcSkipped)
+{
+    uint16_t const id = ARMV8_AARCH64_SYSREG_ID_CREATE(
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_OP0_GET(uIss),
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_OP1_GET(uIss),
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_CRN_GET(uIss),
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_CRM_GET(uIss),
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_OP2_GET(uIss));
+    bool const fRead = ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_DIRECTION_IS_READ(uIss);
+    if (   id != ARMV8_AARCH64_SYSREG_ICC_PMR_EL1
+        && id != (fRead ? ARMV8_AARCH64_SYSREG_ICC_IAR1_EL1 : ARMV8_AARCH64_SYSREG_ICC_EOIR1_EL1))
+    {
+        *pcSkipped = 0;
+        return NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM;
+    }
+    unsigned const iReg = ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_RT_GET(uIss);
+    uint64_t const fRt = fRead && iReg != ARMV8_A64_REG_XZR ? s_aCpumRegs[iReg].fCpumExtrn : 0;
+    /* Count source reads as well, even when done directly in HV. */
+    *pcSkipped = iReg == ARMV8_A64_REG_XZR ? 31 : fRt == CPUMCTX_EXTRN_X4_X28 ? 6 : 30;
+    return (NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM & ~CPUMCTX_EXTRN_GPRS_MASK) | fRt;
+}
+
+
 /**
  * Handles an exit from hv_vcpu_run().
  *
@@ -2523,19 +2561,33 @@ static VBOXSTRICTRC nemR3DarwinHandleExitException(PVM pVM, PVMCPU pVCpu, const 
  *                          calling EMT.
  * @param   uTscExit        The host TSC value at the exit.
  */
-static VBOXSTRICTRC nemR3DarwinHandleExit(PVM pVM, PVMCPU pVCpu, uint64_t uTscExit)
+static VBOXSTRICTRC nemR3DarwinHandleExit(PVM pVM, PVMCPU pVCpu, uint64_t uTscExit, bool fNormal = false)
 {
     STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatExitAll);
 
-    int rc = nemR3DarwinCopyStateFromHv(pVM, pVCpu, NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM);
+    hv_vcpu_exit_t *pExit = pVCpu->nem.s.pHvExit;
+    uint64_t fImport = NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM;
+    unsigned cSkipped = 0;
+    if (   fNormal && pExit->reason == HV_EXIT_REASON_EXCEPTION
+#ifdef LOG_ENABLED
+        && !LogIs3Enabled()
+#endif
+        && ARMV8_ESR_EL2_EC_GET(pExit->exception.syndrome) == ARMV8_ESR_EL2_EC_AARCH64_TRAPPED_SYS_INSN
+        && ARMV8_ESR_EL2_IL_IS_32BIT(pExit->exception.syndrome))
+        fImport = nemDarwinIccImportMask(ARMV8_ESR_EL2_ISS_GET(pExit->exception.syndrome), &cSkipped);
+    int rc = nemR3DarwinCopyStateFromHv(pVM, pVCpu, fImport);
     AssertRCReturn(rc, rc);
+    if (cSkipped)
+    {
+        STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatExitIccPartial);
+        STAM_REL_COUNTER_ADD(&pVCpu->nem.s.StatExitIccGprSkipped, cSkipped);
+    }
 
 #ifdef LOG_ENABLED
     if (LogIs3Enabled())
         nemR3DarwinLogState(pVM, pVCpu);
 #endif
 
-    hv_vcpu_exit_t *pExit = pVCpu->nem.s.pHvExit;
     switch (pExit->reason)
     {
         case HV_EXIT_REASON_CANCELED:
@@ -2737,7 +2789,7 @@ static VBOXSTRICTRC nemR3DarwinRunGuestNormal(PVM pVM, PVMCPU pVCpu)
             /*
              * Deal with the message.
              */
-            rcStrict = nemR3DarwinHandleExit(pVM, pVCpu, uTscExit);
+            rcStrict = nemR3DarwinHandleExit(pVM, pVCpu, uTscExit, true /*fNormal*/);
             if (rcStrict == VINF_SUCCESS)
             { /* hopefully likely */ }
             else

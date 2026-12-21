@@ -1,0 +1,467 @@
+"""Run production ARM/Darwin and WDDM helpers with deterministic platform doubles.
+Run from an MSVC developer shell or with c++ on PATH. No VM or GUI required.
+The sparse interrupt timing is a local CPU microbenchmark, not guest FPS.
+"""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[4]
+
+
+def read(path):
+    return (root / "VBox" / path).read_text(encoding="utf-8")
+
+
+def function(text, marker):
+    start = text.index(marker)
+    return text[start:text.index("\n}", start) + 2] + "\n"
+
+
+nem = read("VMM/VMMR3/target-armv8/NEMR3Native-darwin-armv8.cpp")
+gic = read("VMM/VMMAll/target-armv8/GICAll-armv8.cpp")
+mp = read("Additions/win/Graphics/Video/mp/wddm/VBoxMPMisc.cpp")
+dx = read("Devices/Graphics/DevVGA-SVGA3d-dx-dx11.cpp")
+qt = read("Frontends/VirtualBox/src/runtime/UIFrameBuffer.cpp")
+
+# Decode the real ISS fields and register identifiers, with independently
+# encoded trap inputs below. Use the production X0..X30 table order.
+arm = (root.parent / "include/iprt/armv8.h").read_text(encoding="utf-8")
+arm = arm.replace("\\\n", " ")
+fields = "\n".join(line for line in arm.splitlines() if line.startswith((
+    "#define ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_",
+    "#define ARMV8_AARCH64_SYSREG_ID_CREATE(",
+    "#define ARMV8_AARCH64_SYSREG_ICC_PMR_EL1 ",
+    "#define ARMV8_AARCH64_SYSREG_ICC_IAR1_EL1 ",
+    "#define ARMV8_AARCH64_SYSREG_ICC_EOIR1_EL1 ")))
+table = nem.split("} s_aCpumRegs[] =", 1)[1].split("};", 1)[0]
+assert [int(i) for i in re.findall(r"^\s*CPUM_GREG_EMIT_\w+\((\d+)\)", table, re.M)] == list(range(29))
+assert table.index("HV_REG_FP,") < table.index("HV_REG_LR,") < table.index("HV_REG_PC,")
+code = r"""
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <vector>
+#ifdef _MSC_VER
+# include <intrin.h>
+#endif
+#define RT_ELEMENTS(a) (sizeof(a)/sizeof((a)[0]))
+#define RT_NOREF(...) ((void)0)
+#define Assert assert
+namespace icc {
+constexpr uint64_t CPUMCTX_EXTRN_GPRS_MASK = 0x7f00;
+constexpr uint64_t CPUMCTX_EXTRN_X4_X28 = 0x4000;
+constexpr uint64_t NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM = 0x17f0c;
+constexpr unsigned ARMV8_A64_REG_XZR=31;
+struct Reg { uint64_t fCpumExtrn; } s_aCpumRegs[31];
+#define RT_BOOL(x) (!!(x))
+#define RT_BIT_32(x) (1U<<(x))
+""" + fields + "\n" + function(nem, "static uint64_t nemDarwinIccImportMask(") + r"""
+void check() {
+    for(unsigned i=0;i<31;i++)
+        s_aCpumRegs[i].fCpumExtrn = i<4 ? 256u<<i : i==29 ? 8192 : i==30 ? 4096 : 16384;
+    for(unsigned id=0;id<=4;id++) for(unsigned read=0;read<2;read++) for(unsigned rt=0;rt<=31;rt++) {
+        unsigned skipped = 100;
+        constexpr unsigned traps[] = {0, 0x30100c, 0x303018, 0x323018, 0x301018};
+        uint64_t mask = nemDarwinIccImportMask(traps[id] | (rt<<5) | read,&skipped);
+        const bool fast = id==1 || id==(read?2:3);
+        assert((mask & ~CPUMCTX_EXTRN_GPRS_MASK)==0x1000c);
+        unsigned calls = 0;
+        for(unsigned i=0;i<31;i++) {
+            bool imported = (s_aCpumRegs[i].fCpumExtrn & mask)!=0;
+            calls += imported;
+            if (!fast || (read && i==rt)) assert(imported);
+            if (fast && (!read || rt==31)) assert(!imported);
+        }
+        if(fast && !read && rt!=31) ++calls;
+        assert(skipped+calls==31);
+    }
+}
+}
+namespace irq {
+unsigned ASMBitFirstSetU64(uint64_t bits) {
+    assert(bits);
+#ifdef _MSC_VER
+    unsigned long idx;
+    _BitScanForward64(&idx,bits);
+    return idx+1;
+#else
+    return __builtin_ctzll(bits)+1;
+#endif
+}
+unsigned ASMBitFirstSetU32(uint32_t bits) {return ASMBitFirstSetU64(bits);}
+struct State {
+    unsigned idCpu=1;
+    uint8_t abIntrPriority[128];
+    unsigned au32IntrRouting[128];
+};
+"""
+
+
+def selection(width):
+    anchor = "static uint16_t gic" + ("ReDist" if width == 32 else "Dist") + "GetHighestPriorityPendingIntr("
+    text = function(gic, anchor)
+    begin = text.index("while (bmIntr)")
+    end = text.index("\n" + (" " * (12 if width == 32 else 8)) + "}", begin)
+    return text[begin:end] + "\n}"
+
+
+for width in (32, 64):
+    code += r"""
+int chooseWIDTH(State *pVCpu, uintWIDTH_t bmIntr, unsigned i) {
+    auto *pGicDev=pVCpu;
+    auto *pGicCpu=pVCpu;
+    unsigned idxIntr=255, idxHighest=255, bPriority=255;
+""".replace("WIDTH", str(width)) + selection(width) + """
+    return WIDTH == 32 ? idxHighest : idxIntr;
+}
+""".replace("WIDTH", str(width))
+
+code += r"""
+int reference(State *s,uint64_t bits,int offset,bool route) {
+    int best=255,priority=255;
+    for(int n=offset;bits;bits>>=1,n++)
+        if((bits&1) && s->abIntrPriority[n]<priority && (!route || s->au32IntrRouting[n]==s->idCpu)) {
+            best=n;
+            priority=s->abIntrPriority[n];
+        }
+    return best;
+}
+void check() {
+    std::mt19937_64 rand(991);
+    State s{};
+    std::vector<uint64_t> masks;
+    for(int j=0;j<8192;j++){
+        for(int i=0;i<128;i++){
+            s.abIntrPriority[i]=uint8_t(rand()%8);
+            s.au32IntrRouting[i]=rand()&1;
+        }
+        uint64_t mask = j==0 ? 0 : j==1 ? UINT64_MAX : j<66 ? (UINT64_C(1)<<(j-2)) : rand();
+        for(unsigned i=0;i<2;i++){
+            assert(choose32(&s,uint32_t(mask),i)==reference(&s,uint32_t(mask),i*32,false));
+            assert(choose64(&s,mask,i)==reference(&s,mask,i*64,true));
+        }
+        masks.push_back((UINT64_C(1)<<(rand()%64)) | (UINT64_C(1)<<(rand()%64)));
+    }
+    unsigned sums[2]{};
+    for(int mode=0;mode<2;mode++){
+        std::array<double,9> samples{};
+        for(auto &sample:samples){
+            const auto start=std::chrono::steady_clock::now();
+            unsigned sum=0;
+            for(unsigned rep=0;rep<16;rep++)
+                for(uint64_t b:masks)
+                    sum += mode ? choose64(&s,b,0) : reference(&s,b,0,true);
+            sample=std::chrono::duration<double,std::nano>(std::chrono::steady_clock::now()-start).count()/(16*masks.size());
+            sums[mode]+=sum;
+        }
+        std::sort(samples.begin(), samples.end());
+        std::printf("Sparse IRQ %s median %.2f ns/selection checksum=%u\n",mode?"set bits":"linear",samples[4],sums[mode]);
+    }
+    assert(sums[0]==sums[1]);
+}
+}
+namespace pmr {
+#define LogFlowFunc(x)
+#define VMCPU_TO_GICCPU(cpu) (cpu)
+#define VMCPU_TO_DEVINS(cpu) (cpu)
+#define PDMDEVINS_2_DATA(dev,Type) (dev)
+enum { GIC_INTR_GROUP_0=1, GIC_INTR_GROUP_1NS=2, GIC_INTR_GROUP_1S=4,
+       GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT=1023, VINF_SUCCESS=0 };
+using VBOXSTRICTRC=int;
+struct Cpu {
+    uint32_t fIntrGroupMask=3;
+    uint8_t bIntrPriorityMask=0, abRunningPriorities[1]={255}, idxRunningPriority=0;
+    bool irq=true,fiq=true;
+};
+using PVMCPUCC=Cpu*;
+using PCGICCPU=const Cpu*;
+using PCGICDEV=const Cpu*;
+using PPDMDEVINS=Cpu*;
+struct GICINTR { uint32_t uIntId=1, fIntrGroupMask=2; uint8_t bPriority=3; };
+unsigned scans=0;
+void gicReDistGetHighestPriorityPendingIntr(Cpu*,uint32_t,GICINTR*) { ++scans; }
+void gicDistGetHighestPriorityPendingIntr(const Cpu*,Cpu*,uint32_t,GICINTR*) { ++scans; }
+bool gicReDistIsSufficientPriority(PCGICCPU c,uint8_t p,bool){return p<c->bIntrPriorityMask;}
+void gicUpdateInterruptFF(Cpu* c,bool irq,bool fiq){c->irq=irq;c->fiq=fiq;}
+""" + function(gic, "static VBOXSTRICTRC gicReDistUpdateIrqState(") + r"""
+void check(){
+    Cpu cpu;
+    gicReDistUpdateIrqState(&cpu);
+    assert(!cpu.irq && !cpu.fiq && scans==0);
+    cpu.bIntrPriorityMask=7;
+    gicReDistUpdateIrqState(&cpu);
+    assert(cpu.irq && !cpu.fiq && scans==2);
+    cpu.bIntrPriorityMask=0;
+    gicReDistUpdateIrqState(&cpu);
+    assert(!cpu.irq && !cpu.fiq && scans==2);
+}
+}
+namespace display {
+using UINT=unsigned;
+enum DXGI_FORMAT { DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                   DXGI_FORMAT_R8G8B8A8_TYPELESS,SRGB };
+enum { D3D11_USAGE_DEFAULT=0,D3D11_BIND_SHADER_RESOURCE=1,D3D11_BIND_UNORDERED_ACCESS=2 };
+struct D3D11_TEXTURE2D_DESC{
+    UINT Width,Height,ArraySize,MipLevels;
+    struct { UINT Count; } SampleDesc;
+    unsigned Usage,BindFlags;
+    DXGI_FORMAT Format;
+};
+""" + function(dx, "static bool dxScreenSourceCompatible(") + r"""
+void check(){
+    D3D11_TEXTURE2D_DESC desc{800,600,1,1,{1},0,1,DXGI_FORMAT_B8G8R8A8_TYPELESS};
+    auto valid=[&](){return dxScreenSourceCompatible(desc,800,600,DXGI_FORMAT_B8G8R8A8_UNORM);};
+    assert(valid());
+    assert(!dxScreenSourceCompatible(desc,800,600,SRGB));
+    assert(!dxScreenSourceCompatible(desc,800,600,DXGI_FORMAT_R8G8B8A8_UNORM));
+    for(auto field:{&desc.Width,&desc.Height,&desc.ArraySize,&desc.MipLevels,&desc.SampleDesc.Count,&desc.Usage}){
+        ++*field; assert(!valid()); --*field;
+    }
+    desc.BindFlags=3; assert(!valid());
+    desc.BindFlags=0; assert(!valid());
+}
+}
+namespace vsync {
+using NTSTATUS=int;
+using UINT=unsigned;
+using BOOLEAN=bool;
+using VOID=void;
+using KIRQL=int;
+using PVOID=void*;
+using LONGLONG=int64_t;
+#define VBOX_WDDM_HIGH_RES_VSYNC
+#ifndef __in
+# define __in
+#endif
+#ifndef __in_opt
+# define __in_opt
+#endif
+#ifndef TRUE
+# define TRUE true
+#endif
+#ifndef FALSE
+# define FALSE false
+#endif
+#define NT_SUCCESS(v) ((v)==0)
+#define WARN(x)
+#define AssertReturn(expr,value) do { if(!(expr))return (value); } while(0)
+#define ASMAtomicReadU64(x) (*(x))
+#define ASMAtomicWriteU64(x,y) (*(x)=(y))
+#define ASMAtomicWriteU32(x,y) (*(x)=(y))
+#define VBoxCommonFromDeviceExt(x) (x)
+enum { STATUS_SUCCESS=0,STATUS_INVALID_PARAMETER=-1,VBOXWDDM_DEFAULT_REFRESH_RATE=60 };
+struct LARGE_INTEGER { LONGLONG QuadPart; };
+struct _KDPC {};
+struct VBOXWDDM_TARGET { bool fConnected=true; struct {unsigned cx=1600,cy=900;} Size; };
+struct DXGKARG_GETSCANLINE { unsigned VidPnTargetId=0,ScanLine=0; bool InVerticalBlank=false; };
+unsigned g_RefreshRate=60;
+int64_t now=0, due=0;
+unsigned events=0;
+std::atomic<bool> pause{false}, entered{false};
+LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *freq) { if(freq)freq->QuadPart=10000000; return {now}; }
+int KeQueryTimeIncrement(){return 156250;}
+void KeAcquireSpinLockAtDpcLevel(std::mutex *s){s->lock();}
+void KeReleaseSpinLockFromDpcLevel(std::mutex *s){s->unlock();}
+void KeAcquireSpinLock(std::mutex *s,KIRQL *level){*level=0;s->lock();}
+void KeReleaseSpinLock(std::mutex *s,KIRQL){s->unlock();}
+void ExSetTimer(void*,LONGLONG d,int,void*){assert(d<0);due=now-d;}
+void ExCancelTimer(void*,void*){due=0;}
+void KeSetTimer(void*,LARGE_INTEGER d,void*){due=now-d.QuadPart;}
+void KeCancelTimer(void*){due=0;}
+#define ASMAtomicReadU32(x) ((x)->load())
+#define ASMAtomicIncU32(x) (++*(x))
+enum { DXGK_INTERRUPT_DISPLAYONLY_VSYNC,DXGK_INTERRUPT_CRTC_VSYNC };
+struct DXGKARGCB_NOTIFY_INTERRUPT_DATA { int InterruptType; struct { UINT VidPnTargetId; } CrtcVsync; };
+bool g_VBoxDisplayOnly=false;
+using PVBOXWDDM_TARGET=VBOXWDDM_TARGET*;
+struct Adapter {
+    std::mutex VSyncLock;
+    std::atomic<uint32_t> uVSyncEpoch{0};
+    uint32_t uVSyncIssuedEpoch=0;
+    int cDisplays=1;
+    VBOXWDDM_TARGET aTargets[1];
+    unsigned fVSyncInVBlank=0;
+    uint64_t iVSyncDelivered=0,cVSyncMissed=0,cVSyncAttempts=0;
+    bool fVSyncStopping=false,bVSyncTimerEnabled=false;
+    LARGE_INTEGER VSyncTime{};
+    void *pVSyncHighRes=nullptr;
+    _KDPC VSyncDpc;
+    int VSyncTimer=0;
+    struct {struct {struct {
+        int DeviceHandle;
+        void DxgkCbNotifyInterrupt(int,DXGKARGCB_NOTIFY_INTERRUPT_DATA*){ ++events; }
+        void DxgkCbQueueDpc(int){}
+        int DxgkCbSynchronizeExecution(int,bool(*irq)(void*),Adapter* dev,int,bool*){
+            entered=true;
+            while(pause) std::this_thread::yield();
+            irq(dev);
+            return 0;
+        }
+    } DxgkInterface{};} primary;} u;
+};
+using PVBOXMP_DEVEXT=Adapter*;
+using PEX_TIMER=void*;
+enum { EX_TIMER_HIGH_RESOLUTION=4,PASSIVE_LEVEL=0 };
+bool failAlloc=false;
+int allocated=0,flushed=0;
+void *ExAllocateTimer(void(*)(void*,void*),void *ctx,int flags){
+    assert(flags==EX_TIMER_HIGH_RESOLUTION);
+    if(failAlloc)return nullptr;
+    ++allocated;
+    return ctx;
+}
+void ExDeleteTimer(void *t,bool cancel,bool wait,void*){
+    assert(t && cancel && wait);--allocated;
+}
+void KeInitializeSpinLock(void*){}
+void KeInitializeTimer(void*){}
+void KeInitializeDpc(void*,void(*)(_KDPC*,void*,void*,void*),void*){}
+int KeGetCurrentIrql(){return 0;}
+void KeRemoveQueueDpc(void*){}
+void KeFlushQueuedDpcs(){++flushed;}
+#define LOGREL(x)
+""" + mp[mp.index("struct VBOXVSYNCPHASE"):mp.index("static VOID vboxWddmSlVSyncDpc(")] + function(mp,"static VOID vboxWddmSlVSyncDpc(") + function(
+    mp,"static VOID vboxVSyncHighRes(") + function(mp,"NTSTATUS VBoxWddmSlInit(") + function(
+    mp,"NTSTATUS VBoxWddmSlTerm(") + r"""
+void check(){
+    Adapter dev{};
+    assert(!VBoxWddmSlInit(&dev) && allocated==1);
+    auto enable=[&](bool on){VBoxWddmSlEnableVSyncNotification(&dev,on);};
+    auto fire=[&](){vboxWddmSlVSyncDpc(&dev.VSyncDpc,&dev,nullptr,nullptr);};
+    for(unsigned hz:{24,59,60,75,120,144,240}){
+        g_RefreshRate=hz;
+        auto base=now;
+        auto first=events;
+        enable(true);
+        for(unsigned i=1;i<=hz*10;i++) {
+            auto target=base+(UINT64_C(10000000)*i+hz-1)/hz;
+            assert(due==(int64_t)target);
+            now=due;
+            fire();
+            DXGKARG_GETSCANLINE pos;
+            assert(!VBoxWddmSlGetScanLine(&dev,&pos) && pos.InVerticalBlank);
+            now+=5000000/hz;
+            assert(!VBoxWddmSlGetScanLine(&dev,&pos) && !pos.InVerticalBlank && pos.ScanLine<900);
+            assert(events-first==i);
+        }
+        assert(!dev.cVSyncMissed);
+        enable(false);
+        fire();
+        assert(!due && events-first==hz*10);
+    }
+    g_RefreshRate=60;
+    enable(true);
+    now+=1000000;
+    fire();
+    assert(dev.cVSyncMissed==5 && due>now);
+    auto prev=events;
+    fire();
+    assert(events==prev);
+    DXGKARG_GETSCANLINE bad{1};
+    assert(VBoxWddmSlGetScanLine(&dev,&bad)==STATUS_INVALID_PARAMETER);
+    now=due;
+    pause=true; entered=false;
+    std::thread dpc(fire);
+    while(!entered) std::this_thread::yield();
+    enable(false);
+    pause=false;
+    dpc.join();
+    assert(!due && !dev.fVSyncInVBlank && events==prev);
+    // Disable and re-enable while dxgkrnl still holds the old callback.
+    enable(true);
+    now=due;
+    pause=true; entered=false;
+    std::thread old(fire);
+    while(!entered) std::this_thread::yield();
+    enable(false);
+    enable(true);
+    pause=false;
+    old.join();
+    assert(events==prev && due>now && !dev.fVSyncInVBlank);
+    now=due;
+    fire();
+    assert(events==prev+1);
+    enable(false);
+    assert(!VBoxWddmSlTerm(&dev) && allocated==0 && !flushed);
+    enable(true);fire();
+    assert(!due && !dev.bVSyncTimerEnabled);
+    failAlloc=true;
+    assert(!VBoxWddmSlInit(&dev) && allocated==0);
+    enable(true);
+    now=due-1;
+    fire();
+    assert(due-now>=KeQueryTimeIncrement());
+    enable(false);
+    assert(!VBoxWddmSlTerm(&dev) && flushed==1);
+    auto longRun=vboxVSyncPhase(UINT64_C(24000000)*86400*365+120000,24000000,60);
+    assert(longRun.iFrame==UINT64_C(60)*86400*365 && longRun.uPhase==7200000);
+    std::puts("VSync: 7 rates x 10 simulated seconds, phase error < 100 ns; late, duplicate and disable race OK");
+}
+}
+namespace gui {
+#define VBOX_WS_MAC
+#define LogRel3(x)
+#define STDMETHODIMP int
+#define emit
+using ULONG=unsigned;
+enum { S_OK=0,E_FAIL=-1 };
+uint64_t RTTimeNanoTS(){return std::chrono::steady_clock::now().time_since_epoch().count();}
+struct UIFrameBufferPrivate {
+    std::mutex m_notifyMutex,paint;
+    std::atomic<uint64_t> m_uImageGeneration{1};
+    bool m_fUnused=false;
+    uint64_t m_nsNotifyWait=0,m_cNotify=0;
+    unsigned queued=0;
+    void lock(){paint.lock();}
+    void unlock(){paint.unlock();}
+    void sigNotifyUpdate(ULONG,ULONG,ULONG,ULONG){++queued;}
+    int NotifyUpdate(ULONG,ULONG,ULONG,ULONG);
+    void setMarkAsUnused(bool);
+};
+""" + function(qt,"STDMETHODIMP UIFrameBufferPrivate::NotifyUpdate(") + function(qt,"void UIFrameBufferPrivate::setMarkAsUnused(") + r"""
+void check(){
+    UIFrameBufferPrivate ui;
+    ui.paint.lock();
+    std::vector<std::thread> workers;
+    for(int i=0;i<4;i++)
+        workers.emplace_back([&](){for(int j=0;j<2000;j++)assert(ui.NotifyUpdate(0,0,1,1)==0);});
+    for(auto &t:workers)t.join();
+    ui.paint.unlock();
+    assert(ui.queued==8000 && ui.m_uImageGeneration==8001);
+    ui.setMarkAsUnused(true);
+    assert(ui.NotifyUpdate(0,0,1,1)==E_FAIL && ui.queued==8000);
+    ui.setMarkAsUnused(false);
+    assert(!ui.NotifyUpdate(0,0,1,1) && ui.queued==8001);
+}
+}
+int main(){
+    icc::check();irq::check();pmr::check();display::check();vsync::check();gui::check();
+    std::puts("ICC, IRQ, direct source guard, VSync and concurrent GUI notifications passed");
+}
+"""
+driver = read("Additions/win/Graphics/Video/mp/wddm/VBoxMPWddm.cpp")
+assert "VBoxWddmSlTerm(pDevExt)" in driver.split("Status = GaAdapterStart(pDevExt);", 1)[1].split("#endif", 1)[0]
+assert "DXGI_FORMAT const fmt = vmsvgaDXSurfaceFormat2Dxgi(pSurface->format);" in dx
+assert "dxScreenSourceCompatible(desc, texWidth, texHeight, fmt)" in dx
+assert "view.Format = fmt;" in dx
+with tempfile.TemporaryDirectory() as work:
+    path = Path(work) / "latency.cpp"
+    path.write_text(code, encoding="utf-8")
+    exe = path.with_suffix(".exe")
+    if shutil.which("cl"):
+        command = ["cl", "/nologo", "/O2", "/std:c++17", "/EHsc", "/UNDEBUG", str(path)]
+    else:
+        command = ["c++", "-O2", "-std=c++17", "-pthread", "-UNDEBUG", str(path), "-o", str(exe)]
+    subprocess.run(command, cwd=work, check=True, timeout=100)
+    subprocess.run([str(exe)], cwd=work, check=True, timeout=25)

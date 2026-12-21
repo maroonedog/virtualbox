@@ -59,6 +59,11 @@
 
 /* Other includes: */
 #include <math.h>
+#ifdef VBOX_WS_MAC
+# include <atomic>
+# include <mutex>
+# include <iprt/time.h>
+#endif
 #ifdef VBOX_WS_NIX
 # include <X11/Xlib.h>
 # include "VBoxUtils-nix.h"
@@ -299,6 +304,20 @@ protected:
 
     /** Holds the QImage buffer. */
     QImage m_image;
+#ifdef VBOX_WS_MAC
+    /* Notification-only calls do not access the image. Keep their queue
+     * order with resize/detach without waiting for Qt to paint a frame. */
+    std::mutex m_notifyMutex;
+    std::atomic<uint64_t> m_uImageGeneration{1};
+    QImage m_scaledFrame;
+    uint64_t m_uScaledGeneration = 0;
+    Qt::TransformationMode m_scaledMode = Qt::FastTransformation;
+    uint64_t m_cScales = 0;
+    uint64_t m_cScaleHits = 0;
+    uint64_t m_nsScaling = 0;
+    uint64_t m_cNotify = 0;
+    uint64_t m_nsNotifyWait = 0;
+#endif
     /** Holds frame-buffer width. */
     int m_iWidth;
     /** Holds frame-buffer height. */
@@ -415,6 +434,10 @@ UIFrameBufferPrivate::~UIFrameBufferPrivate()
     if (m_pMachineView)
         cleanupConnections();
 
+#ifdef VBOX_WS_MAC
+    LogRel(("GUI: display scales=%RU64 reused=%RU64 scaleNs=%RU64 notifications=%RU64 notifyWaitNs=%RU64\n",
+            m_cScales, m_cScaleHits, m_nsScaling, m_cNotify, m_nsNotifyWait));
+#endif
     /* Deinitialize critical-section: */
     RTCritSectDelete(&m_critSect);
 }
@@ -491,6 +514,10 @@ void UIFrameBufferPrivate::detach()
 void UIFrameBufferPrivate::setMarkAsUnused(bool fUnused)
 {
     lock();
+#ifdef VBOX_WS_MAC
+    std::lock_guard<std::mutex> guard(m_notifyMutex);
+    m_uImageGeneration.fetch_add(1, std::memory_order_release);
+#endif
     m_fUnused = fUnused;
     unlock();
 }
@@ -660,7 +687,14 @@ STDMETHODIMP UIFrameBufferPrivate::NotifyChange(ULONG uScreenId, ULONG uX, ULONG
              (unsigned long)uScreenId,
              (unsigned long)uX, (unsigned long)uY,
              (unsigned long)uWidth, (unsigned long)uHeight));
+#ifdef VBOX_WS_MAC
+    {
+        std::lock_guard<std::mutex> guard(m_notifyMutex);
+        emit sigNotifyChange(uWidth, uHeight);
+    }
+#else
     emit sigNotifyChange(uWidth, uHeight);
+#endif
 
     /* Unlock access to frame-buffer: */
     unlock();
@@ -674,8 +708,16 @@ STDMETHODIMP UIFrameBufferPrivate::NotifyChange(ULONG uScreenId, ULONG uX, ULONG
 
 STDMETHODIMP UIFrameBufferPrivate::NotifyUpdate(ULONG uX, ULONG uY, ULONG uWidth, ULONG uHeight)
 {
-    /* Lock access to frame-buffer: */
+#ifdef VBOX_WS_MAC
+    /* Only queued connections. Never enter the paint lock while holding
+     * m_notifyMutex. Writers of m_fUnused hold both locks in that order. */
+    uint64_t const nsStart = RTTimeNanoTS();
+    std::lock_guard<std::mutex> guard(m_notifyMutex);
+    m_nsNotifyWait += RTTimeNanoTS() - nsStart;
+    ++m_cNotify;
+#else
     lock();
+#endif
 
     /* Make sure frame-buffer is used: */
     if (m_fUnused)
@@ -684,7 +726,9 @@ STDMETHODIMP UIFrameBufferPrivate::NotifyUpdate(ULONG uX, ULONG uY, ULONG uWidth
                  (unsigned long)uX, (unsigned long)uY,
                  (unsigned long)uWidth, (unsigned long)uHeight));
         /* Unlock access to frame-buffer: */
+#ifndef VBOX_WS_MAC
         unlock();
+#endif
 
         /* Ignore NotifyUpdate: */
         return E_FAIL;
@@ -695,10 +739,13 @@ STDMETHODIMP UIFrameBufferPrivate::NotifyUpdate(ULONG uX, ULONG uY, ULONG uWidth
     LogRel3(("GUI: UIFrameBufferPrivate::NotifyUpdate: Origin=%lux%lu, Size=%lux%lu, Sending to async-handler\n",
              (unsigned long)uX, (unsigned long)uY,
              (unsigned long)uWidth, (unsigned long)uHeight));
+#ifdef VBOX_WS_MAC
+    m_uImageGeneration.fetch_add(1, std::memory_order_release);
+#endif
     emit sigNotifyUpdate(uX, uY, uWidth, uHeight);
-
-    /* Unlock access to frame-buffer: */
+#ifndef VBOX_WS_MAC
     unlock();
+#endif
 
     /* Confirm NotifyUpdate: */
     return S_OK;
@@ -748,6 +795,10 @@ STDMETHODIMP UIFrameBufferPrivate::NotifyUpdateImage(ULONG uX, ULONG uY,
         LogRel3(("GUI: UIFrameBufferPrivate::NotifyUpdateImage: Origin=%lux%lu, Size=%lux%lu, Sending to async-handler\n",
                  (unsigned long)uX, (unsigned long)uY,
                  (unsigned long)uWidth, (unsigned long)uHeight));
+#ifdef VBOX_WS_MAC
+        std::lock_guard<std::mutex> guard(m_notifyMutex);
+        m_uImageGeneration.fetch_add(1, std::memory_order_release);
+#endif
         emit sigNotifyUpdate(uX, uY, uWidth, uHeight);
     }
 
@@ -1116,6 +1167,10 @@ void UIFrameBufferPrivate::performResize(int iWidth, int iHeight)
     lock();
 
     /* Enable screen updates: */
+#ifdef VBOX_WS_MAC
+    m_scaledFrame = QImage();
+    m_uImageGeneration.fetch_add(1, std::memory_order_release);
+#endif
     m_fUpdatesAllowed = true;
 
     if (!m_pendingSyncVisibleRegion.isEmpty())
@@ -1330,10 +1385,32 @@ void UIFrameBufferPrivate::paintDefault(QPaintEvent *pEvent)
      * and rounding for fractional scaling and smooth HiDPI output. */
     const bool fDirect = enmMode == Qt::FastTransformation && effectiveSize == m_image.size() * 2;
     if (fScale && !fDirect)
+    {
+        /* A single update can produce several paint events (cursor, expose,
+         * clipped redraws). Cache only the scaled guest pixels, never the
+         * overlays. A notification during scaling invalidates the next paint. */
+        uint64_t const uGeneration = m_uImageGeneration.load(std::memory_order_acquire);
+        if (   m_uScaledGeneration != uGeneration || m_scaledMode != enmMode
+            || m_scaledFrame.size() != effectiveSize)
+        {
+            uint64_t const nsStart = RTTimeNanoTS();
+            m_scaledFrame = QImage();
+            m_scaledFrame = m_image.scaled(effectiveSize, Qt::IgnoreAspectRatio, enmMode);
+            m_nsScaling += RTTimeNanoTS() - nsStart;
+            ++m_cScales;
+            m_uScaledGeneration = uGeneration;
+            m_scaledMode = enmMode;
+        }
+        else
+            ++m_cScaleHits;
+        scaled = m_scaledFrame;
+    }
+    else
+        m_scaledFrame = QImage();
 #else
     if (fScale)
-#endif
         scaled = m_image.scaled(effectiveSize, Qt::IgnoreAspectRatio, enmMode);
+#endif
 
     /* Prepare the base and hidpi paint rectangles: */
     QRect paintRect = pEvent->rect();

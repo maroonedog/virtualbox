@@ -38,6 +38,10 @@ HEADERS = r"""
 #include <QtGui/QImage>
 #include <QtGui/QRegion>
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <chrono>
+static uint64_t RTTimeNanoTS() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -72,6 +76,10 @@ struct UIFrameBufferPrivate {
     ScalingOptimizationType policy;
     QRect m_cursorRectangle;
     QRegion m_syncVisibleRegion;
+    std::atomic<uint64_t> m_uImageGeneration{1};
+    QImage m_scaledFrame;
+    uint64_t m_uScaledGeneration = 0, m_nsScaling = 0, m_cScales = 0, m_cScaleHits = 0;
+    Qt::TransformationMode m_scaledMode = Qt::FastTransformation;
     QSize scaledSize() const { return size; }
     double devicePixelRatio() const { return m_pMachineView->dst->devicePixelRatio(); }
     bool useUnscaledHiDPIOutput() const { return false; }
@@ -117,6 +125,26 @@ QImage draw(const QImage &src, QSize size, int dpr, bool partial, ViewType mode,
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
+    {
+        QImage src(40, 33, QImage::Format_RGB32), dst(71, 54, QImage::Format_ARGB32_Premultiplied);
+        src.fill(Qt::red);
+        View view{&dst, UIVisualStateType_Scale};
+        after::UIFrameBufferPrivate fb{&view, src, dst.size(), Auto};
+        QPaintEvent event(dst.rect());
+        fb.paintDefault(&event);
+        fb.paintDefault(&event);
+        if (fb.m_cScales != 1 || fb.m_cScaleHits != 1 || dst.pixelColor(4,4) != QColor(Qt::red))
+            return 2;
+        fb.m_image.fill(Qt::green);
+        ++fb.m_uImageGeneration;
+        fb.paintDefault(&event);
+        if (fb.m_cScales != 2 || dst.pixelColor(4,4) != QColor(Qt::green))
+            return 3;
+        fb.policy = ScalingOptimizationType_Performance;
+        fb.paintDefault(&event);
+        if (fb.m_cScales != 3)
+            return 4;
+    }
     int cases = 0, differences = 0, blank = 0, incomplete = 0, alphaLoss = 0;
     struct Scenario { int w,h,ow,oh; ViewType mode; };
     for (Scenario s : {Scenario{640,480,640,480,UIVisualStateType_Normal},

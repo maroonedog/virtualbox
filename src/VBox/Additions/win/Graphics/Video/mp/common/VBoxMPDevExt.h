@@ -168,6 +168,17 @@ typedef struct _VBOXMP_DEVEXT
 
    BOOLEAN fDisableTargetUpdate;
 
+#if defined(RT_ARCH_ARM64) && defined(EX_TIMER_HIGH_RESOLUTION) && NTDDI_VERSION >= NTDDI_WINBLUE
+# define VBOX_WDDM_HIGH_RES_VSYNC
+   PEX_TIMER pVSyncHighRes;
+#endif
+   KSPIN_LOCK VSyncLock;
+   BOOLEAN fVSyncStopping;
+   volatile uint32_t uVSyncEpoch;
+   uint32_t uVSyncIssuedEpoch;
+   uint64_t iVSyncDelivered;
+   uint64_t cVSyncMissed;
+   uint64_t cVSyncAttempts;
    BOOL bVSyncTimerEnabled;
    volatile uint32_t fVSyncInVBlank;
    volatile LARGE_INTEGER VSyncTime;

@@ -1387,7 +1387,12 @@ NTSTATUS DxgkDdiStartDevice(
                         if (Status == STATUS_SUCCESS)
                         { /* likely */ }
                         else
+                        {
                             LOGREL(("WDDM: GaAdapterStart failed Status(0x%x)", Status));
+                            /* No StopDevice follows a failed start. Release the
+                             * optional timer allocated before adapter startup. */
+                            VBoxWddmSlTerm(pDevExt);
+                        }
                     }
 #endif
                 }

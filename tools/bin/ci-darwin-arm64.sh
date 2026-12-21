@@ -15,6 +15,7 @@ xcrun --sdk macosx --find metallib
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 bin=$(dirname "$(xcrun --find clang)")
 python3 src/VBox/Devices/Graphics/testcase/tstDxReadback.py
+python3 src/VBox/Devices/Graphics/testcase/tstArmDisplayLatency.py
 # Actions provides a shallow, pinned second checkout. A local developer
 # with a source tarball can still run all single-version checks.
 comparison=()

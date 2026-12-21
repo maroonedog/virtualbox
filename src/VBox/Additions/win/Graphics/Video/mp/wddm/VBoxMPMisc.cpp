@@ -1399,70 +1399,105 @@ static int vboxWddmSlConfigure(PVBOXMP_DEVEXT pDevExt, uint32_t fFlags)
     return rc;
 }
 
+/* Derive scanout and notification deadlines from one monotonic epoch.
+ * Dividing before multiplying keeps the phase exact across long uptimes.
+ * Phase is expressed in units of 1/frequency of a frame. */
+struct VBOXVSYNCPHASE
+{
+    uint64_t iFrame;
+    uint64_t uPhase;
+    uint64_t cFrequency;
+};
+
+static VBOXVSYNCPHASE vboxVSyncPhase(uint64_t elapsed, uint64_t frequency, uint32_t hz)
+{
+    uint64_t const sub = elapsed % frequency * hz;
+    VBOXVSYNCPHASE const phase = { elapsed / frequency * hz + sub / frequency, sub % frequency, frequency };
+    return phase;
+}
+
+static uint64_t vboxVSyncDelay(VBOXVSYNCPHASE phase, uint32_t hz)
+{
+    uint64_t const denominator = phase.cFrequency * hz;
+    return ((phase.cFrequency - phase.uPhase) * 10000000 + denominator - 1) / denominator;
+}
+
+static uint32_t vboxVSyncRate()
+{
+    uint32_t const hz = g_RefreshRate;
+    return hz && hz <= 240 ? hz : VBOXWDDM_DEFAULT_REFRESH_RATE;
+}
+
+static VBOXVSYNCPHASE vboxVSyncNow(PVBOXMP_DEVEXT pDevExt)
+{
+    uint64_t const epoch = ASMAtomicReadU64((volatile uint64_t *)&pDevExt->VSyncTime.QuadPart);
+    LARGE_INTEGER frequency;
+    uint64_t const now = KeQueryPerformanceCounter(&frequency).QuadPart;
+    return vboxVSyncPhase(now >= epoch ? now - epoch : 0, frequency.QuadPart, vboxVSyncRate());
+}
+
+/* Called only with VSyncLock held. Never call dxgkrnl under that lock. */
+static void vboxVSyncArm(PVBOXMP_DEVEXT pDevExt, VBOXVSYNCPHASE phase, bool fEarly = false)
+{
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)vboxVSyncDelay(phase, vboxVSyncRate());
+#ifdef VBOX_WDDM_HIGH_RES_VSYNC
+    if (pDevExt->pVSyncHighRes)
+    {
+        ExSetTimer(pDevExt->pVSyncHighRes, due.QuadPart, 0, NULL);
+        return;
+    }
+#endif
+    /* A coarse timer may fire up to a clock tick early. Do not spin at
+     * DISPATCH_LEVEL trying to schedule the last fraction of a tick. */
+    if (fEarly && -due.QuadPart < (LONGLONG)KeQueryTimeIncrement())
+        due.QuadPart = -(LONGLONG)KeQueryTimeIncrement();
+    KeSetTimer(&pDevExt->VSyncTimer, due, &pDevExt->VSyncDpc);
+}
+
 NTSTATUS VBoxWddmSlEnableVSyncNotification(PVBOXMP_DEVEXT pDevExt, BOOLEAN fEnable)
 {
-    if (!pDevExt->bVSyncTimerEnabled == !fEnable)
-        return STATUS_SUCCESS;
-
-    if (!fEnable)
+    KIRQL irql;
+    KeAcquireSpinLock(&pDevExt->VSyncLock, &irql);
+    if (!pDevExt->fVSyncStopping && !!pDevExt->bVSyncTimerEnabled != !!fEnable)
     {
-        KeCancelTimer(&pDevExt->VSyncTimer);
+        ASMAtomicIncU32(&pDevExt->uVSyncEpoch);
+        pDevExt->bVSyncTimerEnabled = !!fEnable;
+        if (!fEnable)
+        {
+#ifdef VBOX_WDDM_HIGH_RES_VSYNC
+            if (pDevExt->pVSyncHighRes)
+                ExCancelTimer(pDevExt->pVSyncHighRes, NULL);
+            else
+#endif
+                KeCancelTimer(&pDevExt->VSyncTimer);
+        }
+        else
+        {
+            ASMAtomicWriteU64((volatile uint64_t *)&pDevExt->VSyncTime.QuadPart, KeQueryPerformanceCounter(NULL).QuadPart);
+            pDevExt->iVSyncDelivered = 0;
+            if (!pDevExt->fVSyncInVBlank)
+                vboxVSyncArm(pDevExt, vboxVSyncNow(pDevExt));
+        }
     }
-    else
-    {
-        KeQuerySystemTime((PLARGE_INTEGER)&pDevExt->VSyncTime);
-
-        LARGE_INTEGER DueTime;
-        DueTime.QuadPart = -10000000LL / g_RefreshRate; /* 100ns units per second / Freq Hz */
-        KeSetTimerEx(&pDevExt->VSyncTimer, DueTime, 1000 / g_RefreshRate, &pDevExt->VSyncDpc);
-    }
-
-    pDevExt->bVSyncTimerEnabled = !!fEnable;
-
+    KeReleaseSpinLock(&pDevExt->VSyncLock, irql);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS VBoxWddmSlGetScanLine(PVBOXMP_DEVEXT pDevExt, DXGKARG_GETSCANLINE *pGetScanLine)
 {
-    AssertReturn((UINT)VBoxCommonFromDeviceExt(pDevExt)->cDisplays >= pGetScanLine->VidPnTargetId, STATUS_INVALID_PARAMETER);
+    AssertReturn((UINT)VBoxCommonFromDeviceExt(pDevExt)->cDisplays > pGetScanLine->VidPnTargetId, STATUS_INVALID_PARAMETER);
     VBOXWDDM_TARGET *pTarget = &pDevExt->aTargets[pGetScanLine->VidPnTargetId];
     Assert(pTarget->Size.cx);
     Assert(pTarget->Size.cy);
     if (pTarget->Size.cy)
     {
-        uint32_t curScanLine = 0;
-        BOOL bVBlank = FALSE;
-        LARGE_INTEGER DevVSyncTime;
-        DevVSyncTime.QuadPart =  ASMAtomicReadU64((volatile uint64_t*)&pDevExt->VSyncTime.QuadPart);
-        LARGE_INTEGER VSyncTime;
-        KeQuerySystemTime(&VSyncTime);
-
-        if (VSyncTime.QuadPart < DevVSyncTime.QuadPart)
-        {
-            WARN(("vsync time is less than the one stored in device"));
-            bVBlank = TRUE;
-        }
-        else
-        {
-            VSyncTime.QuadPart = VSyncTime.QuadPart - DevVSyncTime.QuadPart;
-            /*
-             * Check whether we are in VBlank state or actively drawing a scan line.
-             * 10% of the VSync interval are dedicated to VBlank.
-             *
-             * Time intervals are in 100ns steps.
-             */
-            LARGE_INTEGER VSyncPeriod;
-            VSyncPeriod.QuadPart = VSyncTime.QuadPart % (10000000LL / g_RefreshRate);
-            LARGE_INTEGER VBlankStart;
-            VBlankStart.QuadPart = ((10000000LL / g_RefreshRate) * 9) / 10;
-            if (VSyncPeriod.QuadPart >= VBlankStart.QuadPart)
-                bVBlank = TRUE;
-            else
-                curScanLine = (uint32_t)((pTarget->Size.cy * VSyncPeriod.QuadPart) / VBlankStart.QuadPart);
-        }
-
-        pGetScanLine->ScanLine = curScanLine;
-        pGetScanLine->InVerticalBlank = bVBlank;
+        VBOXVSYNCPHASE const phase = vboxVSyncNow(pDevExt);
+        /* The interrupt marks the beginning of blank, not the first visible line. */
+        bool const fBlank = phase.uPhase * 10 < phase.cFrequency;
+        pGetScanLine->ScanLine = fBlank ? 0 : (uint32_t)((phase.uPhase * 10 - phase.cFrequency)
+                                                         * pTarget->Size.cy / (phase.cFrequency * 9));
+        pGetScanLine->InVerticalBlank = fBlank;
     }
     else
     {
@@ -1475,6 +1510,10 @@ NTSTATUS VBoxWddmSlGetScanLine(PVBOXMP_DEVEXT pDevExt, DXGKARG_GETSCANLINE *pGet
 static BOOLEAN vboxWddmSlVSyncIrqCb(PVOID pvContext)
 {
     PVBOXMP_DEVEXT pDevExt = (PVBOXMP_DEVEXT)pvContext;
+    /* A concurrent disable/re-enable can invalidate a DPC while dxgkrnl
+     * synchronizes it. Never take VSyncLock at device interrupt level. */
+    if (pDevExt->uVSyncIssuedEpoch != ASMAtomicReadU32(&pDevExt->uVSyncEpoch))
+        return FALSE;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
     BOOLEAN bNeedDpc = FALSE;
     for (UINT i = 0; i < (UINT)VBoxCommonFromDeviceExt(pDevExt)->cDisplays; ++i)
@@ -1509,8 +1548,26 @@ static VOID vboxWddmSlVSyncDpc(
 {
     RT_NOREF(Dpc, SystemArgument1, SystemArgument2);
     PVBOXMP_DEVEXT pDevExt = (PVBOXMP_DEVEXT)DeferredContext;
-    Assert(!pDevExt->fVSyncInVBlank);
+    KeAcquireSpinLockAtDpcLevel(&pDevExt->VSyncLock);
+    if (!pDevExt->bVSyncTimerEnabled || pDevExt->fVSyncInVBlank)
+    {
+        KeReleaseSpinLockFromDpcLevel(&pDevExt->VSyncLock);
+        return;
+    }
+    VBOXVSYNCPHASE const phase = vboxVSyncNow(pDevExt);
+    if (phase.iFrame <= pDevExt->iVSyncDelivered)
+    {
+        /* Early timer or a queued DPC from a previous enable cycle. */
+        vboxVSyncArm(pDevExt, phase, true);
+        KeReleaseSpinLockFromDpcLevel(&pDevExt->VSyncLock);
+        return;
+    }
+    pDevExt->cVSyncMissed += phase.iFrame - pDevExt->iVSyncDelivered - 1;
+    pDevExt->iVSyncDelivered = phase.iFrame;
+    ++pDevExt->cVSyncAttempts;
+    pDevExt->uVSyncIssuedEpoch = ASMAtomicReadU32(&pDevExt->uVSyncEpoch);
     ASMAtomicWriteU32(&pDevExt->fVSyncInVBlank, 1);
+    KeReleaseSpinLockFromDpcLevel(&pDevExt->VSyncLock);
 
     BOOLEAN bDummy;
     NTSTATUS Status = pDevExt->u.primary.DxgkInterface.DxgkCbSynchronizeExecution(
@@ -1522,18 +1579,34 @@ static VOID vboxWddmSlVSyncDpc(
     if (!NT_SUCCESS(Status))
         WARN(("DxgkCbSynchronizeExecution failed Status %#x", Status));
 
-    LARGE_INTEGER VSyncTime;
-    KeQuerySystemTime(&VSyncTime);
-    ASMAtomicWriteU64((volatile uint64_t*)&pDevExt->VSyncTime.QuadPart, VSyncTime.QuadPart);
-
+    KeAcquireSpinLockAtDpcLevel(&pDevExt->VSyncLock);
     ASMAtomicWriteU32(&pDevExt->fVSyncInVBlank, 0);
+    if (pDevExt->bVSyncTimerEnabled)
+        vboxVSyncArm(pDevExt, vboxVSyncNow(pDevExt));
+    KeReleaseSpinLockFromDpcLevel(&pDevExt->VSyncLock);
 }
+
+#ifdef VBOX_WDDM_HIGH_RES_VSYNC
+static VOID vboxVSyncHighRes(PEX_TIMER pTimer, PVOID pvContext)
+{
+    RT_NOREF(pTimer);
+    vboxWddmSlVSyncDpc(NULL, pvContext, NULL, NULL);
+}
+#endif
 
 NTSTATUS VBoxWddmSlInit(PVBOXMP_DEVEXT pDevExt)
 {
+    KeInitializeSpinLock(&pDevExt->VSyncLock);
+    pDevExt->fVSyncStopping = FALSE;
+    pDevExt->uVSyncIssuedEpoch = 0;
+    pDevExt->uVSyncEpoch = 0;
     pDevExt->bVSyncTimerEnabled = FALSE;
+    pDevExt->iVSyncDelivered = pDevExt->cVSyncMissed = pDevExt->cVSyncAttempts = 0;
     pDevExt->fVSyncInVBlank = 0;
-    KeQuerySystemTime((PLARGE_INTEGER)&pDevExt->VSyncTime);
+    pDevExt->VSyncTime.QuadPart = KeQueryPerformanceCounter(NULL).QuadPart;
+#ifdef VBOX_WDDM_HIGH_RES_VSYNC
+    pDevExt->pVSyncHighRes = ExAllocateTimer(vboxVSyncHighRes, pDevExt, EX_TIMER_HIGH_RESOLUTION);
+#endif
     KeInitializeTimer(&pDevExt->VSyncTimer);
     KeInitializeDpc(&pDevExt->VSyncDpc, vboxWddmSlVSyncDpc, pDevExt);
     return STATUS_SUCCESS;
@@ -1541,7 +1614,27 @@ NTSTATUS VBoxWddmSlInit(PVBOXMP_DEVEXT pDevExt)
 
 NTSTATUS VBoxWddmSlTerm(PVBOXMP_DEVEXT pDevExt)
 {
+    Assert(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    KIRQL irql;
+    KeAcquireSpinLock(&pDevExt->VSyncLock, &irql);
+    pDevExt->fVSyncStopping = TRUE;
+    ASMAtomicIncU32(&pDevExt->uVSyncEpoch);
+    pDevExt->bVSyncTimerEnabled = FALSE;
     KeCancelTimer(&pDevExt->VSyncTimer);
+    KeReleaseSpinLock(&pDevExt->VSyncLock, irql);
+#ifdef VBOX_WDDM_HIGH_RES_VSYNC
+    if (pDevExt->pVSyncHighRes)
+    {
+        ExDeleteTimer(pDevExt->pVSyncHighRes, TRUE, TRUE, NULL);
+        pDevExt->pVSyncHighRes = NULL;
+    }
+    else
+#endif
+    {
+        KeRemoveQueueDpc(&pDevExt->VSyncDpc);
+        KeFlushQueuedDpcs();
+    }
+    LOGREL(("VSync: attempts=%RU64 missed=%RU64 Hz=%u", pDevExt->cVSyncAttempts, pDevExt->cVSyncMissed, g_RefreshRate));
     return STATUS_SUCCESS;
 }
 

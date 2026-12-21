@@ -240,6 +240,14 @@ int main() {
     hw.idxLastUpdate=capacity-1;hw.u64ReadbackFence=1;
     auto &clips=hw.vramClips;
     assert(clips.init(401,2));
+    // A long run of adjacent strips must stay a single CPU copy.
+    for(int i=0;i<300;i++) clips.add({i,0,i+1,1});
+    assert(!clips.pending().fMasked && clips.pending().cRects==1 && clips.pending().aRects[0].right==300);
+    clips.add({0,1,100,2}); // L: never expose the missing lower right.
+    assert(clips.pending().cRects==2);
+    clips.add({100,1,300,2});
+    assert(clips.pending().cRects==1 && clips.pending().aRects[0].bottom==2);
+    clips.pending().clear();
     for(int i=0;i<200;++i) dxStoreScreenUpdate(nullptr,&s,{2*i,0,2*i+1,1});
     clips.submit();
     assert(hw.cUpdates<200 && clips.submitted().fMasked);

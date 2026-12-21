@@ -319,18 +319,38 @@ struct DXVramClips
         Batch &b = pending();
         if (!r.left && !r.top && (uint32_t)r.right == cWidth && (uint32_t)r.bottom == cHeight)
             b.clear();
-        for (uint32_t i = 0; i < b.cRects; ++i)
+        /* All pending clips refer to the same staging generation. Collapse
+         * strips before consuming mask space, but never fill a VRAM gap. */
+        SVGASignedRect merged = r;
+        for (uint32_t i = 0; i < b.cRects;)
         {
             SVGASignedRect const &prev = b.aRects[i];
-            if (prev.left <= r.left && prev.top <= r.top && prev.right >= r.right && prev.bottom >= r.bottom)
+            if (   prev.left <= merged.left && prev.top <= merged.top
+                && prev.right >= merged.right && prev.bottom >= merged.bottom)
                 return;
+            if (   (   prev.top == merged.top && prev.bottom == merged.bottom
+                    && prev.left <= merged.right && merged.left <= prev.right)
+                || (   prev.left == merged.left && prev.right == merged.right
+                    && prev.top <= merged.bottom && merged.top <= prev.bottom)
+                || (   merged.left <= prev.left && merged.top <= prev.top
+                    && merged.right >= prev.right && merged.bottom >= prev.bottom))
+            {
+                merged.left   = RT_MIN(merged.left,   prev.left);
+                merged.right  = RT_MAX(merged.right,  prev.right);
+                merged.top    = RT_MIN(merged.top,    prev.top);
+                merged.bottom = RT_MAX(merged.bottom, prev.bottom);
+                b.aRects[i] = b.aRects[--b.cRects];
+                i = 0;
+            }
+            else
+                ++i;
         }
         if (!b.fMasked && b.cRects < RT_ELEMENTS(b.aRects))
-            b.aRects[b.cRects++] = r;
+            b.aRects[b.cRects++] = merged;
         else
         {
             b.mask(cbRow, cbMask);
-            b.mark(r, cbRow);
+            b.mark(merged, cbRow);
         }
     }
 
@@ -386,6 +406,10 @@ typedef struct VMSVGAHWSCREEN
     bool                        fReadingBack;
 #ifdef VBOX_WITH_DXMT
     DXVramClips                 vramClips;
+    uint64_t                    cDirectScreenBlits;
+    uint64_t                    cScreenCopies;
+    uint64_t                    nsScreenCopies;
+    uint64_t                    nsSlowestCopy;
     uint64_t                    nsReadbackStarted;
     uint64_t                    nsReadbackRetry;
     uint32_t                    cReadbackFailures;
@@ -3921,6 +3945,9 @@ static void vmsvga3dHwScreenDestroy(PVMSVGA3DSTATE pState, VMSVGAHWSCREEN *p)
 {
     RT_NOREF(pState);
 #ifdef VBOX_WITH_DXMT
+    if (p->cScreenCopies)
+        LogRel(("DXMT display: copies=%RU64 directBlits=%RU64 avgNs=%RU64 maxNs=%RU64\n",
+                p->cScreenCopies, p->cDirectScreenBlits, p->nsScreenCopies / p->cScreenCopies, p->nsSlowestCopy));
     RTMemFree(p->vramClips.aBatches[0].pbMask);
 #endif
     D3D_RELEASE(p->pBlendState);
@@ -4558,6 +4585,10 @@ static void dxProcessPendingUpdates(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pSc
             }
 
 #ifdef VBOX_WITH_DXMT
+            uint64_t const nsElapsed = RTTimeNanoTS() - p->nsReadbackStarted;
+            ++p->cScreenCopies;
+            p->nsScreenCopies += nsElapsed;
+            p->nsSlowestCopy = RT_MAX(p->nsSlowestCopy, nsElapsed);
             p->cReadbackFailures = 0;
             p->vramClips.submitted().clear();
             dxDrainScreenOverflow(p);
@@ -4742,6 +4773,21 @@ static bool dxClipBlitAxis(int32_t src, int32_t dst, int32_t first, int32_t end,
 }
 
 
+#ifdef VBOX_WITH_DXMT
+/* A screen object normally copies into a second GPU texture solely to
+ * sample it. Reuse an equivalent level-zero view on compatible sources.
+ * Keep ps_screen: raw copies would preserve the guest X byte as alpha. */
+static bool dxScreenSourceCompatible(D3D11_TEXTURE2D_DESC const &desc, UINT cx, UINT cy, DXGI_FORMAT fmt)
+{
+    return (fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM)
+        && desc.Width == cx && desc.Height == cy && desc.ArraySize == 1 && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1 && desc.Usage == D3D11_USAGE_DEFAULT
+        && (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) && !(desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
+        && (desc.Format == fmt || desc.Format == (fmt == DXGI_FORMAT_B8G8R8A8_UNORM
+                                                ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS));
+}
+#endif
+
 static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen,
                                     SVGASignedRect destRect, SVGA3dSurfaceImageId srcImage,
                                     SVGASignedRect srcRect, uint32_t cRects, SVGASignedRect *paRects)
@@ -4790,6 +4836,33 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VM
     uint32_t texHeight = pMipLevel->mipmapSize.height;
     ID3D11ShaderResourceView *pScreenTargetSrv;
     bool fScreenTargetSRGB;
+#ifdef VBOX_WITH_DXMT
+    PVMSVGA3DBACKENDSURFACE const pBack = pSurface->pBackendSurface;
+    if (   !pBack->pScreenTargetSRV && pBack->enmResType == VMSVGA3D_RESTYPE_TEXTURE_2D
+        && pBack->u.pResource == pSrcResource && pBack->u.pTexture2D
+        && texWidth == p->cHwScreenWidth && texHeight == p->cHwScreenHeight)
+    {
+        D3D11_TEXTURE2D_DESC desc;
+        pBack->u.pTexture2D->GetDesc(&desc);
+        /* The backing texture is normally typeless. Select the typed
+         * SRV from the guest format, just like the intermediate view. */
+        DXGI_FORMAT const fmt = vmsvgaDXSurfaceFormat2Dxgi(pSurface->format);
+        if (dxScreenSourceCompatible(desc, texWidth, texHeight, fmt))
+        {
+            D3D11_SHADER_RESOURCE_VIEW_DESC view = {};
+            view.Format = fmt;
+            view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            view.Texture2D.MipLevels = 1;
+            ID3D11ShaderResourceView *pView = NULL;
+            if (SUCCEEDED(pDXDevice->pDevice->CreateShaderResourceView(pSrcResource, &view, &pView)))
+            {
+                pBack->pScreenTargetSRV = pView;
+                pBack->fScreenTargetSRGB = false;
+            }
+        }
+    }
+    bool const fDirectBlit = pBack->pScreenTargetSRV && !(pSurface->f.surfaceFlags & SVGA3D_SURFACE_SCREENTARGET);
+#endif
     if (pSurface->pBackendSurface->pScreenTargetSRV)
     {
         pScreenTargetSrv = pSurface->pBackendSurface->pScreenTargetSRV;
@@ -4865,6 +4938,10 @@ static DECLCALLBACK(int) vmsvga3dBackSurfaceBlitToScreen(PVGASTATECC pThisCC, VM
         }
 
         /* Remember the updated rectangle. vmsvga3dBackProcessPendingTasks will use it. */
+#ifdef VBOX_WITH_DXMT
+        if (fDirectBlit)
+            ++p->cDirectScreenBlits;
+#endif
         dxStoreScreenUpdate(pThisCC, pScreen, visible);
     }
 

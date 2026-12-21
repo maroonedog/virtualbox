@@ -63,6 +63,7 @@
 *********************************************************************************************************************************/
 #define LOG_GROUP LOG_GROUP_DEV_GIC
 #include "GICInternal.h"
+#include <iprt/asm.h>
 #include <VBox/vmm/vmcc.h>
 #include <VBox/vmm/vmcpuset.h>
 #include <VBox/vmm/pdmapi.h>        /* PDMR3HasLoadedState */
@@ -673,22 +674,19 @@ static uint16_t gicReDistGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t
                 bmIntr &= ~pGicCpu->bmIntrGroup[i];
 
             /* Among the collected interrupts, pick the one with the highest, non-idle priority. */
-            uint16_t idxIntrInElement = 0;
+            /* Visit set bits in the same order, preserving priority ties. */
             while (bmIntr)
             {
-                if (bmIntr & RT_BIT_32(0))
+                unsigned const idxIntrInElement = ASMBitFirstSetU32(bmIntr) - 1;
+                bmIntr &= bmIntr - 1;
+                uint16_t const cIntrsPerElement = sizeof(bmIntr) * 8;
+                uint16_t const idxPending       = i * cIntrsPerElement + idxIntrInElement;
+                Assert(idxPending < RT_ELEMENTS(pGicCpu->abIntrPriority));
+                if (pGicCpu->abIntrPriority[idxPending] < bPriority)
                 {
-                    uint16_t const cIntrsPerElement = sizeof(bmIntr) * 8;
-                    uint16_t const idxPending       = i * cIntrsPerElement + idxIntrInElement;
-                    Assert(idxPending < RT_ELEMENTS(pGicCpu->abIntrPriority));
-                    if (pGicCpu->abIntrPriority[idxPending] < bPriority)
-                    {
-                        idxHighest = idxPending;
-                        bPriority  = pGicCpu->abIntrPriority[idxPending];
-                    }
+                    idxHighest = idxPending;
+                    bPriority  = pGicCpu->abIntrPriority[idxPending];
                 }
-                bmIntr >>= 1;
-                ++idxIntrInElement;
             }
         }
         if (idxHighest != UINT16_MAX)
@@ -801,23 +799,20 @@ static uint16_t gicDistGetHighestPriorityPendingIntr(PCGICDEV pGicDev, PCVMCPUCC
             bmIntr &= ~pGicDev->IntrGroup.au64[i];
 
         /* Among the collected interrupts, pick the highest priority pending interrupt that can be routed to the target VCPU. */
-        uint16_t idxIntrInElement = 0;
+        /* Visit set bits in the same order, preserving priority ties. */
         while (bmIntr)
         {
-            if (bmIntr & RT_BIT_64(0))
+            unsigned const idxIntrInElement = ASMBitFirstSetU64(bmIntr) - 1;
+            bmIntr &= bmIntr - 1;
+            uint16_t const cIntrsPerElement = sizeof(bmIntr) * 8;
+            uint16_t const idxPending       = i * cIntrsPerElement + idxIntrInElement;
+            Assert(idxPending < RT_ELEMENTS(pGicDev->abIntrPriority));
+            if (   pGicDev->abIntrPriority[idxPending] < bPriority
+                && pGicDev->au32IntrRouting[idxPending] == pVCpu->idCpu)
             {
-                uint16_t const cIntrsPerElement = sizeof(bmIntr) * 8;
-                uint16_t const idxPending       = i * cIntrsPerElement + idxIntrInElement;
-                Assert(idxPending < RT_ELEMENTS(pGicDev->abIntrPriority));
-                if (   pGicDev->abIntrPriority[idxPending] < bPriority
-                    && pGicDev->au32IntrRouting[idxPending] == pVCpu->idCpu)
-                {
-                    idxIntr   = idxPending;
-                    bPriority = pGicDev->abIntrPriority[idxPending];
-                }
+                idxIntr   = idxPending;
+                bPriority = pGicDev->abIntrPriority[idxPending];
             }
-            bmIntr >>= 1;
-            ++idxIntrInElement;
         }
     }
     if (idxIntr != UINT16_MAX)
@@ -893,7 +888,9 @@ static VBOXSTRICTRC gicReDistUpdateIrqState(PVMCPUCC pVCpu)
     /* Distributor. */
     {
         uint32_t const fIntrGroupMask = pGicDev->fIntrGroupMask;
-        if (fIntrGroupMask)
+        /* No priority can be strictly below a zero priority mask. Still
+         * update the force flags below to withdraw previously raised IRQs. */
+        if (fIntrGroupMask && pGicCpu->bIntrPriorityMask)
         {
             GICINTR Intr;
             gicDistGetHighestPriorityPendingIntr(pGicDev, pVCpu, fIntrGroupMask, &Intr);
