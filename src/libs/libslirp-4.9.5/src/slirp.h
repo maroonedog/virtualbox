@@ -193,6 +193,10 @@ struct Slirp {
     /* tcp states */
     struct socket tcb;
     struct socket *tcp_last_so;
+#ifdef VBOX
+    struct socket *poll_resume; /* first deferred read, cleared by sofree */
+    unsigned poll_resume_group;
+#endif
     tcp_seq tcp_iss; /* tcp initial send seq # */
     uint32_t tcp_now; /* for RFC 1323 timestamps */
 

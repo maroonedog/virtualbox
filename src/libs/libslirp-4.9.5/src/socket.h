@@ -44,6 +44,10 @@ struct socket {
                             * reserve OS ports in UNIX-to-inet translation. */
     struct gfwd_list *guestfwd;
 
+#ifdef VBOX
+    uint32_t poll_hup_since;
+    bool poll_hup_wait, poll_hup_paused;
+#endif
     int pollfds_idx; /* GPollFD GArray index */
 
     Slirp *slirp; /* managing slirp instance */

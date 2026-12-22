@@ -926,6 +926,22 @@ void slirp_pollfds_fill_socket(Slirp *slirp, uint32_t *timeout,
          * Set for writing if we are connected, can send more, and
          * we have something to send
          */
+#ifdef VBOX
+        /* poll may return HUP even with only OUT requested. If the guest
+         * cannot accept another byte, wait for its ACK or a bounded retry.
+         * Do not delay a write forever if the peer is half-closed. */
+        if (so->poll_hup_wait) {
+            if (so->poll_hup_paused || so->so_snd.sb_cc == so->so_snd.sb_datalen) {
+                uint32_t now = (uint32_t)(slirp->cb->clock_get_ns(slirp->opaque) / SCALE_MS);
+                uint32_t left = slirp_timer_remaining(now, so->poll_hup_since, 8);
+                if (left) {
+                    *timeout = MIN(*timeout, left);
+                    continue;
+                }
+            }
+            so->poll_hup_wait = false;
+        }
+#endif
         if (CONN_CANFSEND(so) && so->so_rcv.sb_cc) {
             events |= SLIRP_POLL_OUT | SLIRP_POLL_ERR;
         }
@@ -1130,17 +1146,63 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
      * Check sockets
      */
     if (!select_error) {
-        /*
-         * Check TCP sockets
-         */
-        for (so = slirp->tcb.so_next; so != &slirp->tcb; so = so_next) {
+        /* Walk all three lists once, starting with the first read that
+         * missed the previous budget. No list relinking: callbacks may
+         * close the current socket or insert a new one at the head. */
+        struct socket *heads[] = { &slirp->tcb, &slirp->udb, &slirp->icmp };
+        unsigned group = 0, remaining = 3;
+        so = heads[0]->so_next;
+#ifdef VBOX
+        bool deferred = false;
+        if (slirp->poll_resume) {
+            group = slirp->poll_resume_group;
+            so = slirp->poll_resume;
+            if (so != heads[group]->so_next)
+                ++remaining; /* wrap back for the prefix of this list */
+        }
+#endif
+        for (;; so = so_next) {
             int revents;
-
+            while (so == heads[group]) {
+                if (!--remaining)
+                    goto poll_done;
+                group = (group + 1) % 3;
+                so = heads[group]->so_next;
+            }
             so_next = so->so_next;
-
-            revents = 0;
-            if (so->pollfds_idx != -1) {
-                revents = get_revents(so->pollfds_idx, opaque);
+            /* Mark the initial suffix until the next fill. Stop on the
+             * first surviving member, even if the original start closed. */
+            int idx = so->pollfds_idx;
+            if (idx == -2)
+                goto poll_done;
+            if (remaining == 4)
+                so->pollfds_idx = -2;
+            if (idx < 0)
+                continue;
+            revents = get_revents(idx, opaque);
+#ifdef VBOX
+            if (!deferred && (revents & SLIRP_POLL_DEFERRED) &&
+                !(so->so_state & SS_ISFCONNECTING)) {
+                slirp->poll_resume = so;
+                slirp->poll_resume_group = group;
+                deferred = true;
+            } else if (slirp->poll_resume == so && !(revents & SLIRP_POLL_RX_PAUSED) &&
+                       (revents & (SLIRP_POLL_IN | SLIRP_POLL_PRI |
+                                   SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
+                slirp->poll_resume = NULL;
+            }
+#endif
+            if (group != 0) {
+                if (have_valid_socket(so->s) &&
+                    (revents & (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
+                    if (group == 1)
+                        sorecvfrom(so);
+                    else if (so->so_type == IPPROTO_IPV6 || so->so_type == IPPROTO_ICMPV6)
+                        icmp6_receive(so);
+                    else
+                        icmp_receive(so);
+                }
+                continue;
             }
 
             if (so->so_state & SS_NOFDREF || not_valid_socket(so->s)) {
@@ -1180,7 +1242,17 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
                     tcp_connect(so);
                     continue;
                 } /* else */
-                ret = soread(so);
+#ifdef VBOX
+                if (((revents & (SLIRP_POLL_DEFERRED | SLIRP_POLL_RX_PAUSED)) ||
+                     so->so_snd.sb_cc == so->so_snd.sb_datalen) &&
+                    (revents & (SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
+                    so->poll_hup_since = curtime;
+                    so->poll_hup_wait = true;
+                    so->poll_hup_paused = (revents & (SLIRP_POLL_DEFERRED | SLIRP_POLL_RX_PAUSED)) != 0;
+                    ret = 0;
+                } else
+#endif
+                    ret = soread(so);
 
                 /* Output it if we read something */
                 if (ret > 0) {
@@ -1223,51 +1295,9 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
                 }
             }
         }
-
-        /*
-         * Now UDP sockets.
-         * Incoming packets are sent straight away, they're not buffered.
-         * Incoming UDP data isn't buffered either.
-         */
-        for (so = slirp->udb.so_next; so != &slirp->udb; so = so_next) {
-            int revents;
-
-            so_next = so->so_next;
-
-            revents = 0;
-            if (so->pollfds_idx != -1) {
-                revents = get_revents(so->pollfds_idx, opaque);
-            }
-
-            if (have_valid_socket(so->s) &&
-                (revents & (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
-                sorecvfrom(so);
-            }
-        }
-
-        /*
-         * Check incoming ICMP relies.
-         */
-        for (so = slirp->icmp.so_next; so != &slirp->icmp; so = so_next) {
-            int revents;
-
-            so_next = so->so_next;
-
-            revents = 0;
-            if (so->pollfds_idx != -1) {
-                revents = get_revents(so->pollfds_idx, opaque);
-            }
-
-            if (have_valid_socket(so->s) &&
-                (revents & (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
-                if (so->so_type == IPPROTO_IPV6 || so->so_type == IPPROTO_ICMPV6)
-                    icmp6_receive(so);
-                else
-                    icmp_receive(so);
-            }
-        }
     }
 
+poll_done:
     if_start(slirp);
 }
 

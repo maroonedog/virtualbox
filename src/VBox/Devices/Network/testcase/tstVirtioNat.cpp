@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* tstVirtioNat.py inserts the real callbacks. No VM or networking required. */
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <atomic>
 #include <cassert>
@@ -79,7 +80,20 @@ using RTMSINTERVAL = uint32_t;
 #define PDMTHREADSTATE_RUNNING 1
 #define ASMAtomicWriteU32(a,b) (a)->store(b)
 #define ASMAtomicReadU32(a) (a)->load()
-#define ASMAtomicDecU32(a) --*(a)
+static std::atomic<unsigned> *pauseOnDec;
+static std::atomic<int> phase{0};
+static unsigned testDecrement(std::atomic<unsigned> *a)
+{
+    unsigned left = --*a;
+    if (a == pauseOnDec)
+    {
+        phase = 1;
+        while (phase.load() != 2)
+            std::this_thread::yield();
+    }
+    return left;
+}
+#define ASMAtomicDecU32(a) testDecrement(a)
 #define ASMAtomicWriteBool(a,b) *(a) = b
 #define ASMAtomicReadBool(a) (*(a))
 #include <utility>
@@ -113,7 +127,15 @@ using PPPDMSCATTERGATHER = SG **;
 #define SLIRP_POLL_OUT 4
 #define SLIRP_POLL_ERR 8
 using PPDMSCATTERGATHER = SG *;
-struct PDMNETWORKGSO { unsigned cbHdrsTotal, cbMaxSeg; };
+#define SLIRP_POLL_DEFERRED 32
+#define SLIRP_POLL_RX_PAUSED 64
+#define DECLINLINE(t) static t
+#define RTNETUDP_MIN_LEN 8
+#define PDMNETWORKGSOTYPE_IPV4_UDP 3
+struct PDMNETWORKGSO
+{
+    unsigned cbHdrsTotal = 0, cbMaxSeg = 0, cbHdrsSeg = cbHdrsTotal, u8Type = 0;
+};
 using PCPDMNETWORKGSO = const PDMNETWORKGSO *;
 using PPDMNETWORKGSO = PDMNETWORKGSO *;
 struct VIRTIONETPKTHDR
@@ -350,7 +372,10 @@ struct Down
         return 0;
     }
 } down;
-struct pollfd { int revents, events; };
+struct pollfd { int revents, events, fd; };
+using slirp_os_socket = int;
+#define drvNAT_PollEventSlirpToHost(i) (i)
+#define RTMemRealloc(p,cb) nullptr
 #define drvNAT_PollEventHostToSlirp(i) (i)
 #define SLIRP_POLL_HUP 16
 #define TXQIDX(i) (i)
@@ -359,6 +384,7 @@ static unsigned txSignals;
 #define PDMDevHlpSUPSemEventSignal(d,e) (++txSignals, 0)
 struct NAT : Drv
 {
+    bool fRxPollPaused = false;
     std::atomic<bool> fRxThrottled{false};
     bool fTxNotifyOnEnd = false;
     std::atomic<bool> fTxBlocked{false};
@@ -376,7 +402,8 @@ struct NAT : Drv
     int hSlirpReqQueue = 1, hRecvReqQueue = 2;
     int enmLinkState = 0, enmLinkStateWant = 0;
     unsigned StatConsumerFalse = 0;
-    struct pollfd aPolls[2]{};
+    struct pollfd storage[40]{}, *aPolls = storage;
+    unsigned uPollCap = 40;
     bool fRxStopping = false;
     std::atomic<unsigned> StatNATRecvWakeups{0};
     Down *pIAboveNet = &down;
@@ -416,7 +443,6 @@ using RTHCINTPTR = intptr_t;
 #define POLLRDNORM 2
 #define POLLPRI 4
 #define POLLRDBAND 8
-#define drvNAT_AddPollCb(fd,events,n) assert((n)->cSockets++ == 0)
 #define drvNATNotifyLinkChangedWorker(...) abort()
 #define slirp_pollfds_fill_socket(...) ((void)0)
 #define slirp_pollfds_poll(...) (++socketChecks)
@@ -434,24 +460,24 @@ static bool PDMNetGsoIsValid(PCPDMNETWORKGSO g, size_t, size_t cb)
 {
     return g && g->cbMaxSeg && cb > g->cbHdrsTotal;
 }
-static uint32_t PDMNetGsoCalcSegmentCount(PCPDMNETWORKGSO g, size_t cb)
-{
-    return unsigned((cb - g->cbHdrsTotal + g->cbMaxSeg - 1) / g->cbMaxSeg);
-}
+static uint8_t pdmNetSegHdrLen(PCPDMNETWORKGSO, uint32_t);
+static uint32_t pdmNetSegPayloadLen(PCPDMNETWORKGSO, uint32_t, uint32_t, uint32_t);
 static uint32_t PDMNetGsoCarveSegment(PCPDMNETWORKGSO g, const uint8_t *frame, size_t cb,
                                       uint32_t i, uint32_t count, uint8_t *out, uint32_t *hdr, uint32_t *data)
 {
     assert(i < count);
-    *hdr = g->cbHdrsTotal;
+    *hdr = pdmNetSegHdrLen(g, i);
     memcpy(out, frame, *hdr);
     out[1] = uint8_t(i);
     uint32_t off = *hdr + i * g->cbMaxSeg;
-    *data = unsigned(std::min<size_t>(cb - off, g->cbMaxSeg));
+    *data = pdmNetSegPayloadLen(g, i, count, uint32_t(cb));
     return off;
 }
+static std::vector<int> wireSizes;
 static void putWire(const uint8_t *data, int cb)
 {
     assert(cb > 1);
+    wireSizes.push_back(cb);
     wire.push_back(unsigned(data[0]) * 256 + data[1]);
     fakeNs += nsPerSegment;
 }
@@ -817,9 +843,9 @@ static void testPressure()
         assert(drvNAT_SendPacketCb(frame, sizeof(frame), &n) == sizeof(frame));
     assert(drvNATFilterReads(&n, mask) == (SLIRP_POLL_OUT | SLIRP_POLL_ERR));
     n.aPolls[1] = {SLIRP_POLL_ERR | SLIRP_POLL_HUP, SLIRP_POLL_IN | SLIRP_POLL_ERR};
-    assert(!drvNAT_GetREventsCb(1, &n));
+    assert(drvNAT_GetREventsCb(1, &n) == SLIRP_POLL_DEFERRED);
     n.aPolls[1].events = SLIRP_POLL_OUT;
-    assert(drvNAT_GetREventsCb(1, &n) == (SLIRP_POLL_ERR | SLIRP_POLL_HUP));
+    assert(drvNAT_GetREventsCb(1, &n) == (SLIRP_POLL_ERR | SLIRP_POLL_HUP | SLIRP_POLL_DEFERRED));
     while (n.cPkts > DRVNAT_RX_RESUME)
     {
         assert(!drvNATFilterReads(&n, SLIRP_POLL_IN));
@@ -920,16 +946,27 @@ static void testGsoFairness()
             assert(wire[i] == (i / segs) * 256 + i % segs);
         assert(wire.back() == frames * 256);
     };
+    /* The small frame must reach the wire with at most one intervening
+     * socket scan (previously two), still after all 135 TCP segments. */
     prepare(3, 1460);
-    assert(drvNATProcessBatch(&n) && wire.size() == 64 && n.iTxNextSeg == 19);
-    assert(n.cTxPending == 3 && n.cbTxPending == 2 * 65536 + 64);
-    assert(drvNATProcessBatch(&n) && wire.size() == 128 && n.iTxNextSeg == 38);
-    assert(!drvNATProcessBatch(&n) && n.StatTxGsoYields == 2);
+    assert(drvNATProcessBatch(&n) && wire.size() == 96 && n.iTxNextSeg == 6);
+    assert(n.cTxPending == 2 && n.cbTxPending == 65536 + 64);
+    assert(!drvNATProcessBatch(&n) && n.StatTxGsoYields == 1);
     verify(3, 45);
+    prepare(2, 1460);
+    assert(drvNATProcessBatch(&n) && wire.size() == 91);
+    verify(2, 45);
+    assert(!drvNATProcessBatch(&n));
 
+    prepare(1, 1460);
+    nsPerSegment = 350000;
+    assert(drvNATProcessBatch(&n) && wire.size() == 3 && n.iTxNextSeg == 3);
+    nsPerSegment = 0;
+    assert(!drvNATProcessBatch(&n));
+    verify(1, 45);
     prepare(1, 512);
     nsPerSegment = 125000;
-    assert(drvNATProcessBatch(&n) && wire.size() == 8 && n.StatTxTimeYields == 1);
+    assert(drvNATProcessBatch(&n) && wire.size() == 8 && n.StatTxTimeYields == 2);
     nsPerSegment = 0;
     pollMs.clear();
     stopAt = 1;
@@ -940,7 +977,24 @@ static void testGsoFairness()
     assert(drvNATProcessBatch(&n) && wire.size() == 16 && n.cbTxBatch >= DRVNAT_TX_BATCH_BYTES);
     assert(!drvNATProcessBatch(&n));
     verify(3, 8);
-    puts("PASS: 3 x 65535 GSO plus small TX -> 64/64/8, FIFO, time, byte and suspend budgets");
+    PDMNETWORKGSO udp{42, 8, 34, PDMNETWORKGSOTYPE_IPV4_UDP};
+    SG *p = nullptr;
+    assert(!drvNATNetworkUp_BeginXmit(&n, true));
+    assert(!drvNATNetworkUp_AllocBuf(&n, 58, &udp, &p));
+    drvNATNetworkUp_EndXmit(&n);
+    p->cbUsed = 58;
+    memset(p->aSegs[0].pvSeg, 0, 58);
+    wire.clear();
+    wireSizes.clear();
+    requests = {p};
+    sendCount = 0;
+    nsPerSegment = DRVNAT_TX_BATCH_NS;
+    assert(drvNATProcessBatch(&n) && n.iTxNextSeg == 1);
+    nsPerSegment = 0;
+    assert(!drvNATProcessBatch(&n));
+    assert((wireSizes == std::vector<int>{42, 42, 42}));
+    assert((wire == std::vector<unsigned>{0, 1, 2}) && !live && !n.cTxPending && !n.cbTxPending);
+    puts("PASS: GSO 96/40, small TX latency, FIFO, deadline, suspend and header-only UFO");
 }
 
 static void testRxBytes()
@@ -963,23 +1017,23 @@ static void testRxBytes()
     assert(n.cPkts == 12 && n.cbRxPending == DRVNAT_MAX_RX_BYTES && n.StatNATRecvWakeups == 1);
     assert(!post(64) && n.StatRxByteLimit == 1 && n.cPkts == 12 && n.cbRxPending == DRVNAT_MAX_RX_BYTES);
     assert(!drvNATFilterReads(&n, SLIRP_POLL_IN));
-    while (queue.size() > 2)
+    while (queue.size() > 6)
     {
         assert(!pipeBytes);
         pop(65536);
     }
     assert(pipeBytes == 1 && drvNATFilterReads(&n, SLIRP_POLL_IN));
     drvNATDrainWakeup(&n);
-    pop(65536);
-    pop(65536);
-    for (unsigned i = 0; i < 173; ++i)
+    while (!queue.empty())
+        pop(65536);
+    for (unsigned i = 0; i < 383; ++i)
         assert(post(1514) == 1514);
     assert(drvNATFilterReads(&n, SLIRP_POLL_IN));
     assert(post(1514) == 1514 && !drvNATFilterReads(&n, SLIRP_POLL_IN));
     assert(n.StatRxPauses == 2);
-    while (queue.size() > 86)
+    while (queue.size() > 256)
         pop(1514);
-    assert(n.cbRxPending == 86 * 1514 && pipeBytes == 1 && drvNATFilterReads(&n, SLIRP_POLL_IN));
+    assert(n.cbRxPending == 256 * 1514 && pipeBytes == 1 && drvNATFilterReads(&n, SLIRP_POLL_IN));
     drvNATDrainWakeup(&n);
     while (!queue.empty())
         pop(1514);
@@ -1005,12 +1059,247 @@ static void testRxBytes()
     assert(n.StatRxByteLimit == 21 && n.fRxWakePending);
     while (!queue.empty())
         pop(65536);
+    assert(pipeBytes == 1);
+    drvNATDrainWakeup(&n);
     Thread receiver;
     injectRx = true;
     assert(!drvNATRecv(&n, &receiver) && !injectRx && queue.size() == 1);
     pop(sizeof(frame));
     assert(!live && !n.cPkts && !n.cbRxPending && !pipeBytes);
-    puts("PASS: concurrent RX byte cap, rearm, unaligned resume (1514 B: pause 174, resume 86)");
+    puts("PASS: concurrent RX byte cap, rearm, unaligned resume (1514 B: pause 384, resume 256)");
+}
+
+/* Exercise libslirp's real fill and dispatch with the production NAT poll
+ * callbacks. Only host socket I/O and the clock are synthetic here. */
+#undef slirp_pollfds_fill_socket
+#undef slirp_pollfds_poll
+namespace mixed {
+#define VBOX
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
+#define SCALE_MS 1000000
+#define TF_DELACK 1
+#define SS_NOFDREF 1
+#define SS_ISFCONNECTING 2
+#define SS_FACCEPTCONN 4
+#define SS_ISFCONNECTED 8
+#define CONN_CANFSEND(so) ((so)->so_state == SS_ISFCONNECTED)
+#define CONN_CANFRCV(so) CONN_CANFSEND(so)
+#define have_valid_socket(fd) ((fd) >= 0)
+#define not_valid_socket(fd) ((fd) < 0)
+#define IPPROTO_IPV6 41
+#define IPPROTO_ICMPV6 58
+#define tcp_fasttimo(...) abort()
+#define ip_slowtimo(...) abort()
+#define tcp_slowtimo(...) abort()
+#define udp_detach(...) abort()
+#define icmp_detach(...) abort()
+#define tcp_connect(...) abort()
+#define slirp_connect_complete(...) false
+#define tcp_input(...) abort()
+#define tcp_output(...) ((void)0)
+#define if_start(...) ((void)0)
+#define icmp6_receive(...) abort()
+#define icmp_receive(...) abort()
+#define sorecvoob(so) (abort(), -1)
+using SlirpAddPollSocketCb = decltype(&drvNAT_AddPollCb);
+using SlirpGetREventsCb = decltype(&drvNAT_GetREventsCb);
+static uint32_t curtime, clockMs;
+struct Callbacks { uint64_t clock_get_ns(void *) { return uint64_t(clockMs) * SCALE_MS; } };
+struct socket
+{
+    socket *so_next = this;
+    int s = -1, pollfds_idx = -1, so_type = 0, so_state = SS_ISFCONNECTED;
+    unsigned so_queued = 0, so_expire = 0, poll_hup_since = 0;
+    bool poll_hup_wait = false, poll_hup_paused = false;
+    struct Buffer { unsigned sb_cc = 0, sb_datalen = 128; } so_snd, so_rcv;
+    struct Tcp { int t_flags = 0; } tcp, *so_tcpcb = &tcp;
+};
+struct Slirp
+{
+    Callbacks callbacks, *cb = &callbacks;
+    void *opaque = nullptr;
+    uint32_t time_fasttimo = 0, last_slowtimo = 0;
+    bool do_slowtimo = false;
+    socket tcb, udb, icmp, *poll_resume = nullptr;
+    unsigned poll_resume_group = 0;
+    struct Ipq { struct Link { Link *next = this; } ip_link; } ipq;
+};
+struct iovec { size_t iov_len; };
+static NAT *active;
+static std::vector<int> reads;
+static unsigned writesDone;
+static int sowrite(socket *) { ++writesDone; return 1; }
+static int soread(socket *);
+#define sorecvfrom(so) soread(so)
+#include "poll.inc"
+static int soread(socket *so)
+{
+    reads.push_back(so->s);
+    iovec buf{128 * 1024};
+    assert(slirp_limit_tcp_read(&buf, 1, buf.iov_len, 1460) == 1);
+    unsigned packets = so->s < 6 ? unsigned(buf.iov_len / 1460) : 1;
+    active->cPkts += packets;
+    active->cbRxPending += packets * 1514;
+    return 1;
+}
+
+static void run(bool udpFirst)
+{
+    NAT n;
+    Thread thread;
+    n.pSlirpThread = &thread;
+    active = &n;
+    Slirp sl;
+    socket flows[8];
+    for (int i = 0; i < 8; ++i)
+        flows[i].s = i;
+    int const tcpCount = udpFirst ? 6 : 7;
+    sl.tcb.so_next = flows;
+    for (int i = 0; i < tcpCount; ++i)
+        flows[i].so_next = i + 1 < tcpCount ? &flows[i + 1] : &sl.tcb;
+    sl.udb.so_next = &flows[tcpCount];
+    if (udpFirst)
+        flows[6].so_next = &flows[7];
+    flows[7].so_next = &sl.udb;
+    auto fill = [&]() {
+        uint32_t ms = 1000;
+        drvNATBeginPoll(&n);
+        slirp_pollfds_fill_socket(&sl, &ms, drvNAT_AddPollCb, &n);
+        return ms;
+    };
+    auto dispatch = [&]() {
+        reads.clear();
+        for (unsigned i = 1; i < n.cSockets; ++i)
+            n.aPolls[i].revents = SLIRP_POLL_IN;
+        slirp_pollfds_poll(&sl, 0, drvNAT_GetREventsCb, &n);
+    };
+    clockMs = 10;
+    n.cPkts = 256;
+    n.cbRxPending = 256 * 1514;
+    fill();
+    dispatch();
+    assert((reads == std::vector<int>{0,1,2,3,4,5}));
+    assert(n.cPkts == 388 && n.fRxThrottled && sl.poll_resume == &flows[6]);
+    fill();
+    assert(n.cSockets == 1);
+    dispatch();
+    assert(reads.empty() && sl.poll_resume == &flows[6]);
+    /* A write-only HUP during a pause must not steal the pending turn
+     * from the unregistered read-only socket. */
+    flows[0].so_rcv.sb_cc = 1;
+    fill();
+    assert(n.cSockets == 2 && flows[0].pollfds_idx == 1);
+    n.aPolls[1].revents = SLIRP_POLL_HUP;
+    slirp_pollfds_poll(&sl, 0, drvNAT_GetREventsCb, &n);
+    assert(reads.empty() && flows[0].poll_hup_wait && sl.poll_resume == &flows[6]);
+    clockMs += 8;
+    std::thread consumer([&] {
+        while (n.cPkts > 256)
+            drvNATReleaseRx(&n, 1514);
+    });
+    consumer.join();
+    assert(pipeBytes == 1);
+    drvNATDrainWakeup(&n);
+    fill();
+    dispatch();
+    /* Both small replies must be first on the first eligible poll even
+     * when all six bulk flows became ready again. No duplicate on wrap. */
+    assert((reads == std::vector<int>{6,7,0,1,2,3,4,5}));
+    assert(!sl.poll_resume);
+    if (pipeBytes)
+        drvNATDrainWakeup(&n);
+
+    /* With an outstanding write, HUP can arrive on a full socket even
+     * though no read was requested. A guest ACK cancels the retry. */
+    n.cPkts = n.cbRxPending = 0;
+    n.fRxThrottled = false;
+    flows[0].so_snd.sb_cc = 128;
+    flows[0].so_rcv.sb_cc = 1;
+    fill();
+    int idx = flows[0].pollfds_idx;
+    assert(idx > 0 && !(n.aPolls[idx].events & SLIRP_POLL_IN));
+    n.aPolls[idx].revents = SLIRP_POLL_HUP;
+    reads.clear();
+    slirp_pollfds_poll(&sl, 0, drvNAT_GetREventsCb, &n);
+    assert(reads.empty() && flows[0].poll_hup_wait);
+    assert(fill() == 8 && flows[0].pollfds_idx == -1);
+    clockMs += 7;
+    assert(fill() == 1 && flows[0].pollfds_idx == -1);
+    if (udpFirst)
+        flows[0].so_snd.sb_cc = 0;
+    else
+        ++clockMs;
+    fill();
+    idx = flows[0].pollfds_idx;
+    assert(idx > 0 && !flows[0].poll_hup_wait);
+    n.aPolls[idx].revents = SLIRP_POLL_OUT | (udpFirst ? SLIRP_POLL_HUP : 0);
+    unsigned before = writesDone;
+    slirp_pollfds_poll(&sl, 0, drvNAT_GetREventsCb, &n);
+    assert(writesDone == before + 1 && reads.size() == unsigned(udpFirst));
+
+    /* A duplex socket can report HUP while the global queue is paused.
+     * Reads must stop even with room in the local socket. Writes progress. */
+    flows[0].so_snd.sb_cc = 0;
+    n.cPkts = DRVNAT_RX_PAUSE;
+    reads.clear();
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        fill();
+        idx = flows[0].pollfds_idx;
+        assert(idx > 0 && (n.aPolls[idx].events & SLIRP_POLL_OUT));
+        assert(!(n.aPolls[idx].events & (SLIRP_POLL_IN | SLIRP_POLL_PRI)));
+        n.aPolls[idx].revents = SLIRP_POLL_HUP | (pass ? SLIRP_POLL_OUT : 0);
+        slirp_pollfds_poll(&sl, 0, drvNAT_GetREventsCb, &n);
+        assert(reads.empty() && writesDone == before + 1 + pass);
+        assert(fill() == 8 && flows[0].pollfds_idx == -1);
+        clockMs += 8;
+    }
+    n.cPkts = 0;
+    fill();
+    idx = flows[0].pollfds_idx;
+    assert(idx > 0);
+    n.aPolls[idx].revents = SLIRP_POLL_HUP;
+    slirp_pollfds_poll(&sl, 0, drvNAT_GetREventsCb, &n);
+    assert(reads.size() == 1 && !sl.poll_resume);
+}
+} /* namespace mixed */
+
+static void testMixedPoll()
+{
+    for (bool bytes : {false, true})
+    {
+        NAT n;
+        Thread thread;
+        n.pSlirpThread = &thread;
+        n.cSockets = 1;
+        n.cPkts = bytes ? 7 : 257;
+        unsigned size = bytes ? 60000 : 64;
+        n.cbRxPending = n.cPkts * size;
+        n.fRxThrottled = true;
+        drvNATBeginPoll(&n);
+        assert(drvNAT_AddPollCb(10, SLIRP_POLL_IN, &n) == -1);
+        /* Force NATRX to stop exactly between decrement and notification.
+         * No later socket may jump ahead of the one already skipped. */
+        phase = 0;
+        pauseOnDec = &n.cPkts;
+        std::thread consumer([&] { drvNATReleaseRx(&n, size); });
+        while (phase.load() != 1)
+            std::this_thread::yield();
+        assert(drvNAT_AddPollCb(11, SLIRP_POLL_IN, &n) == -1);
+        assert(drvNAT_AddPollCb(12, SLIRP_POLL_IN | SLIRP_POLL_OUT, &n) == 1);
+        assert(n.aPolls[1].events == SLIRP_POLL_OUT);
+        assert(drvNATFilterReads(&n, SLIRP_POLL_IN) && !n.fRxThrottled);
+        phase = 2;
+        consumer.join();
+        pauseOnDec = nullptr;
+        assert(pipeBytes == 1);
+        drvNATDrainWakeup(&n);
+        drvNATBeginPoll(&n);
+        assert(drvNAT_AddPollCb(10, SLIRP_POLL_IN, &n) == 1);
+    }
+    mixed::run(false);
+    mixed::run(true);
+    puts("PASS: concurrent rearm, TCP/UDP latency <= 1 eligible poll, bounded HUP retry");
 }
 
 void testNatIo();
@@ -1026,4 +1315,5 @@ int main()
     testGsoFairness();
     testRxBytes();
     testNatIo();
+    testMixedPoll();
 }

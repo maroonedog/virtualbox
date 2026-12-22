@@ -100,20 +100,24 @@
 
 #define IPV4_MAX_MTU 65521
 #define IPV4_MIN_MTU 68
-/* Keep the existing packet limits for small frames. A byte ceiling also
- * bounds jumbo traffic. Stop reading at two 128 KiB slirp socket windows,
- * leaving room for the current read, ACKs and locally generated replies. */
+/* Preserve the packet watermarks for standard Ethernet including VLAN
+ * tags. Jumbo traffic hits the byte thresholds first. Leave 192 KiB
+ * above pause for the final read, ACKs and local replies. */
 #define DRVNAT_MAX_RX_PACKETS 512
 #define DRVNAT_MAX_RX_FRAME   (IPV4_MAX_MTU + 64)
 #define DRVNAT_MAX_RX_BYTES   (768 * 1024)
 #define DRVNAT_RX_PAUSE       384
 #define DRVNAT_RX_RESUME      256
-#define DRVNAT_RX_PAUSE_BYTES (256 * 1024)
-#define DRVNAT_RX_RESUME_BYTES (128 * 1024)
+#define DRVNAT_RX_PAUSE_BYTES (DRVNAT_RX_PAUSE * 1536U)
+#define DRVNAT_RX_RESUME_BYTES (DRVNAT_RX_RESUME * 1536U)
 /* The admission limits charge allocations. The poll budget counts actual
  * wire segments and headers, not just the original GSO request. */
 #define DRVNAT_TX_BATCH_FRAMES 64
 #define DRVNAT_TX_BATCH_BYTES  (128 * 1024)
+/* Two full TCP GSO requests at MSS 1460 need 90 wire packets and
+ * about 133 KiB. Allow this burst only within the same time budget. */
+#define DRVNAT_TX_GSO_FRAMES 96
+#define DRVNAT_TX_GSO_BYTES (144 * 1024)
 #define DRVNAT_TX_BATCH_NS     UINT64_C(1000000)
 #define DRVNAT_TX_PACKETS      (2 * DRVNAT_TX_BATCH_FRAMES)
 #define DRVNAT_TX_BYTES        (2 * DRVNAT_TX_BATCH_BYTES)
@@ -223,6 +227,7 @@ typedef struct DRVNAT
     volatile bool           fRxStopping;
     /** Only the slirp poll thread changes the read mask. */
     volatile bool           fRxThrottled;
+    bool                    fRxPollPaused; /**< NAT-only snapshot for this poll set. */
     volatile bool           fTxBlocked;
     /** Publish pressure only after EndXmit releases the sender lock. */
     bool                    fTxNotifyOnEnd;
@@ -265,6 +270,7 @@ typedef DRVNAT *PDRVNAT;
 *   Internal Functions                                                                                                           *
 *********************************************************************************************************************************/
 static void drvNATNotifyNATThread(PDRVNAT pThis, const char *pszWho);
+static void drvNATBeginPoll(PDRVNAT pThis);
 static int  drvNATTimersAdjustTimeoutDown(PDRVNAT pThis, int cMsTimeout);
 static void drvNATTimersRunExpired(PDRVNAT pThis);
 static DECLCALLBACK(int) drvNAT_AddPollCb(slirp_os_socket hFd, int iEvents, void *opaque);
@@ -330,9 +336,10 @@ static void drvNATReleaseRx(PDRVNAT pThis, size_t cb)
 {
     uint32_t const cbOld = ASMAtomicSubU32(&pThis->cbRxPending, (uint32_t)cb);
     uint32_t const cLeft = ASMAtomicDecU32(&pThis->cPkts);
+    /* A paused poll set still needs rebuilding if the NAT thread has
+     * already observed the new counters. Never gate this wake on a flag. */
     if (   (   cLeft == DRVNAT_RX_RESUME
             || (cbOld > DRVNAT_RX_RESUME_BYTES && cbOld - cb <= DRVNAT_RX_RESUME_BYTES))
-        && ASMAtomicReadBool(&pThis->fRxThrottled)
         && !ASMAtomicReadBool(&pThis->fRxStopping))
         drvNATNotifyNATThread(pThis, "RX space");
 }
@@ -423,14 +430,15 @@ static void drvNATFreeSgBuf(PDRVNAT pThis, PPDMSCATTERGATHER pSgBuf)
     RTMemFree(pSgBuf);
 }
 
-/** Check elapsed time every eight wire frames. A slow batch must let
- * socket I/O and TCP timers progress. */
-static bool drvNATTxBudgetUsed(PDRVNAT pThis, size_t cb)
+/** Budget real wire bytes. Check the deadline at each segment so the
+ * extra GSO allowance cannot delay socket I/O by another seven sends. */
+static bool drvNATTxBudgetUsed(PDRVNAT pThis, size_t cb, bool fGso = false)
 {
     pThis->cbTxBatch += cb;
-    if (++pThis->cTxBatch >= DRVNAT_TX_BATCH_FRAMES || pThis->cbTxBatch >= DRVNAT_TX_BATCH_BYTES)
+    if (   ++pThis->cTxBatch >= (fGso ? DRVNAT_TX_GSO_FRAMES : DRVNAT_TX_BATCH_FRAMES)
+        || pThis->cbTxBatch >= (fGso ? DRVNAT_TX_GSO_BYTES : DRVNAT_TX_BATCH_BYTES))
         return true;
-    if (   !(pThis->cTxBatch & 7)
+    if (   (fGso || !(pThis->cTxBatch & 7))
         && RTTimeNanoTS() - pThis->nsTxBatchStart >= DRVNAT_TX_BATCH_NS)
     {
         STAM_REL_COUNTER_INC(&pThis->StatTxTimeYields);
@@ -466,11 +474,20 @@ static DECLCALLBACK(int) drvNATSendWorker(PDRVNAT pThis, PPDMSCATTERGATHER pSgBu
                 uint32_t cbPayload, cbHdrs;
                 uint32_t const offPayload = PDMNetGsoCarveSegment(pGso, pbFrame, pSgBuf->cbUsed,
                                                                  iSeg, cSegs, abSeg, &cbHdrs, &cbPayload);
-                AssertBreak(cbPayload && (uint64_t)cbHdrs + cbPayload <= sizeof(abSeg));
-                AssertBreak((uint64_t)offPayload + cbPayload <= pSgBuf->cbUsed);
+                /* With an 8-byte IPv4 UFO fragment the entire first IP
+                 * payload is the UDP header already copied into abSeg. */
+                bool const fUdpHeaderOnly = !iSeg && pGso->u8Type == PDMNETWORKGSOTYPE_IPV4_UDP
+                                          && pGso->cbMaxSeg == RTNETUDP_MIN_LEN;
+                if (   (!cbPayload && !fUdpHeaderOnly)
+                    || (uint64_t)cbHdrs + cbPayload > sizeof(abSeg)
+                    || (uint64_t)offPayload + cbPayload > pSgBuf->cbUsed)
+                {
+                    fYield = drvNATTxBudgetUsed(pThis, 0);
+                    break;
+                }
                 memcpy(&abSeg[cbHdrs], &pbFrame[offPayload], cbPayload);
                 slirp_input(pThis->pSlirp, abSeg, (int)(cbPayload + cbHdrs));
-                fYield = drvNATTxBudgetUsed(pThis, cbPayload + cbHdrs);
+                fYield = drvNATTxBudgetUsed(pThis, cbPayload + cbHdrs, cbPayload + cbHdrs <= 1536);
                 if (fYield && iSeg + 1 < cSegs)
                 {
                     pThis->pTxContinuation = pSgBuf;
@@ -877,7 +894,7 @@ static DECLCALLBACK(int) drvNATAsyncIoThread(PPDMDRVINS pDrvIns, PPDMTHREAD pThr
     while (pThread->enmState == PDMTHREADSTATE_RUNNING)
     {
         /* Keep the control pipe and rebuild the slirp socket set. */
-        pThis->cSockets = 1;
+        drvNATBeginPoll(pThis);
 
         uint32_t cMsTimeout = fMore ? 0 : DRVNAT_DEFAULT_TIMEOUT;
         slirp_pollfds_fill_socket(pThis->pSlirp, &cMsTimeout, drvNAT_AddPollCb /* SlirpAddPollCb */, pThis /* opaque */);
@@ -1649,6 +1666,14 @@ static int drvNATFilterReads(PDRVNAT pThis, int fEvents)
     return fEvents;
 }
 
+/* Snapshot once before registering sockets. A concurrent low-water
+ * crossing wakes the next pass, never just the suffix of this one. */
+static void drvNATBeginPoll(PDRVNAT pThis)
+{
+    pThis->cSockets = 1;
+    pThis->fRxPollPaused = !drvNATFilterReads(pThis, SLIRP_POLL_IN);
+}
+
 /**
  * Callback function to add entry to pollfd array.
  *
@@ -1667,7 +1692,8 @@ static DECLCALLBACK(int) drvNAT_AddPollCb(slirp_os_socket hFd, int iEvents, void
 
     if (pThis->cSockets != 0)
     {
-        iEvents = drvNATFilterReads(pThis, iEvents);
+        if (pThis->fRxPollPaused)
+            iEvents &= ~(SLIRP_POLL_IN | SLIRP_POLL_PRI);
         if (!(iEvents & (SLIRP_POLL_IN | SLIRP_POLL_PRI | SLIRP_POLL_OUT)))
             return -1;
     }
@@ -1710,12 +1736,16 @@ static DECLCALLBACK(int) drvNAT_GetREventsCb(int idx, void *opaque)
     if (!aPolls[idx].revents)
         return 0;
     int const fInterest = drvNAT_PollEventHostToSlirp(aPolls[idx].events);
-    /* libslirp also reads on HUP/ERR. Defer read-only sockets already in
-     * this ready set. Keep connect completions and write errors live. */
-    if (   !(fInterest & SLIRP_POLL_OUT)
-        && !(drvNATFilterReads(pThis, fInterest) & (SLIRP_POLL_IN | SLIRP_POLL_PRI)))
-        return 0;
-    return drvNATFilterReads(pThis, drvNAT_PollEventHostToSlirp(aPolls[idx].revents));
+    int const fReady = drvNAT_PollEventHostToSlirp(aPolls[idx].revents);
+    /* HUP/ERR can trigger soread even on write-only descriptors. Keep
+     * completion and write events but tell slirp to defer the read. */
+    if (   (fReady & (SLIRP_POLL_IN | SLIRP_POLL_PRI | SLIRP_POLL_HUP | SLIRP_POLL_ERR))
+        && (pThis->fRxPollPaused || !drvNATFilterReads(pThis, SLIRP_POLL_IN)))
+    {
+        int const fWrite = fInterest & SLIRP_POLL_OUT ? fReady & ~(SLIRP_POLL_IN | SLIRP_POLL_PRI) : 0;
+        return fWrite | (pThis->fRxPollPaused ? SLIRP_POLL_RX_PAUSED : SLIRP_POLL_DEFERRED);
+    }
+    return fReady;
 }
 
 /**

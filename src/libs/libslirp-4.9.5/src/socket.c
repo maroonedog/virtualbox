@@ -91,6 +91,10 @@ void sofree(struct socket *so)
     soqfree(so, &slirp->if_fastq);
     soqfree(so, &slirp->if_batchq);
 
+#ifdef VBOX
+    if (slirp->poll_resume == so)
+        slirp->poll_resume = NULL;
+#endif
     if (so == slirp->tcp_last_so) {
         slirp->tcp_last_so = &slirp->tcb;
     } else if (so == slirp->udp_last_so) {

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Run the production virtio-net and NAT workers against fake PDM I/O."""
 import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,7 +22,11 @@ def function(source, signature, prefix="static "):
 parts = [line for line in (tx + "\n" + nat).splitlines()
          if line.startswith(("#define VIRTIONET_MAX_FRAME_SIZE ", "#define DRVNAT_MAX_RX_",
                              "#define DRVNAT_TX_", "#define DRVNAT_RX_", "#define DRVNAT_MAXFRAMESIZE ", "#define IPV4_MAX_MTU "))]
+gso = (here.parents[4] / "include/VBox/vmm/pdmnetinline.h").read_text(encoding="utf-8")
 parts.extend([
+    function(gso, "DECLINLINE(uint8_t) pdmNetSegHdrLen(", ""),
+    function(gso, "DECLINLINE(uint32_t) pdmNetSegPayloadLen(", ""),
+    function(gso, "DECLINLINE(uint32_t) PDMNetGsoCalcSegmentCount(", ""),
     function(tx, "int virtioNetR3CheckRxBufsAvail("),
     function(tx, "bool virtioNetR3AreRxBufsAvail("),
     function(tx, "DECLCALLBACK(int) virtioNetR3NetworkDown_WaitReceiveAvail("),
@@ -32,6 +37,8 @@ parts.extend([
     function(nat, "void drvNATNotifyNATThread(PDRVNAT pThis, const char *pszWho)\n{"),
     function(nat, "void drvNATDrainWakeup("),
     function(nat, "int drvNATFilterReads("),
+    function(nat, "void drvNATBeginPoll(PDRVNAT pThis)\n{"),
+    function(nat, "DECLCALLBACK(int) drvNAT_AddPollCb(slirp_os_socket hFd, int iEvents, void *opaque)\n{"),
     function(nat, "DECLCALLBACK(int) drvNAT_GetREventsCb(int idx, void *opaque)\n{"),
     function(tx, "DECLCALLBACK(void) virtioNetR3NetworkDown_XmitPending("),
     function(nat, "DECLCALLBACK(int) drvNATNetworkUp_AllocBuf("),
@@ -67,15 +74,29 @@ io.extend([
     function(tx, "int virtioNetR3RxPktMultibufXfer("),
     function(tx, "int virtioNetR3CopyRxPktToGuest("),
 ])
+poll = [line for line in io if line.startswith(("#define TIMEOUT_", "static uint32_t slirp_timer_remaining(",
+                                             "static void slirp_update_timeout("))]
+poll.extend([
+    function(sock, "int slirp_limit_tcp_read("),
+    function(slirp, "void slirp_pollfds_fill_socket(", ""),
+    function(slirp, "void slirp_pollfds_poll(", ""),
+])
 # A void request silently discards the worker's yield status.
 submit = function(nat, "DECLCALLBACK(int) drvNATNetworkUp_SendBuf(")
 assert "RTREQFLAGS_IPRT_STATUS | RTREQFLAGS_NO_WAIT" in submit
 assert "(PFNRT)drvNATSendWorker" in submit
 with tempfile.TemporaryDirectory() as tmp:
     code = (here / "tstVirtioNat.cpp").read_text(encoding="utf-8")
+    code = code.replace('#include "poll.inc"', "\n\n".join(poll))
     Path(tmp, "test.cpp").write_text(code.replace('#include "callbacks.inc"', "\n\n".join(parts)), encoding="utf-8")
     code = (here / "tstVirtioNatIo.cpp").read_text(encoding="utf-8")
     Path(tmp, "io.cpp").write_text(code.replace('#include "io.inc"', "\n\n".join(io)), encoding="utf-8")
+    if sys.argv[1:] == ["--check-only"]:
+        for name in ("test.cpp", "io.cpp"):
+            source = Path(tmp, name).read_text(encoding="utf-8")
+            assert '.inc"' not in source and source.count("{") == source.count("}"), name
+        print("PASS: source extraction only (no compiler or test execution)")
+        sys.exit(0)
     if os.name == "nt" and shutil.which("cl"):
         command = ["cl", "/nologo", "/std:c++17", "/EHsc", "/utf-8", "test.cpp", "io.cpp", "/Fe:test.exe"]
     else:
