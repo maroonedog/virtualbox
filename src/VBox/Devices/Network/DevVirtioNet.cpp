@@ -62,6 +62,7 @@
 # include <iprt/sg.h>
 # include <iprt/param.h>
 # include <iprt/uuid.h>
+# include <iprt/time.h>
 #endif
 #include "../VirtIO/VirtioCore.h"
 
@@ -1687,16 +1688,13 @@ DECLINLINE(bool) virtioNetIsOperational(PVIRTIONET pThis, PPDMDEVINS pDevIns)
 
 /**
  * Check whether specific queue is ready and has Rx buffers (virtqueue descriptors)
- * available. This must be called before the pfnRecieve() method is called.
+ * available. Only the waiter updates notifications. ReceiveGso revalidates
+ * the ring without repeating the guest-memory read/modify/write.
  *
- * @remarks As a side effect this function enables queue notification
- *          if it cannot receive because the queue is empty.
- *          It disables notification if it can receive.
- *
- * @returns VERR_NET_NO_BUFFER_SPACE if it cannot.
+ * @returns VERR_INVALID_STATE if the queue cannot receive.
  * @thread  RX
  */
-static int virtioNetR3CheckRxBufsAvail(PPDMDEVINS pDevIns, PVIRTIONET pThis, PVIRTIONETVIRTQ pRxVirtq)
+static int virtioNetR3CheckRxBufsAvail(PPDMDEVINS pDevIns, PVIRTIONET pThis, PVIRTIONETVIRTQ pRxVirtq, bool fUpdateNotify)
 {
     int rc = VERR_INVALID_STATE;
     Log8Func(("[%s] ", pThis->szInst));
@@ -1719,7 +1717,8 @@ static int virtioNetR3CheckRxBufsAvail(PPDMDEVINS pDevIns, PVIRTIONET pThis, PVI
     if (ASMAtomicReadBool(&pThis->Virtio.fRecovering))
         LogRel(("[%s] %sRX buffers available on %s\n", pThis->szInst, rc == VERR_INVALID_STATE ? "Enabling notify as no " : "", pRxVirtq->szName));
 #endif /* VIRTIO_REL_INFO_DUMP */
-    virtioCoreVirtqEnableNotify(&pThis->Virtio, pRxVirtq->uIdx, rc == VERR_INVALID_STATE /* fEnable */);
+    if (fUpdateNotify)
+        virtioCoreVirtqEnableNotify(&pThis->Virtio, pRxVirtq->uIdx, rc == VERR_INVALID_STATE /* fEnable */);
     return rc;
 }
 
@@ -1738,7 +1737,7 @@ static bool virtioNetR3AreRxBufsAvail(PPDMDEVINS pDevIns, PVIRTIONET pThis, PVIR
     for (int uVirtqPair = 0; uVirtqPair < pThis->cVirtqPairs; uVirtqPair++)
     {
         PVIRTIONETVIRTQ pThisRxVirtq = &pThis->aVirtqs[RXQIDX(uVirtqPair)];
-        if (RT_SUCCESS(virtioNetR3CheckRxBufsAvail(pDevIns, pThis, pThisRxVirtq)))
+        if (RT_SUCCESS(virtioNetR3CheckRxBufsAvail(pDevIns, pThis, pThisRxVirtq, true /* fUpdateNotify */)))
         {
             if (pRxVirtq)
                 *pRxVirtq = pThisRxVirtq;
@@ -1768,42 +1767,47 @@ static DECLCALLBACK(int) virtioNetR3NetworkDown_WaitReceiveAvail(PPDMINETWORKDOW
     if (!timeoutMs)
         return VERR_NET_NO_BUFFER_SPACE;
 
-    LogFunc(("[%s] %s\n", pThis->szInst, timeoutMs == RT_INDEFINITE_WAIT ? "<indefinite wait>" : ""));
-
+    /* A stale kick or a host signal must not restart a finite timeout.
+     * Only sample the clock on the slow path. Even an indefinite waiter
+     * periodically checks for a missed kick and for reset/suspend. */
+    uint64_t const msStart = timeoutMs != RT_INDEFINITE_WAIT ? RTTimeMilliTS() : 0;
     ASMAtomicXchgBool(&pThis->fLeafWantsEmptyRxBufs, true);
     STAM_PROFILE_START(&pThis->StatRxOverflow, a);
-
-    do {
+    int rc = VERR_INTERRUPTED;
+    for (;;)
+    {
+        /* Publish the notification request before re-reading avail.idx.
+         * Otherwise a guest refilling an empty ring may still see NO_NOTIFY. */
+        ASMMemoryFence();
+        if (!virtioNetIsOperational(pThis, pDevIns))
+            break;
         if (virtioNetR3AreRxBufsAvail(pDevIns, pThis, NULL /* pRxVirtq */))
         {
-            Log10Func(("[%s] Rx bufs now available, releasing waiter...\n", pThis->szInst));
-            ASMAtomicXchgBool(&pThis->fLeafWantsEmptyRxBufs, false);
-            return VINF_SUCCESS;
+            rc = VINF_SUCCESS;
+            break;
         }
-        Log9Func(("[%s] Starved for empty guest Rx bufs. Waiting...\n", pThis->szInst));
 
-        int rc = PDMDevHlpSUPSemEventWaitNoResume(pDevIns, pThis->hEventRxDescAvail, timeoutMs);
-
-        if (rc == VERR_TIMEOUT || rc == VERR_INTERRUPTED)
+        RTMSINTERVAL cMsWait = 16;
+        if (timeoutMs != RT_INDEFINITE_WAIT)
         {
-            LogFunc(("Woken due to %s\n", rc == VERR_TIMEOUT ? "timeout" : "getting interrupted"));
-
-            if (!virtioNetIsOperational(pThis, pDevIns))
+            uint64_t const cMsElapsed = RTTimeMilliTS() - msStart;
+            if (cMsElapsed >= timeoutMs)
+            {
+                rc = VERR_TIMEOUT;
                 break;
-
-            continue;
+            }
+            cMsWait = RT_MIN(cMsWait, timeoutMs - (RTMSINTERVAL)cMsElapsed);
         }
-        if (RT_FAILURE(rc)) {
-            LogFunc(("Waken due to failure %Rrc\n", rc));
-            RTThreadSleep(1);
+        int const rcWait = PDMDevHlpSUPSemEventWaitNoResume(pDevIns, pThis->hEventRxDescAvail, cMsWait);
+        if (RT_FAILURE(rcWait) && rcWait != VERR_TIMEOUT && rcWait != VERR_INTERRUPTED)
+        {
+            rc = rcWait;
+            break;
         }
-    } while (virtioNetIsOperational(pThis, pDevIns));
-
+    }
     STAM_PROFILE_STOP(&pThis->StatRxOverflow, a);
     ASMAtomicXchgBool(&pThis->fLeafWantsEmptyRxBufs, false);
-
-    Log7Func(("[%s] Wait for Rx buffers available was interrupted\n", pThis->szInst));
-    return VERR_INTERRUPTED;
+    return rc;
 }
 
 /**
@@ -2228,7 +2232,7 @@ static DECLCALLBACK(int) virtioNetR3NetworkDown_ReceiveGso(PPDMINETWORKDOWN pInt
     for (int uVirtqPair = 0; uVirtqPair < pThis->cVirtqPairs; uVirtqPair++)
     {
         PVIRTIONETVIRTQ pRxVirtq = &pThis->aVirtqs[RXQIDX(uVirtqPair)];
-        if (RT_SUCCESS(virtioNetR3CheckRxBufsAvail(pDevIns, pThis, pRxVirtq)))
+        if (RT_SUCCESS(virtioNetR3CheckRxBufsAvail(pDevIns, pThis, pRxVirtq, false /* fUpdateNotify */)))
         {
             int rc = VINF_SUCCESS;
             STAM_PROFILE_START(&pThis->StatReceive, a);
@@ -2237,7 +2241,8 @@ static DECLCALLBACK(int) virtioNetR3NetworkDown_ReceiveGso(PPDMINETWORKDOWN pInt
             {
                 /* rxPktHdr is local stack variable that should not go out of scope in this use */
                 rc = virtioNetR3CopyRxPktToGuest(pDevIns, pThis, pThisCC, pvBuf, cb, &rxPktHdr, pThis->cbPktHdr, pRxVirtq);
-                STAM_REL_COUNTER_ADD(&pThis->StatReceiveBytes, cb);
+                if (RT_SUCCESS(rc))
+                    STAM_REL_COUNTER_ADD(&pThis->StatReceiveBytes, cb);
             }
             virtioNetR3SetReadLed(pThisCC, false);
             STAM_PROFILE_STOP(&pThis->StatReceive, a);
@@ -2960,7 +2965,10 @@ static int virtioNetR3TransmitPkts(PPDMDEVINS pDevIns, PVIRTIONET pThis, PVIRTIO
     /* Restore notifications even on an early failure. The worker checks
      * the queue again before sleeping, including after a timed retry. */
     if (!(pVirtio->uDriverFeatures & VIRTIO_F_EVENT_IDX))
+    {
         virtioCoreVirtqEnableNotify(&pThis->Virtio, pTxVirtq->uIdx, true /* fEnable */);
+        ASMMemoryFence(); /* Order NO_NOTIFY clearing before the worker's next empty check. */
+    }
     /* Only a failed Peek with an empty queue is a normal end of batch. */
     if (RT_FAILURE(rc) && rc != VERR_NOT_AVAILABLE)
         rcResult = rc;
@@ -3240,6 +3248,7 @@ static DECLCALLBACK(int) virtioNetR3WorkerThread(PPDMDEVINS pDevIns, PPDMTHREAD 
     /** @todo Race w/guest enabling/disabling guest notifications cyclically.
               See BugRef #8651, Comment #82 */
     virtioCoreVirtqEnableNotify(&pThis->Virtio, uIdx, true /* fEnable */);
+    ASMMemoryFence();
 
     unsigned cMsRetry = 1;
     while (pThread->enmState == PDMTHREADSTATE_RUNNING)
@@ -3252,21 +3261,23 @@ static DECLCALLBACK(int) virtioNetR3WorkerThread(PPDMDEVINS pDevIns, PPDMTHREAD 
              */
             ASMAtomicWriteBool(&pWorker->fSleeping, true);
             bool fNotificationSent = ASMAtomicXchgBool(&pWorker->fNotified, false);
-            if (!fNotificationSent)
+            if (!fNotificationSent && IS_VIRTQ_EMPTY(pDevIns, &pThis->Virtio, uIdx))
             {
                 Log10Func(("[%s] %s worker sleeping...\n\n", pThis->szInst, pVirtq->szName));
                 Assert(ASMAtomicReadBool(&pWorker->fSleeping));
 
                 int rc = PDMDevHlpSUPSemEventWaitNoResume(pDevIns, pWorker->hEvtProcess, RT_INDEFINITE_WAIT);
+                ASMAtomicWriteBool(&pWorker->fSleeping, false);
                 STAM_COUNTER_INC(&pThis->StatTransmitByThread);
                 AssertLogRelMsgReturn(RT_SUCCESS(rc) || rc == VERR_INTERRUPTED, ("%Rrc\n", rc), rc);
                 if (RT_UNLIKELY(pThread->enmState != PDMTHREADSTATE_RUNNING))
                     return VINF_SUCCESS;
                 if (rc == VERR_INTERRUPTED)
                     continue;
-               ASMAtomicWriteBool(&pWorker->fNotified, false);
+                ASMAtomicWriteBool(&pWorker->fNotified, false);
             }
-            ASMAtomicWriteBool(&pWorker->fSleeping, false);
+            else
+                ASMAtomicWriteBool(&pWorker->fSleeping, false);
         }
         /*
          * Dispatch to the handler for the queue this worker is set up to drive

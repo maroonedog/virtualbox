@@ -104,6 +104,9 @@
  * limit plus link headers, but never block the slirp poll/timer thread. */
 #define DRVNAT_MAX_RX_PACKETS 512
 #define DRVNAT_MAX_RX_FRAME   (IPV4_MAX_MTU + 64)
+/** Revisit slirp sockets and TCP timers between TX batches, including GSO. */
+#define DRVNAT_TX_BATCH_FRAMES 64
+#define DRVNAT_TX_BATCH_BYTES  (128 * 1024)
 
 #if RT_CLANG_PREREQ(3, 4) /* Most of the defined functions are not used. */
 # pragma clang diagnostic push
@@ -174,8 +177,9 @@ typedef struct DRVNAT
     /** The read end of the control pipe. */
     RTPIPE                  hPipeRead;
 #endif
-    /** count of unconsumed bytes sent to notify NAT thread */
-    volatile uint64_t       cbWakeupNotifs;
+    /** TX budget used by the NAT thread only. */
+    uint32_t                cTxBatch;
+    size_t                  cbTxBatch;
 
 #define DRV_PROFILE_COUNTER(name, dsc)     STAMPROFILE Stat ## name
 #define DRV_COUNTING_COUNTER(name, dsc)    STAMCOUNTER Stat ## name
@@ -187,12 +191,14 @@ typedef struct DRVNAT
     RTSEMEVENT              hEventRecv;
     /** Receive Req queue (deliver packets to the guest) */
     RTREQQUEUE              hRecvReqQueue;
-    /** makes access to device func RecvAvail and Recv atomical. */
-    RTCRITSECT              DevAccessLock;
     /** Number of in-flight packets. */
     volatile uint32_t       cPkts;
     /** Stop accepting frames before waiting for the RX thread to suspend. */
     volatile bool           fRxStopping;
+#ifndef RT_OS_WINDOWS
+    /** One outstanding byte wakes poll for all queued requests. */
+    volatile bool           fWakeupPending;
+#endif
     /** Transmit lock taken by BeginXmit and released by EndXmit. */
     RTCRITSECT              XmitLock;
 
@@ -290,7 +296,6 @@ static DECLCALLBACK(int) drvNATRecvWakeup(PPDMDRVINS pDrvIns, PPDMTHREAD pThread
  */
 static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
 {
-    int rc;
     /* Destruction drains pending requests after slirp and the threads
      * have stopped. Do not wait for guest buffers in that case. */
     if (ASMAtomicReadBool(&pThis->fRxStopping))
@@ -301,27 +306,26 @@ static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
     }
     STAM_PROFILE_START(&pThis->StatNATRecv, a);
 
-    rc = RTCritSectEnter(&pThis->DevAccessLock);
-    AssertRC(rc);
-
+    /* NATRX is the sole consumer. Keep the current frame during temporary
+     * starvation, but recheck stop even if a device wakeup was missed. */
     STAM_PROFILE_START(&pThis->StatNATRecvWait, b);
-    rc = pThis->pIAboveNet->pfnWaitReceiveAvail(pThis->pIAboveNet, RT_INDEFINITE_WAIT);
+    int rc;
+    do
+        rc = pThis->pIAboveNet->pfnWaitReceiveAvail(pThis->pIAboveNet, 32 /* ms */);
+    while (rc == VERR_TIMEOUT && !ASMAtomicReadBool(&pThis->fRxStopping));
     STAM_PROFILE_STOP(&pThis->StatNATRecvWait, b);
 
-    if (RT_SUCCESS(rc))
+    if (rc == VINF_SUCCESS)
     {
-        rc = pThis->pIAboveNet->pfnReceive(pThis->pIAboveNet, pBuf, cb);
-        AssertRC(rc);
+        if (ASMAtomicReadBool(&pThis->fRxStopping))
+            rc = VERR_INTERRUPTED;
+        else
+            rc = pThis->pIAboveNet->pfnReceive(pThis->pIAboveNet, pBuf, cb);
     }
-    else if (   rc != VERR_TIMEOUT
-             && rc != VERR_INTERRUPTED)
-    {
-        AssertRC(rc);
-    }
+    if (RT_FAILURE(rc))
+        STAM_COUNTER_INC(&pThis->StatConsumerFalse);
 
-    RTMemFree(pBuf); /* Also release a queued frame when suspend interrupts the wait. */
-    rc = RTCritSectLeave(&pThis->DevAccessLock);
-    AssertRC(rc);
+    RTMemFree(pBuf);
     ASMAtomicDecU32(&pThis->cPkts);
     STAM_PROFILE_STOP(&pThis->StatNATRecv, a);
 }
@@ -362,7 +366,7 @@ static void drvNATFreeSgBuf(PDRVNAT pThis, PPDMSCATTERGATHER pSgBuf)
  *
  * @thread  NAT
  */
-static DECLCALLBACK(void) drvNATSendWorker(PDRVNAT pThis, PPDMSCATTERGATHER pSgBuf)
+static void drvNATSendFrame(PDRVNAT pThis, PPDMSCATTERGATHER pSgBuf)
 {
     LogFlowFunc(("pThis=%p pSgBuf=%p\n", pThis, pSgBuf));
 
@@ -419,6 +423,28 @@ static DECLCALLBACK(void) drvNATSendWorker(PDRVNAT pThis, PPDMSCATTERGATHER pSgB
 }
 
 /**
+ * RTReqQueueProcess(..., 0) otherwise drains even newly arriving requests
+ * without yielding. A non-zero result preserves the remaining FIFO for the
+ * next call. The frame is consumed exactly once, including on a yield.
+ */
+static DECLCALLBACK(int) drvNATSendWorker(PDRVNAT pThis, PPDMSCATTERGATHER pSgBuf)
+{
+    pThis->cbTxBatch += pSgBuf->cbUsed;
+    drvNATSendFrame(pThis, pSgBuf);
+    if (++pThis->cTxBatch >= DRVNAT_TX_BATCH_FRAMES || pThis->cbTxBatch >= DRVNAT_TX_BATCH_BYTES)
+        return VINF_TRY_AGAIN;
+    return VINF_SUCCESS;
+}
+
+/** True means poll must not block before resuming the queue. */
+static bool drvNATProcessBatch(PDRVNAT pThis)
+{
+    pThis->cTxBatch  = 0;
+    pThis->cbTxBatch = 0;
+    return RTReqQueueProcess(pThis->hSlirpReqQueue, 0) == VINF_TRY_AGAIN;
+}
+
+/**
  * @interface_method_impl{PDMINETWORKUP,pfnBeginXmit}
  */
 static DECLCALLBACK(int) drvNATNetworkUp_BeginXmit(PPDMINETWORKUP pInterface, bool fOnWorkerThread)
@@ -426,11 +452,10 @@ static DECLCALLBACK(int) drvNATNetworkUp_BeginXmit(PPDMINETWORKUP pInterface, bo
     RT_NOREF(fOnWorkerThread);
     PDRVNAT pThis = RT_FROM_MEMBER(pInterface, DRVNAT, INetworkUp);
     int rc = RTCritSectTryEnter(&pThis->XmitLock);
+    /* Only the current sender can release XmitLock. There is no queued
+     * work here for the slirp thread to process on contention. */
     if (RT_FAILURE(rc))
-    {
         rc = VERR_TRY_AGAIN;
-        drvNATNotifyNATThread(pThis, "drvNATNetworkUp_BeginXmit");
-    }
     LogFlowFunc(("Beginning xmit...\n"));
     return rc;
 }
@@ -550,7 +575,7 @@ static DECLCALLBACK(int) drvNATNetworkUp_SendBuf(PPDMINETWORKUP pInterface, PPDM
     int rc;
     if (pThis->pSlirpThread->enmState == PDMTHREADSTATE_RUNNING)
     {
-        rc = RTReqQueueCallEx(pThis->hSlirpReqQueue, NULL /*ppReq*/, 0 /*cMillies*/, RTREQFLAGS_VOID | RTREQFLAGS_NO_WAIT,
+        rc = RTReqQueueCallEx(pThis->hSlirpReqQueue, NULL /*ppReq*/, 0 /*cMillies*/, RTREQFLAGS_IPRT_STATUS | RTREQFLAGS_NO_WAIT,
                               (PFNRT)drvNATSendWorker, 2, pThis, pSgBuf);
         if (RT_SUCCESS(rc))
         {
@@ -587,24 +612,46 @@ static void drvNATNotifyNATThread(PDRVNAT pThis, const char *pszWho)
 #endif
     Log3(("Notifying NAT Thread. Culprit: %s\n", pszWho));
 #ifdef RT_OS_WINDOWS
-    int cbWritten = send(pThis->ahWakeupSockPair[0], "", 1, NULL);
-    if (RT_LIKELY(cbWritten != SOCKET_ERROR))
-    {
-        /* Count how many bites we send down the socket */
-        ASMAtomicIncU64(&pThis->cbWakeupNotifs);
-    }
-    else
+    if (send(pThis->ahWakeupSockPair[0], "", 1, 0) == SOCKET_ERROR)
         Log4(("Notify NAT Thread Error %d\n", WSAGetLastError()));
 #else
-    /* kick poll() */
-    size_t cbIgnored;
-    int rc = RTPipeWrite(pThis->hPipeWrite, "", 1, &cbIgnored);
-    AssertRC(rc);
-    if (RT_SUCCESS(rc))
+    /* Publish work before notifying. Do not write one pipe byte per frame.
+     * The reader clears the flag before taking work, never after it. */
+    if (!ASMAtomicXchgBool(&pThis->fWakeupPending, true))
     {
-        /* Count how many bites we send down the socket */
-        ASMAtomicIncU64(&pThis->cbWakeupNotifs);
+        size_t cbWritten = 0;
+        int rc;
+        do
+            rc = RTPipeWrite(pThis->hPipeWrite, "", 1, &cbWritten);
+        while (rc == VERR_INTERRUPTED);
+        if (RT_FAILURE(rc) || cbWritten != 1)
+        {
+            ASMAtomicXchgBool(&pThis->fWakeupPending, false);
+            if (RT_FAILURE(rc))
+                LogRelMax(4, ("NAT: wakeup pipe write failed (%Rrc)\n", rc));
+        }
     }
+#endif
+}
+
+static void drvNATDrainWakeup(PDRVNAT pThis)
+{
+    char ch;
+#ifdef RT_OS_WINDOWS
+    /* Datagram socket, one byte per notification. */
+    if (recv(pThis->ahWakeupSockPair[1], &ch, 1, 0) == SOCKET_ERROR)
+        LogRelMax(4, ("NAT: wakeup socket read failed (%d)\n", WSAGetLastError()));
+#else
+    size_t cbRead = 0;
+    int rc;
+    do
+        rc = RTPipeRead(pThis->hPipeRead, &ch, 1, &cbRead);
+    while (rc == VERR_INTERRUPTED);
+    /* Also rearm after a short read. The following queue pass covers
+     * producers that saw the old flag while we were reading. */
+    ASMAtomicXchgBool(&pThis->fWakeupPending, false);
+    if (RT_FAILURE(rc))
+        LogRelMax(4, ("NAT: wakeup pipe read failed (%Rrc)\n", rc));
 #endif
 }
 
@@ -703,7 +750,8 @@ static DECLCALLBACK(int) drvNATAsyncIoThread(PPDMDRVINS pDrvIns, PPDMTHREAD pThr
 {
     PDRVNAT pThis = PDMINS_2_DATA(pDrvIns, PDRVNAT);
 
-    /* The first polling entry is for the control/wakeup pipe. */
+    /* Always register the control pipe at index zero, also on resume. */
+    pThis->cSockets = 0;
 #ifdef RT_OS_WINDOWS
     drvNAT_AddPollCb(pThis->ahWakeupSockPair[1], SLIRP_POLL_IN | SLIRP_POLL_HUP, pThis);
 #else
@@ -723,17 +771,14 @@ static DECLCALLBACK(int) drvNATAsyncIoThread(PPDMDRVINS pDrvIns, PPDMTHREAD pThr
     if (pThis->enmLinkStateWant != pThis->enmLinkState)
         drvNATNotifyLinkChangedWorker(pThis, pThis->enmLinkStateWant);
 
-    /*
-     * Polling loop.
-     */
+    /* Check existing work immediately on start/resume as well as after a yield. */
+    bool fMore = true;
     while (pThread->enmState == PDMTHREADSTATE_RUNNING)
     {
-        /*
-         * To prevent concurrent execution of sending/receiving threads
-         */
+        /* Keep the control pipe and rebuild the slirp socket set. */
         pThis->cSockets = 1;
 
-        uint32_t cMsTimeout = DRVNAT_DEFAULT_TIMEOUT;
+        uint32_t cMsTimeout = fMore ? 0 : DRVNAT_DEFAULT_TIMEOUT;
         slirp_pollfds_fill_socket(pThis->pSlirp, &cMsTimeout, drvNAT_AddPollCb /* SlirpAddPollCb */, pThis /* opaque */);
         cMsTimeout = drvNATTimersAdjustTimeoutDown(pThis, cMsTimeout);
         Log4Func(("Timeout adjust to: %d\n", cMsTimeout));
@@ -743,7 +788,7 @@ static DECLCALLBACK(int) drvNATAsyncIoThread(PPDMDRVINS pDrvIns, PPDMTHREAD pThr
 #else
         int cChangedFDs = poll(pThis->aPolls, pThis->cSockets, cMsTimeout);
 #endif
-        if (RT_LIKELY(!(cChangedFDs >= 0)))
+        if (RT_UNLIKELY(cChangedFDs < 0))
         {
             Log4Func(("Poll error\n"));
 #ifdef RT_OS_WINDOWS
@@ -754,7 +799,7 @@ static DECLCALLBACK(int) drvNATAsyncIoThread(PPDMDRVINS pDrvIns, PPDMTHREAD pThr
             if (errno == EINTR)
             {
                 Log2(("NAT: signal was caught while sleep on poll\n"));
-                /* No error, just process all outstanding requests but don't wait */
+                /* Process a batch without waiting. */
                 cChangedFDs = 0;
             }
 #endif
@@ -764,43 +809,17 @@ static DECLCALLBACK(int) drvNATAsyncIoThread(PPDMDRVINS pDrvIns, PPDMTHREAD pThr
         slirp_pollfds_poll(pThis->pSlirp, cChangedFDs < 0, drvNAT_GetREventsCb, pThis /* opaque */);
         Log4Func(("management pipe revents = %d\n", pThis->aPolls[0].revents));
 
-        /*
-         * Drain the control pipe if necessary.
-         *
-         * Note! drvNATSend is decoupled. We use a control pipe to track how
-         *       many times DrvNAT has been notified that there are packets to
-         *       process. Every time we find that there are, we will drain the
-         *       control pipe of all the notifications. If there is an error
-         *       on reading the pipe, we try again next time around.
-         */
-        if (pThis->aPolls[0].revents & (POLLIN|POLLRDNORM|POLLPRI|POLLRDBAND))   /* POLLPRI won't be seen with WSAPoll. */
-        {
-            Log4(("Draining control pipe.\n"));
-            char achBuf[1024];
-            size_t cbRead = 0;
-            uint64_t cbWakeupNotifs = ASMAtomicReadU64(&pThis->cbWakeupNotifs);
-            int rc = VINF_SUCCESS;
-#ifdef RT_OS_WINDOWS
-            cbRead = recv(pThis->ahWakeupSockPair[1], &achBuf[0], RT_MIN(cbWakeupNotifs, sizeof(achBuf)), NULL);
-            int iError = WSAGetLastError();
-            if(RT_LIKELY(!(cbRead != SOCKET_ERROR)))
-            {
-                LogRelFunc(("Wakeup socket read error in poll loop: %d\n", iError));
-                rc = VERR_PIPE_IO_ERROR;
-            }
-#else
-            rc = RTPipeRead(pThis->hPipeRead, &achBuf[0], RT_MIN(cbWakeupNotifs, sizeof(achBuf)), &cbRead);
-            if (RT_FAILURE(rc))
-                LogRelFunc(("Wakup socket read error in poll loop (%Rrc)\n", rc));
-#endif
-            if(RT_SUCCESS(rc))
-                ASMAtomicSubU64(&pThis->cbWakeupNotifs, cbRead);
-        }
+        if (cChangedFDs > 0 && (pThis->aPolls[0].revents & (POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND)))
+            drvNATDrainWakeup(pThis);
 
-        /* process _all_ outstanding requests but don't wait */
-        RTReqQueueProcess(pThis->hSlirpReqQueue, 0);
+        fMore = drvNATProcessBatch(pThis);
         drvNATTimersRunExpired(pThis);
     }
+
+    /* Do not strand synchronous management requests behind a yielded batch
+     * on suspend. SendBuf no longer admits TX when this thread stops. */
+    while (fMore)
+        fMore = drvNATProcessBatch(pThis);
 
     LogFlowFunc(("Exiting poll loop...\n"));
 
@@ -1583,9 +1602,6 @@ static DECLCALLBACK(void) drvNATDestruct(PPDMDRVINS pDrvIns)
     RTSemEventDestroy(pThis->hEventRecv);
     pThis->hEventRecv = NIL_RTSEMEVENT;
 
-    if (RTCritSectIsInitialized(&pThis->DevAccessLock))
-        RTCritSectDelete(&pThis->DevAccessLock);
-
     if (RTCritSectIsInitialized(&pThis->XmitLock))
         RTCritSectDelete(&pThis->XmitLock);
 
@@ -1618,6 +1634,7 @@ static DECLCALLBACK(int) drvNATConstruct(PPDMDRVINS pDrvIns, PCFGMNODE pCfg, uin
 #ifndef RT_OS_WINDOWS
     pThis->hPipeRead                    = NIL_RTPIPE;
     pThis->hPipeWrite                   = NIL_RTPIPE;
+    pThis->fWakeupPending               = false;
 #endif
     pThis->cSockets                     = 0;
     pThis->pTimerHead                   = NULL;
@@ -1871,9 +1888,6 @@ static DECLCALLBACK(int) drvNATConstruct(PPDMDRVINS pDrvIns, PCFGMNODE pCfg, uin
     rc = RTSemEventCreate(&pThis->hEventRecv);
     AssertRCReturn(rc, rc);
 
-    rc = RTCritSectInit(&pThis->DevAccessLock);
-    AssertRCReturn(rc, rc);
-
     rc = RTCritSectInit(&pThis->XmitLock);
     AssertRCReturn(rc, rc);
 
@@ -1901,8 +1915,6 @@ static DECLCALLBACK(int) drvNATConstruct(PPDMDRVINS pDrvIns, PCFGMNODE pCfg, uin
     rc = RTPipeCreate(&pThis->hPipeRead, &pThis->hPipeWrite, 0 /*fFlags*/);
     AssertRCReturn(rc, rc);
 #endif
-    /* initalize the notifier counter */
-    pThis->cbWakeupNotifs = 0;
 
     rc = PDMDrvHlpThreadCreate(pDrvIns, &pThis->pSlirpThread, pThis, drvNATAsyncIoThread,
                                drvNATAsyncIoWakeup, 256 * _1K, RTTHREADTYPE_IO, "NAT");

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Run the production virtio TX worker and NAT RX callbacks against fake PDM I/O."""
+"""Run the production virtio-net and NAT workers against fake PDM I/O."""
 import os
 from pathlib import Path
 import shutil
@@ -20,8 +20,18 @@ def function(source, signature):
 
 parts = [line for line in (tx + "\n" + nat).splitlines()
          if line.startswith(("#define VIRTIONET_MAX_FRAME_SIZE ", "#define DRVNAT_MAX_RX_",
-                             "#define IPV4_MAX_MTU "))]
+                             "#define DRVNAT_TX_BATCH_", "#define IPV4_MAX_MTU "))]
 parts.extend([
+    function(tx, "int virtioNetR3CheckRxBufsAvail("),
+    function(tx, "bool virtioNetR3AreRxBufsAvail("),
+    function(tx, "DECLCALLBACK(int) virtioNetR3NetworkDown_WaitReceiveAvail("),
+    function(nat, "DECLCALLBACK(int) drvNATSendWorker("),
+    function(nat, "bool drvNATProcessBatch("),
+    function(nat, "void drvNATNotifyNATThread(PDRVNAT pThis, const char *pszWho)\n{"),
+    function(nat, "void drvNATDrainWakeup("),
+    function(nat, "DECLCALLBACK(int) drvNATNetworkUp_BeginXmit("),
+    function(nat, "DECLCALLBACK(void) drvNATNetworkUp_EndXmit("),
+    function(nat, "DECLCALLBACK(int) drvNATAsyncIoThread("),
     function(tx, "int virtioNetR3ReadVirtioTxPktHdr("),
     function(tx, "int virtioNetR3TransmitOne("),
     function(tx, "int virtioNetR3TransmitPkts("),
@@ -33,6 +43,10 @@ parts.extend([
     function(nat, "ssize_t drvNAT_SendPacketCb("),
 ])
 
+# A void request silently discards the worker's yield status.
+submit = function(nat, "DECLCALLBACK(int) drvNATNetworkUp_SendBuf(")
+assert "RTREQFLAGS_IPRT_STATUS | RTREQFLAGS_NO_WAIT" in submit
+assert "(PFNRT)drvNATSendWorker" in submit
 with tempfile.TemporaryDirectory() as tmp:
     code = (here / "tstVirtioNat.cpp").read_text(encoding="utf-8")
     Path(tmp, "test.cpp").write_text(code.replace('#include "callbacks.inc"', "\n\n".join(parts)), encoding="utf-8")

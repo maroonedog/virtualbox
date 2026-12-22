@@ -36,6 +36,19 @@ struct RTNETTCP { uint8_t ab[20]; };
 #define RT_INDEFINITE_WAIT UINT32_MAX
 #define Log(...)
 #define LogFunc(...)
+#define Log8Func(...)
+#define Log8(...) do {} while (0)
+#define Log2(...)
+#define Log3(...)
+#define Log4(...)
+#define Log4Func(...)
+#define LogFlowFunc(...)
+#define LogRelMax(...)
+#define VERR_INVALID_STATE -13
+#define VINF_TRY_AGAIN 52
+#define RXQIDX(i) (i)
+#define ASMMemoryFence() std::atomic_thread_fence(std::memory_order_seq_cst)
+using RTMSINTERVAL = uint32_t;
 #define Log10(...)
 #define Log10Func(...)
 #define Assert(x) assert(x)
@@ -68,8 +81,9 @@ struct RTNETTCP { uint8_t ab[20]; };
 #define ASMAtomicDecU32(a) --*(a)
 #define ASMAtomicWriteBool(a,b) *(a) = b
 #define ASMAtomicReadBool(a) (*(a))
-#define ASMAtomicXchgBool(a,b) std::exchange(*(a),b)
 #include <utility>
+static bool ASMAtomicXchgBool(bool *v, bool b) { return std::exchange(*v, b); }
+static bool ASMAtomicXchgBool(std::atomic<bool> *v, bool b) { return v->exchange(b); }
 static bool ASMAtomicCmpXchgU32(std::atomic<unsigned> *a, unsigned v, unsigned c)
 {
     return a->compare_exchange_strong(c, v);
@@ -104,6 +118,8 @@ using PPDMTHREAD = Thread *;
 struct Dev
 {
     Core Virtio{};
+    int cVirtqPairs = 1, hEventRxDescAvail = 2;
+    bool fLeafWantsEmptyRxBufs = false;
     Queue aVirtqs[1]{};
     Worker aWorkers[1]{};
     bool fVirtioReady = true, fCableConnected = true;
@@ -163,14 +179,38 @@ struct Drv
     }
 } drv;
 using PPDMINETWORKUP = Drv *;
-struct CC { Drv *pDrv; } cc = {&drv};
+struct CC { Drv *pDrv; Dev *pDevIns = nullptr; } cc = {&drv};
+using PPDMINETWORKDOWN = CC *;
+using VIRTIONETCC = CC;
+#define RT_FROM_MEMBER(p,t,m) static_cast<t *>(p)
+#define virtioNetIsOperational(p,d) ((p)->fVirtioReady)
+#define virtioCoreIsVirtqEnabled(p,i) true
+static bool refillOnArm;
+static unsigned notifyWrites, clockReads;
+static uint64_t nowMs;
+static uint64_t RTTimeMilliTS() { ++clockReads; return nowMs; }
+static void setNotify(bool value)
+{
+    ++notifyWrites;
+    notify = value;
+    if (value && std::exchange(refillOnArm, false))
+        pending = 1;
+}
 using PVIRTIONETCC = CC *;
 #define PDMDEVINS_2_DATA(p,t) p
 #define PDMDEVINS_2_DATA_CC(p,t) (&cc)
-#define IS_VIRTQ_EMPTY(...) (!pending)
+static bool enqueueAfterEmptyCheck;
+static bool queueEmpty()
+{
+    bool const empty = !pending;
+    if (empty && std::exchange(enqueueAfterEmptyCheck, false))
+        pending = 1; /* Guest posted without a kick before fSleeping was set. */
+    return empty;
+}
+#define IS_VIRTQ_EMPTY(...) queueEmpty()
 #define virtioCoreVirtqAvailBufCount(...) pending
 #define virtioNetR3SetWriteLed(p,v) led = v
-#define virtioCoreVirtqEnableNotify(p,q,v) notify = v
+#define virtioCoreVirtqEnableNotify(p,q,v) setNotify(v)
 #define virtioCoreR3VirtqAvailBufNext(...) (++nextCalls, nextRc ? nextRc : (--pending, 0))
 #define virtioCoreR3VirtqUsedBufPut(...) (++putCalls, putRc ? putRc : (++used, 0))
 #define virtioCoreVirtqUsedRingSync(...) (++syncCalls, syncRc)
@@ -203,9 +243,33 @@ static void RTThreadSleep(unsigned ms)
     assert(!locked && !led && pending && delays.size() < 20);
     delays.push_back(ms);
 }
-static int PDMDevHlpSUPSemEventWaitNoResume(Dev *, int, unsigned)
+enum RxMode { TIMEOUT, LOST_KICK, SPURIOUS, SUSPEND, FAILED };
+static RxMode rxMode;
+static std::vector<unsigned> waits;
+static int PDMDevHlpSUPSemEventWaitNoResume(Dev *d, int event, unsigned ms)
 {
     assert(!pending);
+    if (event == d->hEventRxDescAvail)
+    {
+        assert(d->fLeafWantsEmptyRxBufs && notify && ms && ms <= 16 && waits.size() < 10);
+        waits.push_back(ms);
+        if (rxMode == SUSPEND)
+        {
+            d->fVirtioReady = false;
+            return VERR_INTERRUPTED;
+        }
+        if (rxMode == FAILED)
+            return VERR_INVALID_STATE;
+        if (rxMode == SPURIOUS && ms > 2)
+        {
+            nowMs += 2;
+            return waits.size() % 2 ? VINF_SUCCESS : VERR_INTERRUPTED;
+        }
+        if (rxMode == LOST_KICK)
+            pending = 1;
+        nowMs += ms;
+        return VERR_TIMEOUT;
+    }
     worker.enmState = 2;
     return 0;
 }
@@ -224,28 +288,127 @@ struct Down
 {
     int waitRc = 0;
     unsigned received = 0;
-    int pfnWaitReceiveAvail(Down *, unsigned) { return waitRc; }
+    bool *stopOnWait = nullptr;
+    int timeouts = 0;
+    int pfnWaitReceiveAvail(Down *, unsigned ms)
+    {
+        assert(ms == 32);
+        if (stopOnWait)
+            *stopOnWait = true;
+        if (timeouts)
+        {
+            --timeouts;
+            return VERR_TIMEOUT;
+        }
+        return waitRc;
+    }
     int pfnReceive(Down *, void *, size_t) { ++received; return 0; }
 } down;
-struct NAT
+struct NAT : Drv
 {
+    bool XmitLock = false;
     Thread *pSlirpThread;
+    std::atomic<bool> fWakeupPending{false};
+    unsigned cTxBatch = 0, cSockets = 0;
+    size_t cbTxBatch = 0;
+    int hSlirpReqQueue = 1, hRecvReqQueue = 2;
+    int enmLinkState = 0, enmLinkStateWant = 0;
+    unsigned StatConsumerFalse = 0;
+    struct { int revents; } aPolls[1]{};
     bool fRxStopping = false;
     std::atomic<unsigned> StatNATRecvWakeups{0};
     Down *pIAboveNet = &down;
     std::atomic<unsigned> cPkts{0}, StatQueuePktSent{0}, StatQueuePktDropped{0};
 };
+using DRVNAT = NAT;
 using PDRVNAT = NAT *;
-#define RTCritSectEnter(...) 0
-#define RTCritSectLeave(...) 0
+static int RTCritSectTryEnter(bool *held) { return std::exchange(*held, true) ? VERR_INVALID_STATE : VINF_SUCCESS; }
+static void RTCritSectLeave(bool *held) { assert(std::exchange(*held, false)); }
+/* Fake the POSIX pipe even when the standalone tests are run on Windows. */
+static std::atomic<unsigned> pipeBytes{0}, writes{0};
+static int writeError, readError;
+static int pipeWrite(size_t *cb)
+{
+    ++writes;
+    if (writeError)
+        return std::exchange(writeError, 0);
+    ++pipeBytes;
+    *cb = 1;
+    return 0;
+}
+static NAT *duringDrain;
+static int pipeRead(size_t *cb);
+#define RTPipeWrite(h,b,n,p) pipeWrite(p)
+#define RTPipeRead(h,b,n,p) pipeRead(p)
+using RTHCINTPTR = intptr_t;
+#define RTPipeToNative(h) 4
+#define DRVNAT_DEFAULT_TIMEOUT 1000
+#define POLLIN 1
+#define POLLRDNORM 2
+#define POLLPRI 4
+#define POLLRDBAND 8
+#define drvNAT_AddPollCb(fd,events,n) assert((n)->cSockets++ == 0)
+#define drvNATNotifyLinkChangedWorker(...) abort()
+#define slirp_pollfds_fill_socket(...) ((void)0)
+#define slirp_pollfds_poll(...) (++socketChecks)
+#define drvNATTimersAdjustTimeoutDown(p,ms) (ms)
+#define drvNATTimersRunExpired(p) (++timerChecks)
+static unsigned socketChecks, timerChecks, sendCount, stopAt;
+static std::vector<unsigned> pollMs;
+static std::vector<SG> requests;
+static int fakePoll(NAT *n, Thread *t, unsigned ms)
+{
+    assert(pollMs.size() < 20 && n->cSockets == 1);
+    pollMs.push_back(ms);
+    if (pollMs.size() == stopAt)
+        t->enmState = 2;
+    n->aPolls[0].revents = pipeBytes ? POLLIN : 0;
+    return pipeBytes ? 1 : 0;
+}
+#define poll(fds,count,ms) fakePoll(pThis, pThread, ms)
+static void drvNATSendFrame(NAT *, SG *p) { assert(p == &requests[sendCount++]); }
+static int processQueue(NAT *n, int q);
 using PPDMDRVINS = NAT *;
 #define PDMINS_2_DATA(p,t) p
 #define RTSemEventSignal(...) (++wakes, 0)
-#define RTReqQueueProcess(...) assert(!pThis->fRxStopping)
+#define RTReqQueueProcess(q,t) processQueue(pThis,q)
 #define RTSemEventWait(...) pThread->enmState = 2
 #define RTReqQueueCallEx(q,r,t,f,fn,n,ctx,buf,cb) enqueue(ctx,buf,cb)
 static int enqueue(NAT *, void *, size_t);
 #include "callbacks.inc"
+#undef poll
+
+static int pipeRead(size_t *cb)
+{
+    if (readError)
+        return std::exchange(readError, 0);
+    assert(pipeBytes == 1);
+    --pipeBytes;
+    *cb = 1;
+    if (duringDrain)
+    {
+        requests.push_back(requests.front());
+        drvNATNotifyNATThread(duringDrain, "concurrent producer");
+        duringDrain = nullptr;
+    }
+    return 0;
+}
+
+static int processQueue(NAT *n, int q)
+{
+    if (q == n->hRecvReqQueue)
+    {
+        assert(!n->fRxStopping);
+        return VERR_TIMEOUT;
+    }
+    while (sendCount < requests.size())
+    {
+        int rc = drvNATSendWorker(n, &requests[sendCount]);
+        if (rc != VINF_SUCCESS)
+            return rc;
+    }
+    return VERR_TIMEOUT;
+}
 
 static std::mutex queueLock;
 static std::vector<void *> queue;
@@ -338,7 +501,14 @@ static void testTx()
     putCalls = syncCalls = 0;
     pending = 1;
     assert(tx() == VERR_NOT_AVAILABLE && !putCalls && !syncCalls);
-    puts("PASS: TX lock cleanup, split copies, consumed failures, retry timing and recovery");
+    assert(!d.aWorkers[0].fSleeping);
+    pending = nextRc = 0;
+    int const before = sent;
+    worker.enmState = PDMTHREADSTATE_RUNNING;
+    enqueueAfterEmptyCheck = true;
+    assert(virtioNetR3WorkerThread(&d, &worker) == 0);
+    assert(!enqueueAfterEmptyCheck && !pending && sent == before + 1 && !d.aWorkers[0].fSleeping);
+    puts("PASS: TX lock cleanup, split copies, consumed failures, retry timing and refill before sleep");
 }
 
 static void testRx()
@@ -387,8 +557,116 @@ static void testRx()
     puts("PASS: NAT stop, allocation/enqueue failures, early completion, concurrent limit and drain");
 }
 
+static void testRxWait()
+{
+    Dev d;
+    cc.pDevIns = &d;
+    auto wait = [&](unsigned ms, RxMode mode) {
+        rxMode = mode;
+        nowMs = 0;
+        waits.clear();
+        int rc = virtioNetR3NetworkDown_WaitReceiveAvail(&cc, ms);
+        assert(!d.fLeafWantsEmptyRxBufs);
+        return rc;
+    };
+    pending = 1;
+    notifyWrites = clockReads = 0;
+    assert(wait(1, TIMEOUT) == VINF_SUCCESS && !notify && !clockReads && waits.empty());
+    assert(virtioNetR3CheckRxBufsAvail(&d, &d, d.aVirtqs, false) == 0 && notifyWrites == 1);
+    pending = 0;
+    assert(wait(0, TIMEOUT) == VERR_NET_NO_BUFFER_SPACE && notify && waits.empty());
+    refillOnArm = true;
+    assert(wait(5, TIMEOUT) == 0 && waits.empty() && !notify);
+    pending = 0;
+    assert(wait(7, SPURIOUS) == VERR_TIMEOUT && nowMs == 7);
+    assert((waits == std::vector<unsigned>{7,5,3,1}));
+    assert(wait(35, TIMEOUT) == VERR_TIMEOUT && nowMs == 35);
+    assert((waits == std::vector<unsigned>{16,16,3}));
+    assert(wait(RT_INDEFINITE_WAIT, LOST_KICK) == 0 && nowMs == 16 && !notify);
+    pending = 0;
+    assert(wait(4, FAILED) == VERR_INVALID_STATE);
+    assert(wait(RT_INDEFINITE_WAIT, SUSPEND) == VERR_INTERRUPTED);
+    cc.pDevIns = nullptr;
+    puts("PASS: RX fast path, refill during arm, deadlines, spurious signals, missed kick and suspend");
+}
+
+static void testNatPoll()
+{
+    NAT n;
+    Thread t;
+    n.pSlirpThread = &t;
+    assert(drvNATNetworkUp_BeginXmit(&n, true) == 0);
+    assert(drvNATNetworkUp_BeginXmit(&n, false) == VERR_TRY_AGAIN && !writes);
+    drvNATNetworkUp_EndXmit(&n);
+    assert(drvNATNetworkUp_BeginXmit(&n, false) == 0);
+    drvNATNetworkUp_EndXmit(&n);
+    std::vector<std::thread> producers;
+    for (int i = 0; i < 4; ++i)
+        producers.emplace_back([&]() {
+            for (int j = 0; j < 256; ++j)
+                drvNATNotifyNATThread(&n, "burst");
+        });
+    for (auto &p : producers)
+        p.join();
+    assert(pipeBytes == 1 && writes == 1);
+    readError = VERR_INTERRUPTED;
+    drvNATDrainWakeup(&n);
+    assert(!n.fWakeupPending && !pipeBytes && writes == 1);
+    writeError = VERR_INVALID_STATE;
+    drvNATNotifyNATThread(&n, "failed write");
+    assert(!n.fWakeupPending);
+    writeError = VERR_INTERRUPTED;
+    drvNATNotifyNATThread(&n, "retry");
+    assert(n.fWakeupPending && pipeBytes == 1);
+    auto run = [&](unsigned count, unsigned size, unsigned passes) {
+        requests.assign(count - (duringDrain ? 1 : 0), SG{});
+        for (auto &r : requests)
+            r.cbUsed = size;
+        sendCount = timerChecks = socketChecks = 0;
+        stopAt = passes;
+        pollMs.clear();
+        t.enmState = PDMTHREADSTATE_RUNNING;
+        n.cSockets = 12;
+        assert(drvNATAsyncIoThread(&n, &t) == 0);
+        assert(sendCount == count && timerChecks == passes && socketChecks == passes);
+        assert(!n.fWakeupPending && !pipeBytes);
+    };
+    duringDrain = &n; /* The last request arrives between pipe read and rearm. */
+    run(129, 100, 4);
+    assert(!duringDrain && writes == 4);
+    assert((pollMs == std::vector<unsigned>{0,0,0,1000}));
+    run(5, 65536, 4);
+    assert((pollMs == std::vector<unsigned>{0,0,0,1000}));
+    run(200, 100, 1); /* suspend during the first burst, drain remainder */
+    printf("PASS: 1024 concurrent notifications -> 1 write, TX fairness, GSO budget and stop drain\n");
+}
+
+static void testNatWait()
+{
+    NAT n;
+    Thread producer;
+    n.pSlirpThread = &producer;
+    synchronous = true;
+    unsigned before = down.received;
+    down.timeouts = 2;
+    assert(drvNAT_SendPacketCb(frame, sizeof(frame), &n) == sizeof(frame));
+    assert(!n.cPkts && !live && down.received == before + 1);
+    down.stopOnWait = &n.fRxStopping;
+    down.timeouts = 1;
+    assert(drvNAT_SendPacketCb(frame, sizeof(frame), &n) == sizeof(frame));
+    assert(!n.cPkts && !live && down.received == before + 1 && n.StatConsumerFalse == 1);
+    n.fRxStopping = false;
+    assert(drvNAT_SendPacketCb(frame, sizeof(frame), &n) == sizeof(frame));
+    assert(!n.cPkts && !live && down.received == before + 1 && n.StatConsumerFalse == 2);
+    down.stopOnWait = nullptr;
+    puts("PASS: NAT preserves a waiting frame and checks stop before delivery");
+}
+
 int main()
 {
     testTx();
     testRx();
+    testRxWait();
+    testNatPoll();
+    testNatWait();
 }
