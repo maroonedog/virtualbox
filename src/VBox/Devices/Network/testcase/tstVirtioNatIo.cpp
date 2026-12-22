@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -20,8 +21,24 @@ struct Slirp
     void *opaque;
     uint32_t time_fasttimo, last_slowtimo;
     bool do_slowtimo;
+    int if_mtu = 1500, if_mru = 1500, if_mtu_v6 = 1500, if_mru_v6 = 1500;
 };
-struct socket { int s, so_state; };
+struct socket { int s, so_state; Slirp *slirp; int so_ffamily; };
+struct tcpcb { struct socket *t_socket; int t_maxseg, snd_cwnd; };
+struct iovec { size_t iov_len; };
+struct tcphdr { char data[20]; };
+struct ip { char data[20]; };
+struct ip6 { char data[40]; };
+#define VBOX
+#define AF_INET 2
+#define AF_INET6 10
+#define DEBUG_CALL(...)
+#define DEBUG_ARG(...)
+#define DEBUG_MISC(...)
+#define g_assert_not_reached() abort()
+#define MAX(x,y) ((x) > (y) ? (x) : (y))
+#define TCP_MAXSEG_MAX 32768
+#define sbreserve(...) ((void)0)
 #define SS_ISFCONNECTING 1
 #define SS_NOFDREF 2
 #define SS_PERSISTENT_MASK 4
@@ -193,7 +210,25 @@ void testNatIo()
     s.time_fasttimo = 0;
     s.last_slowtimo = UINT32_MAX - 2;
     assert(wait(1) == 495);
-    struct socket so{1, SS_ISFCONNECTING};
+    struct socket so{1, SS_ISFCONNECTING, &s, AF_INET};
+    struct tcpcb tp{&so, 1460, 0};
+    assert(tcp_mss(&tp, 1460) == 1460);
+    s.if_mtu = 1400;
+    assert(tcp_mss(&tp, 1460) == 1360 && tp.t_maxseg == 1360);
+    s.if_mru = 1300;
+    assert(tcp_mss(&tp, 1460) == 1260 && tcp_mss(&tp, 1200) == 1200);
+    so.so_ffamily = AF_INET6;
+    assert(tcp_mss(&tp, 1460) == 1440);
+    iovec spans[2] = {{90 * 1460}, {0}};
+    assert(slirp_limit_tcp_read(spans, 1, 90 * 1460, 1460) == 1 && spans[0].iov_len == 22 * 1460);
+    spans[0].iov_len = 32768;
+    assert(slirp_limit_tcp_read(spans, 1, 32768, 512) == 1 && spans[0].iov_len == 32 * 512);
+    spans[0].iov_len = 17;
+    spans[1].iov_len = 65536;
+    assert(slirp_limit_tcp_read(spans, 2, 65553, 1460) == 2 && spans[1].iov_len == 22 * 1460 - 17);
+    spans[1].iov_len = 30;
+    assert(slirp_limit_tcp_read(spans, 2, 47, 1460) == 2 && spans[1].iov_len == 30);
+    puts("PASS: IPv4/IPv6 MTU, peer MSS and shared TCP reads including wrap (90 -> 22 segments)");
     queryError = EINTR;
     assert(!slirp_connect_complete(&so) && so.so_state == SS_ISFCONNECTING);
     for (int error : {EINPROGRESS, EAGAIN, EALREADY, ENOTCONN})

@@ -100,20 +100,26 @@
 
 #define IPV4_MAX_MTU 65521
 #define IPV4_MIN_MTU 68
-/** Bound outstanding guest deliveries, including the frame blocked on RX.
- * 512 standard frames are about 760 KiB. Allow jumbo MTUs up to the IPv4
- * limit plus link headers, but never block the slirp poll/timer thread. */
+/* Keep the existing packet limits for small frames. A byte ceiling also
+ * bounds jumbo traffic. Stop reading at two 128 KiB slirp socket windows,
+ * leaving room for the current read, ACKs and locally generated replies. */
 #define DRVNAT_MAX_RX_PACKETS 512
-/* Leave room for in-progress reads, replies and control traffic. */
+#define DRVNAT_MAX_RX_FRAME   (IPV4_MAX_MTU + 64)
+#define DRVNAT_MAX_RX_BYTES   (768 * 1024)
 #define DRVNAT_RX_PAUSE       384
 #define DRVNAT_RX_RESUME      256
-/* Limit queued work to two polling batches, including GSO allocations. */
-#define DRVNAT_TX_PACKETS     (2 * DRVNAT_TX_BATCH_FRAMES)
-#define DRVNAT_TX_BYTES       (2 * DRVNAT_TX_BATCH_BYTES)
-#define DRVNAT_MAX_RX_FRAME   (IPV4_MAX_MTU + 64)
-/** Revisit slirp sockets and TCP timers between TX batches, including GSO. */
+#define DRVNAT_RX_PAUSE_BYTES (256 * 1024)
+#define DRVNAT_RX_RESUME_BYTES (128 * 1024)
+/* The admission limits charge allocations. The poll budget counts actual
+ * wire segments and headers, not just the original GSO request. */
 #define DRVNAT_TX_BATCH_FRAMES 64
 #define DRVNAT_TX_BATCH_BYTES  (128 * 1024)
+#define DRVNAT_TX_BATCH_NS     UINT64_C(1000000)
+#define DRVNAT_TX_PACKETS      (2 * DRVNAT_TX_BATCH_FRAMES)
+#define DRVNAT_TX_BYTES        (2 * DRVNAT_TX_BATCH_BYTES)
+AssertCompile(DRVNAT_RX_RESUME < DRVNAT_RX_PAUSE && DRVNAT_RX_PAUSE < DRVNAT_MAX_RX_PACKETS);
+AssertCompile(DRVNAT_RX_RESUME_BYTES < DRVNAT_RX_PAUSE_BYTES);
+AssertCompile(DRVNAT_RX_PAUSE_BYTES + DRVNAT_MAX_RX_FRAME <= DRVNAT_MAX_RX_BYTES);
 
 #if RT_CLANG_PREREQ(3, 4) /* Most of the defined functions are not used. */
 # pragma clang diagnostic push
@@ -187,10 +193,20 @@ typedef struct DRVNAT
     /** TX budget used by the NAT thread only. */
     uint32_t                cTxBatch;
     size_t                  cbTxBatch;
+    uint64_t                nsTxBatchStart;
+    /** Unfinished GSO stays ahead of the request FIFO and keeps its credits. */
+    PPDMSCATTERGATHER       pTxContinuation;
+    uint32_t                iTxNextSeg;
 
 #define DRV_PROFILE_COUNTER(name, dsc)     STAMPROFILE Stat ## name
 #define DRV_COUNTING_COUNTER(name, dsc)    STAMCOUNTER Stat ## name
 #include "slirp/counters.h"
+
+    STAMCOUNTER             StatRxByteLimit;
+    STAMCOUNTER             StatRxPauses;
+    STAMCOUNTER             StatTxPressure;
+    STAMCOUNTER             StatTxTimeYields;
+    STAMCOUNTER             StatTxGsoYields;
 
     /** thread delivering packets for receiving by the guest */
     PPDMTHREAD              pRecvThread;
@@ -200,10 +216,13 @@ typedef struct DRVNAT
     RTREQQUEUE              hRecvReqQueue;
     /** Number of in-flight packets. */
     volatile uint32_t       cPkts;
+    volatile uint32_t       cbRxPending;
+    /** One event covers all published requests up to the next drain. */
+    volatile bool           fRxWakePending;
     /** Stop accepting frames before waiting for the RX thread to suspend. */
     volatile bool           fRxStopping;
     /** Only the slirp poll thread changes the read mask. */
-    bool                    fRxThrottled;
+    volatile bool           fRxThrottled;
     volatile bool           fTxBlocked;
     /** Publish pressure only after EndXmit releases the sender lock. */
     bool                    fTxNotifyOnEnd;
@@ -275,9 +294,10 @@ static DECLCALLBACK(int) drvNATRecv(PPDMDRVINS pDrvIns, PPDMTHREAD pThread)
     ASMAtomicWriteBool(&pThis->fRxStopping, false);
     while (pThread->enmState == PDMTHREADSTATE_RUNNING)
     {
+        /* Rearm before draining. Work published before this exchange is
+         * covered by this pass. Later publishers leave a wakeup for us. */
+        ASMAtomicXchgBool(&pThis->fRxWakePending, false);
         RTReqQueueProcess(pThis->hRecvReqQueue, 0);
-        /* Each successful enqueue signals hEventRecv. A reservation alone
-         * does not imply there is work and must not make this thread spin. */
         if (pThread->enmState == PDMTHREADSTATE_RUNNING)
             RTSemEventWait(pThis->hEventRecv, RT_INDEFINITE_WAIT);
     }
@@ -287,7 +307,10 @@ static DECLCALLBACK(int) drvNATRecv(PPDMDRVINS pDrvIns, PPDMTHREAD pThread)
 
 static int drvNATRecvSignal(PDRVNAT pThis)
 {
-    return RTSemEventSignal(pThis->hEventRecv);
+    int rc = RTSemEventSignal(pThis->hEventRecv);
+    if (RT_FAILURE(rc))
+        rc = RTSemEventSignal(pThis->hEventRecv);
+    return rc;
 }
 
 /** @callback_method_impl{FNPDMTHREADWAKEUPDRV} */
@@ -299,6 +322,19 @@ static DECLCALLBACK(int) drvNATRecvWakeup(PPDMDRVINS pDrvIns, PPDMTHREAD pThread
      * processes requests appended while draining, so close admission first. */
     ASMAtomicWriteBool(&pThis->fRxStopping, true);
     return drvNATRecvSignal(pThis);
+}
+
+/* Return both credits even on allocation failure or shutdown. A large
+ * frame can cross the resume threshold without hitting it exactly. */
+static void drvNATReleaseRx(PDRVNAT pThis, size_t cb)
+{
+    uint32_t const cbOld = ASMAtomicSubU32(&pThis->cbRxPending, (uint32_t)cb);
+    uint32_t const cLeft = ASMAtomicDecU32(&pThis->cPkts);
+    if (   (   cLeft == DRVNAT_RX_RESUME
+            || (cbOld > DRVNAT_RX_RESUME_BYTES && cbOld - cb <= DRVNAT_RX_RESUME_BYTES))
+        && ASMAtomicReadBool(&pThis->fRxThrottled)
+        && !ASMAtomicReadBool(&pThis->fRxStopping))
+        drvNATNotifyNATThread(pThis, "RX space");
 }
 
 /**
@@ -317,7 +353,7 @@ static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
     if (ASMAtomicReadBool(&pThis->fRxStopping))
     {
         RTMemFree(pBuf);
-        ASMAtomicDecU32(&pThis->cPkts);
+        drvNATReleaseRx(pThis, cb);
         return;
     }
     STAM_PROFILE_START(&pThis->StatNATRecv, a);
@@ -353,8 +389,7 @@ static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
     }
 
     RTMemFree(pBuf);
-    if (ASMAtomicDecU32(&pThis->cPkts) == DRVNAT_RX_RESUME && !ASMAtomicReadBool(&pThis->fRxStopping))
-        drvNATNotifyNATThread(pThis, "RX space");
+    drvNATReleaseRx(pThis, cb);
     STAM_PROFILE_STOP(&pThis->StatNATRecv, a);
 }
 
@@ -388,82 +423,69 @@ static void drvNATFreeSgBuf(PDRVNAT pThis, PPDMSCATTERGATHER pSgBuf)
     RTMemFree(pSgBuf);
 }
 
-/**
- * Worker function for drvNATSend().
- *
- * @param   pThis               Pointer to the NAT instance.
- * @param   pSgBuf              The scatter/gather buffer.
- *
- * @thread  NAT
- */
-static void drvNATSendFrame(PDRVNAT pThis, PPDMSCATTERGATHER pSgBuf)
+/** Check elapsed time every eight wire frames. A slow batch must let
+ * socket I/O and TCP timers progress. */
+static bool drvNATTxBudgetUsed(PDRVNAT pThis, size_t cb)
 {
-    LogFlowFunc(("pThis=%p pSgBuf=%p\n", pThis, pSgBuf));
-
-    if (pThis->enmLinkState != PDMNETWORKLINKSTATE_UP)
+    pThis->cbTxBatch += cb;
+    if (++pThis->cTxBatch >= DRVNAT_TX_BATCH_FRAMES || pThis->cbTxBatch >= DRVNAT_TX_BATCH_BYTES)
+        return true;
+    if (   !(pThis->cTxBatch & 7)
+        && RTTimeNanoTS() - pThis->nsTxBatchStart >= DRVNAT_TX_BATCH_NS)
     {
-        drvNATFreeSgBuf(pThis, pSgBuf);
-        LogFlowFuncLeave();
-        return;
+        STAM_REL_COUNTER_INC(&pThis->StatTxTimeYields);
+        return true;
     }
-
-    if (pSgBuf->pvAllocator)
-    {
-        /*
-         * A normal frame.
-         */
-        LogFlowFunc(("Normal Frame -> pvAllocator=%p LB %#zx\n", pSgBuf->pvAllocator, pSgBuf->cbUsed));
-        slirp_input(pThis->pSlirp, (uint8_t const *)pSgBuf->pvAllocator, (int)pSgBuf->cbUsed);
-        drvNATFreeSgBuf(pThis, pSgBuf);
-        LogFlowFuncLeave();
-        return;
-    }
-
-    /*
-     * Do segmentation offloading.
-     * Do not attempt to segment frames with invalid GSO parameters.
-     */
-    PCPDMNETWORKGSO pGso = (PCPDMNETWORKGSO)pSgBuf->pvUser;
-    if (PDMNetGsoIsValid(pGso, sizeof(*pGso), pSgBuf->cbUsed))
-    {
-        uint32_t const cSegs = PDMNetGsoCalcSegmentCount(pGso, pSgBuf->cbUsed);
-        Assert(cSegs > 1);
-        uint8_t pbSeg[DRVNAT_MAXFRAMESIZE];
-        uint8_t const * const pbFrame = (uint8_t const *)pSgBuf->aSegs[0].pvSeg;
-        LogFlowFunc(("GSO %p LB %#zx - creating %u segments out of it\n", pbFrame, pSgBuf->cbUsed, cSegs));
-        for (uint32_t iSeg = 0; iSeg < cSegs; iSeg++)
-        {
-            uint32_t cbPayload, cbHdrs;
-            uint32_t offPayload = PDMNetGsoCarveSegment(pGso, pbFrame, pSgBuf->cbUsed,
-                                                        iSeg, cSegs, pbSeg, &cbHdrs, &cbPayload);
-            Assert(cbHdrs > 0);
-            Assert(cbHdrs < DRVNAT_MAXFRAMESIZE);
-            Assert(cbPayload > 0);
-            Assert(cbPayload < DRVNAT_MAXFRAMESIZE);
-            AssertBreak((uint64_t)cbHdrs + cbPayload <= DRVNAT_MAXFRAMESIZE);
-
-            memcpy(&pbSeg[cbHdrs], &pbFrame[offPayload], cbPayload);
-
-            slirp_input(pThis->pSlirp, pbSeg, (int)(cbPayload + cbHdrs));
-        }
-    }
-
-    drvNATFreeSgBuf(pThis, pSgBuf);
-    LogFlowFuncLeave();
+    return false;
 }
 
-/**
- * RTReqQueueProcess(..., 0) otherwise drains even newly arriving requests
- * without yielding. A non-zero result preserves the remaining FIFO for the
- * next call. The frame is consumed exactly once, including on a yield.
- */
+/** A non-zero callback result stops RTReqQueueProcess, preserving its
+ * remaining FIFO. Finish any partial GSO first on the following pass. */
 static DECLCALLBACK(int) drvNATSendWorker(PDRVNAT pThis, PPDMSCATTERGATHER pSgBuf)
 {
-    pThis->cbTxBatch += pSgBuf->cbUsed;
-    drvNATSendFrame(pThis, pSgBuf);
-    if (++pThis->cTxBatch >= DRVNAT_TX_BATCH_FRAMES || pThis->cbTxBatch >= DRVNAT_TX_BATCH_BYTES)
-        return VINF_TRY_AGAIN;
-    return VINF_SUCCESS;
+    if (!pThis->cTxBatch)
+        pThis->nsTxBatchStart = RTTimeNanoTS();
+    bool fYield = false;
+    if (pThis->enmLinkState != PDMNETWORKLINKSTATE_UP)
+        fYield = drvNATTxBudgetUsed(pThis, 0);
+    else if (pSgBuf->pvAllocator)
+    {
+        slirp_input(pThis->pSlirp, (uint8_t const *)pSgBuf->pvAllocator, (int)pSgBuf->cbUsed);
+        fYield = drvNATTxBudgetUsed(pThis, pSgBuf->cbUsed);
+    }
+    else
+    {
+        PCPDMNETWORKGSO pGso = (PCPDMNETWORKGSO)pSgBuf->pvUser;
+        if (PDMNetGsoIsValid(pGso, sizeof(*pGso), pSgBuf->cbUsed))
+        {
+            uint32_t const cSegs = PDMNetGsoCalcSegmentCount(pGso, pSgBuf->cbUsed);
+            uint8_t abSeg[DRVNAT_MAXFRAMESIZE];
+            uint8_t const * const pbFrame = (uint8_t const *)pSgBuf->aSegs[0].pvSeg;
+            for (uint32_t iSeg = pThis->iTxNextSeg; iSeg < cSegs; ++iSeg)
+            {
+                uint32_t cbPayload, cbHdrs;
+                uint32_t const offPayload = PDMNetGsoCarveSegment(pGso, pbFrame, pSgBuf->cbUsed,
+                                                                 iSeg, cSegs, abSeg, &cbHdrs, &cbPayload);
+                AssertBreak(cbPayload && (uint64_t)cbHdrs + cbPayload <= sizeof(abSeg));
+                AssertBreak((uint64_t)offPayload + cbPayload <= pSgBuf->cbUsed);
+                memcpy(&abSeg[cbHdrs], &pbFrame[offPayload], cbPayload);
+                slirp_input(pThis->pSlirp, abSeg, (int)(cbPayload + cbHdrs));
+                fYield = drvNATTxBudgetUsed(pThis, cbPayload + cbHdrs);
+                if (fYield && iSeg + 1 < cSegs)
+                {
+                    pThis->pTxContinuation = pSgBuf;
+                    pThis->iTxNextSeg = iSeg + 1;
+                    STAM_REL_COUNTER_INC(&pThis->StatTxGsoYields);
+                    return VINF_TRY_AGAIN;
+                }
+            }
+        }
+        else
+            fYield = drvNATTxBudgetUsed(pThis, 0);
+    }
+    pThis->iTxNextSeg = 0;
+    drvNATFreeSgBuf(pThis, pSgBuf);
+    return fYield ? VINF_TRY_AGAIN : VINF_SUCCESS;
 }
 
 /** True means poll must not block before resuming the queue. */
@@ -471,7 +493,15 @@ static bool drvNATProcessBatch(PDRVNAT pThis)
 {
     pThis->cTxBatch  = 0;
     pThis->cbTxBatch = 0;
-    bool const fMore = RTReqQueueProcess(pThis->hSlirpReqQueue, 0) == VINF_TRY_AGAIN;
+    bool fMore = false;
+    if (pThis->pTxContinuation)
+    {
+        PPDMSCATTERGATHER pSgBuf = pThis->pTxContinuation;
+        pThis->pTxContinuation = NULL;
+        fMore = drvNATSendWorker(pThis, pSgBuf) == VINF_TRY_AGAIN;
+    }
+    if (!fMore)
+        fMore = RTReqQueueProcess(pThis->hSlirpReqQueue, 0) == VINF_TRY_AGAIN;
     if (   ASMAtomicReadBool(&pThis->fTxBlocked)
         && ASMAtomicReadU32(&pThis->cTxPending) <= DRVNAT_TX_PACKETS / 2
         && ASMAtomicReadU32(&pThis->cbTxPending) <= DRVNAT_TX_BYTES / 2
@@ -526,6 +556,7 @@ static DECLCALLBACK(int) drvNATNetworkUp_AllocBuf(PPDMINETWORKUP pInterface, siz
         || ASMAtomicReadU32(&pThis->cbTxPending) > DRVNAT_TX_BYTES - cbCharge)
     {
         pThis->fTxNotifyOnEnd = true;
+        STAM_REL_COUNTER_INC(&pThis->StatTxPressure);
         return VERR_TRY_AGAIN;
     }
 
@@ -1376,6 +1407,19 @@ static ssize_t drvNAT_SendPacketCb(const void *pvBuf, ssize_t cb, void *pvUser /
         }
     } while (!ASMAtomicCmpXchgU32(&pThis->cPkts, cPending + 1, cPending));
 
+    uint32_t cbPending;
+    do
+    {
+        cbPending = ASMAtomicReadU32(&pThis->cbRxPending);
+        if (cbPending > DRVNAT_MAX_RX_BYTES - (uint32_t)cb)
+        {
+            ASMAtomicDecU32(&pThis->cPkts);
+            STAM_REL_COUNTER_INC(&pThis->StatRxByteLimit);
+            STAM_REL_COUNTER_INC(&pThis->StatQueuePktDropped);
+            return 0;
+        }
+    } while (!ASMAtomicCmpXchgU32(&pThis->cbRxPending, cbPending + (uint32_t)cb, cbPending));
+
     /* Reserve before publishing: the worker may finish before CallEx returns. */
     void * const pvNewBuf = RTMemDup(pvBuf, cb);
     if (pvNewBuf)
@@ -1384,15 +1428,24 @@ static ssize_t drvNAT_SendPacketCb(const void *pvBuf, ssize_t cb, void *pvUser /
                                   (PFNRT)drvNATRecvWorker, 3, pThis, pvNewBuf, cb);
         if (RT_SUCCESS(rc))
         {
-            drvNATRecvSignal(pThis);
-            STAM_COUNTER_INC(&pThis->StatNATRecvWakeups);
+            if (!ASMAtomicXchgBool(&pThis->fRxWakePending, true))
+            {
+                int const rcSignal = drvNATRecvSignal(pThis);
+                if (RT_FAILURE(rcSignal))
+                {
+                    ASMAtomicXchgBool(&pThis->fRxWakePending, false);
+                    LogRelMax(4, ("NAT: failed to signal RX worker (%Rrc)\n", rcSignal));
+                }
+                else
+                    STAM_COUNTER_INC(&pThis->StatNATRecvWakeups);
+            }
             STAM_COUNTER_INC(&pThis->StatQueuePktSent);
             return cb;
         }
         RTMemFree(pvNewBuf);
     }
 
-    ASMAtomicDecU32(&pThis->cPkts);
+    drvNATReleaseRx(pThis, cb);
     STAM_REL_COUNTER_INC(&pThis->StatQueuePktDropped);
     return 0;
 }
@@ -1577,12 +1630,20 @@ static int drvNATFilterReads(PDRVNAT pThis, int fEvents)
 {
     if (fEvents & (SLIRP_POLL_IN | SLIRP_POLL_PRI))
     {
-        uint32_t const cPending = ASMAtomicReadU32(&pThis->cPkts);
-        if (cPending >= DRVNAT_RX_PAUSE)
-            pThis->fRxThrottled = true;
-        else if (cPending <= DRVNAT_RX_RESUME)
-            pThis->fRxThrottled = false;
-        if (pThis->fRxThrottled)
+        if (!ASMAtomicReadBool(&pThis->fRxThrottled))
+        {
+            if (   ASMAtomicReadU32(&pThis->cPkts) < DRVNAT_RX_PAUSE
+                && ASMAtomicReadU32(&pThis->cbRxPending) < DRVNAT_RX_PAUSE_BYTES)
+                return fEvents;
+            /* Publish interest before checking whether NATRX has already
+             * crossed both low watermarks. Never miss the last release. */
+            ASMAtomicXchgBool(&pThis->fRxThrottled, true);
+            STAM_REL_COUNTER_INC(&pThis->StatRxPauses);
+        }
+        if (   ASMAtomicReadU32(&pThis->cPkts) <= DRVNAT_RX_RESUME
+            && ASMAtomicReadU32(&pThis->cbRxPending) <= DRVNAT_RX_RESUME_BYTES)
+            ASMAtomicWriteBool(&pThis->fRxThrottled, false);
+        else
             fEvents &= ~(SLIRP_POLL_IN | SLIRP_POLL_PRI);
     }
     return fEvents;
@@ -1692,10 +1753,20 @@ static DECLCALLBACK(void) drvNATDestruct(PPDMDRVINS pDrvIns)
 #else
         PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatQueuePktDropped);
 #endif
+        PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatRxByteLimit);
+        PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatRxPauses);
+        PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatTxPressure);
+        PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatTxTimeYields);
+        PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatTxGsoYields);
         RTMemFree(pThis->aPolls);
         pThis->aPolls = NULL;
     }
 
+    if (pThis->pTxContinuation)
+    {
+        drvNATFreeSgBuf(pThis, pThis->pTxContinuation);
+        pThis->pTxContinuation = NULL;
+    }
     RTReqQueueDestroy(pThis->hSlirpReqQueue);
     pThis->hSlirpReqQueue = NIL_RTREQQUEUE;
 
@@ -1734,9 +1805,14 @@ static DECLCALLBACK(int) drvNATConstruct(PPDMDRVINS pDrvIns, PCFGMNODE pCfg, uin
      * Init the static parts.
      */
     pThis->pDrvIns                      = pDrvIns;
+    pThis->cPkts                        = 0;
+    pThis->cbRxPending                  = 0;
+    pThis->fRxWakePending               = false;
     pThis->fRxThrottled                 = false;
     pThis->fTxBlocked                   = false;
     pThis->fTxNotifyOnEnd               = false;
+    pThis->pTxContinuation              = NULL;
+    pThis->iTxNextSeg                   = 0;
     pThis->cTxPending                   = 0;
     pThis->cbTxPending                  = 0;
     pThis->hSlirpReqQueue               = NIL_RTREQQUEUE;
@@ -2015,6 +2091,17 @@ static DECLCALLBACK(int) drvNATConstruct(PPDMDRVINS pDrvIns, PCFGMNODE pCfg, uin
     PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatQueuePktDropped, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
                            "Frames rejected by NAT RX queue or guest", "/Drivers/NAT%u/QueuePktDropped", pDrvIns->iInstance);
 #endif
+
+    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatRxByteLimit, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
+                           "Packets rejected by the NAT RX byte limit", "/Drivers/NAT%u/RxByteLimit", pDrvIns->iInstance);
+    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatRxPauses, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
+                           "NAT read pauses due to queued packets or bytes", "/Drivers/NAT%u/RxPauses", pDrvIns->iInstance);
+    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatTxPressure, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
+                           "NAT TX allocation retries due to queue limits", "/Drivers/NAT%u/TxPressure", pDrvIns->iInstance);
+    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatTxTimeYields, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
+                           "NAT TX batches yielding to poll at the time budget", "/Drivers/NAT%u/TxTimeYields", pDrvIns->iInstance);
+    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatTxGsoYields, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
+                           "NAT TX batches yielding mid-GSO", "/Drivers/NAT%u/TxGsoYields", pDrvIns->iInstance);
 
 #ifdef RT_OS_WINDOWS
     /* Create the wakeup socket pair (idx=0 is write, idx=1 is read). */

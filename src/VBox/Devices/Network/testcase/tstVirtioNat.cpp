@@ -359,7 +359,8 @@ static unsigned txSignals;
 #define PDMDevHlpSUPSemEventSignal(d,e) (++txSignals, 0)
 struct NAT : Drv
 {
-    bool fRxThrottled = false, fTxNotifyOnEnd = false;
+    std::atomic<bool> fRxThrottled{false};
+    bool fTxNotifyOnEnd = false;
     std::atomic<bool> fTxBlocked{false};
     std::atomic<unsigned> cTxPending{0}, cbTxPending{0};
     bool XmitLock = false;
@@ -367,6 +368,11 @@ struct NAT : Drv
     std::atomic<bool> fWakeupPending{false}, fWakeupMissed{false};
     unsigned cTxBatch = 0, cSockets = 0;
     size_t cbTxBatch = 0;
+    uint64_t nsTxBatchStart = 0;
+    SG *pTxContinuation = nullptr;
+    unsigned iTxNextSeg = 0, StatTxGsoYields = 0, StatTxTimeYields = 0, StatTxPressure = 0;
+    std::atomic<unsigned> cbRxPending{0}, StatRxByteLimit{0}, StatRxPauses{0};
+    std::atomic<bool> fRxWakePending{false};
     int hSlirpReqQueue = 1, hRecvReqQueue = 2;
     int enmLinkState = 0, enmLinkStateWant = 0;
     unsigned StatConsumerFalse = 0;
@@ -418,7 +424,50 @@ using RTHCINTPTR = intptr_t;
 #define drvNATTimersRunExpired(p) (++timerChecks)
 static unsigned socketChecks, timerChecks, sendCount, stopAt;
 static std::vector<unsigned> pollMs;
-static std::vector<SG> requests;
+static std::vector<SG *> requests;
+static std::vector<unsigned> wire;
+static uint64_t fakeNs, nsPerSegment;
+static uint64_t RTTimeNanoTS() { return fakeNs; }
+#define PDMNETWORKLINKSTATE_UP 0
+#define AssertBreak(x) if (!(x)) { assert(false); break; }
+static bool PDMNetGsoIsValid(PCPDMNETWORKGSO g, size_t, size_t cb)
+{
+    return g && g->cbMaxSeg && cb > g->cbHdrsTotal;
+}
+static uint32_t PDMNetGsoCalcSegmentCount(PCPDMNETWORKGSO g, size_t cb)
+{
+    return unsigned((cb - g->cbHdrsTotal + g->cbMaxSeg - 1) / g->cbMaxSeg);
+}
+static uint32_t PDMNetGsoCarveSegment(PCPDMNETWORKGSO g, const uint8_t *frame, size_t cb,
+                                      uint32_t i, uint32_t count, uint8_t *out, uint32_t *hdr, uint32_t *data)
+{
+    assert(i < count);
+    *hdr = g->cbHdrsTotal;
+    memcpy(out, frame, *hdr);
+    out[1] = uint8_t(i);
+    uint32_t off = *hdr + i * g->cbMaxSeg;
+    *data = unsigned(std::min<size_t>(cb - off, g->cbMaxSeg));
+    return off;
+}
+static void putWire(const uint8_t *data, int cb)
+{
+    assert(cb > 1);
+    wire.push_back(unsigned(data[0]) * 256 + data[1]);
+    fakeNs += nsPerSegment;
+}
+#define slirp_input(s,p,cb) putWire(p,cb)
+static void appendFrame(NAT *n, size_t cb)
+{
+    auto *r = static_cast<SG *>(RTMemAllocZ(sizeof(SG)));
+    r->cbUsed = r->cbAvailable = cb;
+    r->fFlags = PDMSCATTERGATHER_FLAGS_MAGIC;
+    auto *payload = static_cast<uint8_t *>(RTMemAllocZ(cb));
+    payload[0] = uint8_t(requests.size());
+    r->aSegs[0].pvSeg = r->pvAllocator = payload;
+    ++n->cTxPending;
+    n->cbTxPending += unsigned(cb);
+    requests.push_back(r);
+}
 static int fakePoll(NAT *n, Thread *t, unsigned ms)
 {
     assert(pollMs.size() < 20 && n->cSockets == 1);
@@ -435,11 +484,13 @@ static int fakePoll(NAT *n, Thread *t, unsigned ms)
     return pipeBytes ? 1 : 0;
 }
 #define poll(fds,count,ms) fakePoll(pThis, pThread, ms)
-static void drvNATSendFrame(NAT *, SG *p) { assert(p == &requests[sendCount++]); }
 static int processQueue(NAT *n, int q);
+static bool injectRx;
+static unsigned signalsAtDrain;
 using PPDMDRVINS = NAT *;
 #define PDMINS_2_DATA(p,t) p
-#define RTSemEventSignal(...) (++wakes, 0)
+static std::atomic<bool> failSignal{false};
+#define RTSemEventSignal(...) (++wakes, failSignal.exchange(false) ? VERR_INTERRUPTED : 0)
 #define RTReqQueueProcess(q,t) processQueue(pThis,q)
 #define RTSemEventWait(...) pThread->enmState = 2
 #define RTReqQueueCallEx(q,r,t,f,fn,n,ctx,buf,cb) enqueue(ctx,buf,cb)
@@ -456,7 +507,7 @@ static int pipeRead(size_t *cb)
     *cb = 1;
     if (duringDrain)
     {
-        requests.push_back(requests.front());
+        appendFrame(duringDrain, requests.front()->cbUsed);
         drvNATNotifyNATThread(duringDrain, "concurrent producer");
         duringDrain = nullptr;
     }
@@ -467,12 +518,23 @@ static int processQueue(NAT *n, int q)
 {
     if (q == n->hRecvReqQueue)
     {
-        assert(!n->fRxStopping);
+        assert(!n->fRxStopping && !n->fRxWakePending);
+        if (injectRx)
+        {
+            injectRx = false;
+            signalsAtDrain = wakes;
+            /* A producer publishes after rearm but before the next wait. */
+            std::thread arrival([&] {
+                assert(drvNAT_SendPacketCb(frame, sizeof(frame), n) == sizeof(frame));
+            });
+            arrival.join();
+            assert(n->fRxWakePending && wakes == signalsAtDrain + 1);
+        }
         return VERR_TIMEOUT;
     }
     while (sendCount < requests.size())
     {
-        int rc = drvNATSendWorker(n, &requests[sendCount]);
+        int rc = drvNATSendWorker(n, requests[sendCount++]);
         if (rc != VINF_SUCCESS)
             return rc;
     }
@@ -607,7 +669,8 @@ static void testRx()
     for (auto &t : threads)
         t.join();
     assert(queue.size() == DRVNAT_MAX_RX_PACKETS && live == DRVNAT_MAX_RX_PACKETS && n.cPkts == queue.size());
-    assert(wakes == DRVNAT_MAX_RX_PACKETS + 1 && n.StatQueuePktSent == wakes && n.StatNATRecvWakeups == wakes);
+    assert(wakes == 1 && n.StatQueuePktSent == DRVNAT_MAX_RX_PACKETS + 1 && n.StatNATRecvWakeups == 1);
+    assert(n.cbRxPending == DRVNAT_MAX_RX_PACKETS * sizeof(frame));
     assert(n.StatQueuePktDropped == 3 + 3 * DRVNAT_MAX_RX_PACKETS);
     down.waitRc = VERR_INTERRUPTED;
     drvNATRecvWorker(&n, queue.back(), sizeof(frame));
@@ -619,10 +682,10 @@ static void testRx()
     assert(offer() == 0 && n.cPkts == DRVNAT_MAX_RX_PACKETS);
     for (auto *p : queue)
         drvNATRecvWorker(&n, p, sizeof(frame));
-    assert(!live && !n.cPkts && down.received == 1);
+    assert(!live && !n.cPkts && !n.cbRxPending && down.received == 1);
     queue.clear();
     assert(offer() == 0 && !live && !n.cPkts);
-    assert(drvNATRecv(&n, &receiver) == 0 && n.fRxStopping);
+    assert(drvNATRecv(&n, &receiver) == 0 && n.fRxStopping && !n.fRxWakePending);
     puts("PASS: NAT stop, allocation/enqueue failures, early completion, concurrent limit and drain");
 }
 
@@ -690,9 +753,10 @@ static void testNatPoll()
     drvNATNotifyNATThread(&n, "retry");
     assert(n.fWakeupPending && pipeBytes == 1);
     auto run = [&](unsigned count, unsigned size, unsigned passes) {
-        requests.assign(count - (duringDrain ? 1 : 0), SG{});
-        for (auto &r : requests)
-            r.cbUsed = size;
+        requests.clear();
+        wire.clear();
+        for (unsigned i = 0; i < count - (duringDrain ? 1 : 0); ++i)
+            appendFrame(&n, size);
         sendCount = timerChecks = socketChecks = 0;
         stopAt = passes;
         pollMs.clear();
@@ -700,14 +764,19 @@ static void testNatPoll()
         n.cSockets = 12;
         assert(drvNATAsyncIoThread(&n, &t) == 0);
         assert(sendCount == count && timerChecks == passes && socketChecks == passes);
+        assert(!live && !n.cTxPending && !n.cbTxPending && wire.size() == count);
+        for (unsigned i = 0; i < count; ++i)
+            assert(wire[i] == i * 256);
         assert(!n.fWakeupPending && !pipeBytes);
     };
     duringDrain = &n; /* The last request arrives between pipe read and rearm. */
     run(129, 100, 4);
     assert(!duringDrain && writes == 5);
     assert((pollMs == std::vector<unsigned>{0,0,0,1000}));
-    run(5, 65536, 4);
-    assert((pollMs == std::vector<unsigned>{0,0,0,1000}));
+    nsPerSegment = 125000;
+    run(17, 100, 4);
+    assert(n.StatTxTimeYields == 2 && (pollMs == std::vector<unsigned>{0,0,0,1000}));
+    nsPerSegment = 0;
     failWrites = 2;
     run(1, 100, 3);
     assert(!n.fWakeupMissed && (pollMs == std::vector<unsigned>{0,0,1000}));
@@ -820,6 +889,130 @@ static void testPressure()
     puts("PASS: RX pause/resume, bounded retry, TX packet/byte limits and single resume");
 }
 
+static void testGsoFairness()
+{
+    NAT n;
+    Thread t;
+    n.pSlirpThread = &t;
+    PDMNETWORKGSO g{54, 1460};
+    auto prepare = [&](unsigned frames, unsigned mss) {
+        g.cbMaxSeg = mss;
+        t.enmState = PDMTHREADSTATE_RUNNING;
+        requests.clear();
+        wire.clear();
+        sendCount = 0;
+        assert(!drvNATNetworkUp_BeginXmit(&n, true));
+        for (unsigned i = 0; i < frames; ++i)
+        {
+            SG *p = nullptr;
+            assert(!drvNATNetworkUp_AllocBuf(&n, 65535, &g, &p));
+            p->cbUsed = 65535;
+            memset(p->aSegs[0].pvSeg, int(i), p->cbUsed);
+            requests.push_back(p);
+        }
+        drvNATNetworkUp_EndXmit(&n);
+        appendFrame(&n, 64);
+    };
+    auto verify = [&](unsigned frames, unsigned segs) {
+        assert(!n.cTxPending && !n.cbTxPending && !live && !n.iTxNextSeg && !n.pTxContinuation);
+        assert(sendCount == frames + 1 && wire.size() == frames * segs + 1);
+        for (unsigned i = 0; i < frames * segs; ++i)
+            assert(wire[i] == (i / segs) * 256 + i % segs);
+        assert(wire.back() == frames * 256);
+    };
+    prepare(3, 1460);
+    assert(drvNATProcessBatch(&n) && wire.size() == 64 && n.iTxNextSeg == 19);
+    assert(n.cTxPending == 3 && n.cbTxPending == 2 * 65536 + 64);
+    assert(drvNATProcessBatch(&n) && wire.size() == 128 && n.iTxNextSeg == 38);
+    assert(!drvNATProcessBatch(&n) && n.StatTxGsoYields == 2);
+    verify(3, 45);
+
+    prepare(1, 512);
+    nsPerSegment = 125000;
+    assert(drvNATProcessBatch(&n) && wire.size() == 8 && n.StatTxTimeYields == 1);
+    nsPerSegment = 0;
+    pollMs.clear();
+    stopAt = 1;
+    assert(!drvNATAsyncIoThread(&n, &t)); /* suspend during continuation */
+    verify(1, 128);
+
+    prepare(3, 8192);
+    assert(drvNATProcessBatch(&n) && wire.size() == 16 && n.cbTxBatch >= DRVNAT_TX_BATCH_BYTES);
+    assert(!drvNATProcessBatch(&n));
+    verify(3, 8);
+    puts("PASS: 3 x 65535 GSO plus small TX -> 64/64/8, FIFO, time, byte and suspend budgets");
+}
+
+static void testRxBytes()
+{
+    NAT n;
+    Thread producer;
+    n.pSlirpThread = &producer;
+    synchronous = false;
+    std::vector<uint8_t> buf(DRVNAT_MAX_RX_FRAME);
+    auto post = [&](unsigned size) { return drvNAT_SendPacketCb(buf.data(), size, &n); };
+    auto pop = [&](unsigned size) {
+        drvNATRecvWorker(&n, queue.back(), size);
+        queue.pop_back();
+    };
+    unsigned const signalsBefore = wakes;
+    failSignal = true;
+    for (unsigned i = 0; i < 12; ++i)
+        assert(post(65536) == 65536);
+    assert(wakes == signalsBefore + 2 && !failSignal);
+    assert(n.cPkts == 12 && n.cbRxPending == DRVNAT_MAX_RX_BYTES && n.StatNATRecvWakeups == 1);
+    assert(!post(64) && n.StatRxByteLimit == 1 && n.cPkts == 12 && n.cbRxPending == DRVNAT_MAX_RX_BYTES);
+    assert(!drvNATFilterReads(&n, SLIRP_POLL_IN));
+    while (queue.size() > 2)
+    {
+        assert(!pipeBytes);
+        pop(65536);
+    }
+    assert(pipeBytes == 1 && drvNATFilterReads(&n, SLIRP_POLL_IN));
+    drvNATDrainWakeup(&n);
+    pop(65536);
+    pop(65536);
+    for (unsigned i = 0; i < 173; ++i)
+        assert(post(1514) == 1514);
+    assert(drvNATFilterReads(&n, SLIRP_POLL_IN));
+    assert(post(1514) == 1514 && !drvNATFilterReads(&n, SLIRP_POLL_IN));
+    assert(n.StatRxPauses == 2);
+    while (queue.size() > 86)
+        pop(1514);
+    assert(n.cbRxPending == 86 * 1514 && pipeBytes == 1 && drvNATFilterReads(&n, SLIRP_POLL_IN));
+    drvNATDrainWakeup(&n);
+    while (!queue.empty())
+        pop(1514);
+    assert(!live && !n.cPkts && !n.cbRxPending && n.StatQueuePktDropped == 1);
+    for (unsigned i = 0; i < 3; ++i)
+        assert(post(65536) == 65536);
+    assert(drvNATFilterReads(&n, SLIRP_POLL_IN));
+    while (!queue.empty())
+        pop(65536);
+    assert(!pipeBytes && !live && !n.cbRxPending);
+    failQueue = true;
+    assert(!post(65536) && !n.cPkts && !n.cbRxPending && !live);
+    failQueue = false;
+    std::vector<std::thread> writers;
+    for (unsigned i = 0; i < 4; ++i)
+        writers.emplace_back([&] {
+            for (unsigned j = 0; j < 8; ++j)
+                post(65536);
+        });
+    for (auto &thread : writers)
+        thread.join();
+    assert(queue.size() == 12 && n.cPkts == 12 && n.cbRxPending == DRVNAT_MAX_RX_BYTES);
+    assert(n.StatRxByteLimit == 21 && n.fRxWakePending);
+    while (!queue.empty())
+        pop(65536);
+    Thread receiver;
+    injectRx = true;
+    assert(!drvNATRecv(&n, &receiver) && !injectRx && queue.size() == 1);
+    pop(sizeof(frame));
+    assert(!live && !n.cPkts && !n.cbRxPending && !pipeBytes);
+    puts("PASS: concurrent RX byte cap, rearm, unaligned resume (1514 B: pause 174, resume 86)");
+}
+
 void testNatIo();
 
 int main()
@@ -830,5 +1023,7 @@ int main()
     testNatPoll();
     testNatWait();
     testPressure();
+    testGsoFairness();
+    testRxBytes();
     testNatIo();
 }

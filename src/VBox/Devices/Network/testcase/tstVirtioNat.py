@@ -25,6 +25,8 @@ parts.extend([
     function(tx, "int virtioNetR3CheckRxBufsAvail("),
     function(tx, "bool virtioNetR3AreRxBufsAvail("),
     function(tx, "DECLCALLBACK(int) virtioNetR3NetworkDown_WaitReceiveAvail("),
+    function(nat, "void drvNATFreeSgBuf("),
+    function(nat, "bool drvNATTxBudgetUsed("),
     function(nat, "DECLCALLBACK(int) drvNATSendWorker("),
     function(nat, "bool drvNATProcessBatch("),
     function(nat, "void drvNATNotifyNATThread(PDRVNAT pThis, const char *pszWho)\n{"),
@@ -32,7 +34,6 @@ parts.extend([
     function(nat, "int drvNATFilterReads("),
     function(nat, "DECLCALLBACK(int) drvNAT_GetREventsCb(int idx, void *opaque)\n{"),
     function(tx, "DECLCALLBACK(void) virtioNetR3NetworkDown_XmitPending("),
-    function(nat, "void drvNATFreeSgBuf("),
     function(nat, "DECLCALLBACK(int) drvNATNetworkUp_AllocBuf("),
     function(nat, "DECLCALLBACK(int) drvNATNetworkUp_BeginXmit("),
     function(nat, "DECLCALLBACK(void) drvNATNetworkUp_EndXmit("),
@@ -44,17 +45,22 @@ parts.extend([
     function(nat, "DECLCALLBACK(int) drvNATRecv("),
     function(nat, "int drvNATRecvSignal("),
     function(nat, "DECLCALLBACK(int) drvNATRecvWakeup("),
+    function(nat, "void drvNATReleaseRx("),
     function(nat, "DECLCALLBACK(void) drvNATRecvWorker("),
     function(nat, "ssize_t drvNAT_SendPacketCb("),
 ])
 
 core = (here.parents[1] / "VirtIO/VirtioCore.cpp").read_text(encoding="utf-8")
 slirp = (here.parents[3] / "libs/libslirp-4.9.5/src/slirp.c").read_text(encoding="utf-8")
+tcp = (here.parents[3] / "libs/libslirp-4.9.5/src/tcp_input.c").read_text(encoding="utf-8")
+sock = (here.parents[3] / "libs/libslirp-4.9.5/src/socket.c").read_text(encoding="utf-8")
 io = [line for line in slirp.splitlines() if line.startswith(("#define TIMEOUT_FAST ", "#define TIMEOUT_SLOW "))]
 io.extend([
     function(slirp, "uint32_t slirp_timer_remaining("),
     function(slirp, "void slirp_update_timeout("),
     function(slirp, "bool slirp_connect_complete("),
+    function(tcp, "int tcp_mss(", ""),
+    function(sock, "int slirp_limit_tcp_read("),
     function(core, "DECLINLINE(uint16_t) virtioCoreVirtqAvailCnt(", ""),
     function(core, "DECLHIDDEN(int) virtioCoreR3VirtqPeekAt(", ""),
     function(core, "DECLHIDDEN(int) virtioCoreR3VirtqCommitPacket(", ""),
