@@ -251,16 +251,16 @@ DECLINLINE(uint16_t) virtioReadAvailRingFlags(PPDMDEVINS pDevIns, PVIRTIOCORE pV
  */
 
 #ifdef IN_RING3
-DECLINLINE(void) virtioWriteUsedElem(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, PVIRTQUEUE pVirtq,
+DECLINLINE(int) virtioWriteUsedElem(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, PVIRTQUEUE pVirtq,
                                      uint32_t usedIdx, uint32_t uDescIdx, uint32_t uLen)
 {
     VIRTQ_USED_ELEM_T elem = { uDescIdx,  uLen };
     AssertMsg(pVirtio->fLegacyDriver || IS_DRIVER_OK(pVirtio), ("Called with guest driver not ready\n"));
     uint16_t const cVirtqItems = RT_MAX(pVirtq->uQueueSize, 1); /* Make sure to avoid div-by-zero. */
-    virtioCoreGCPhysWrite(pVirtio, pDevIns,
-                          pVirtq->GCPhysVirtqUsed
-                        + RT_UOFFSETOF_DYN(VIRTQ_USED_T, aRing[usedIdx % cVirtqItems]),
-                          &elem, sizeof(elem));
+    return virtioCoreGCPhysWrite(pVirtio, pDevIns,
+                                 pVirtq->GCPhysVirtqUsed
+                               + RT_UOFFSETOF_DYN(VIRTQ_USED_T, aRing[usedIdx % cVirtqItems]),
+                                 &elem, sizeof(elem));
 }
 
 DECLINLINE(void) virtioWriteUsedRingFlags(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, PVIRTQUEUE pVirtq, uint16_t fFlags)
@@ -273,13 +273,13 @@ DECLINLINE(void) virtioWriteUsedRingFlags(PPDMDEVINS pDevIns, PVIRTIOCORE pVirti
 }
 #endif
 
-DECLINLINE(void) virtioWriteUsedRingIdx(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, PVIRTQUEUE pVirtq, uint16_t uIdx)
+DECLINLINE(int) virtioWriteUsedRingIdx(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, PVIRTQUEUE pVirtq, uint16_t uIdx)
 {
     AssertMsg(pVirtio->fLegacyDriver || IS_DRIVER_OK(pVirtio), ("Called with guest driver not ready\n"));
     RT_UNTRUSTED_VALIDATED_FENCE(); /* VirtIO 1.0, Section 3.2.1.4.1 */
-    virtioCoreGCPhysWrite(pVirtio, pDevIns,
-                          pVirtq->GCPhysVirtqUsed + RT_UOFFSETOF(VIRTQ_USED_T, uIdx),
-                          &uIdx, sizeof(uIdx));
+    return virtioCoreGCPhysWrite(pVirtio, pDevIns,
+                                 pVirtq->GCPhysVirtqUsed + RT_UOFFSETOF(VIRTQ_USED_T, uIdx),
+                                 &uIdx, sizeof(uIdx));
 }
 
 #ifdef IN_RING3
@@ -320,14 +320,8 @@ DECLINLINE(uint16_t) virtioCoreVirtqAvailCnt(PPDMDEVINS pDevIns, PVIRTIOCORE pVi
 {
     uint16_t uIdxActual = virtioReadAvailRingIdx(pDevIns, pVirtio, pVirtq);
     uint16_t uIdxShadow = pVirtq->uAvailIdxShadow;
-    uint16_t uIdxDelta;
-
-    if (uIdxActual < uIdxShadow)
-        uIdxDelta = (uIdxActual + pVirtq->uQueueSize) - uIdxShadow;
-    else
-        uIdxDelta = uIdxActual - uIdxShadow;
-
-    return uIdxDelta;
+    /* avail.idx is a free-running 16-bit counter, not a ring slot. */
+    return (uint16_t)(uIdxActual - uIdxShadow);
 }
 /**
  * Get count of new (e.g. pending) elements in available ring.
@@ -961,6 +955,61 @@ DECLHIDDEN(int) virtioCoreR3VirtqAvailBufPeek(PPDMDEVINS pDevIns, PVIRTIOCORE pV
 }
 
 
+/** Inspect another available chain without consuming earlier ones. */
+DECLHIDDEN(int) virtioCoreR3VirtqPeekAt(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint16_t uVirtq,
+                                       uint16_t off, PVIRTQBUF pBuf)
+{
+    AssertReturn(uVirtq < RT_ELEMENTS(pVirtio->aVirtqueues), VERR_INVALID_PARAMETER);
+    PVIRTQUEUE pQ = &pVirtio->aVirtqueues[uVirtq];
+    uint16_t const cAvail = virtioCoreVirtqAvailBufCount(pDevIns, pVirtio, uVirtq);
+    if (off >= cAvail)
+        return VERR_NOT_AVAILABLE;
+    if (cAvail > pQ->uQueueSize || off >= VIRTQ_SIZE)
+        return VERR_INVALID_STATE;
+    ASMMemoryFence();
+    uint16_t const uHead = virtioReadAvailDescIdx(pDevIns, pVirtio, pQ, (uint16_t)(pQ->uAvailIdxShadow + off));
+    return virtioCoreR3VirtqAvailBufGet(pDevIns, pVirtio, uVirtq, uHead, pBuf);
+}
+
+/** Publish all chains together. The caller is the sole queue consumer. */
+DECLHIDDEN(int) virtioCoreR3VirtqCommitPacket(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint16_t uVirtq,
+                                             uint16_t uStart, VIRTQCOMPLETION const *paDone, uint16_t cDone)
+{
+    AssertReturn(uVirtq < RT_ELEMENTS(pVirtio->aVirtqueues), VERR_INVALID_PARAMETER);
+    PVIRTQUEUE pQ = &pVirtio->aVirtqueues[uVirtq];
+    if (   !cDone || cDone > VIRTQ_SIZE || cDone > pQ->uQueueSize || pQ->uAvailIdxShadow != uStart
+        || !IS_DRIVER_OK(pVirtio) || (!pVirtio->fLegacyDriver && !pQ->uEnable))
+        return VERR_INVALID_STATE;
+    uint16_t uUsed = pQ->uUsedIdxShadow;
+    bool fEvent = false;
+    for (uint16_t i = 0; i < cDone; ++i)
+    {
+        if (   (pVirtio->uDriverFeatures & VIRTIO_F_EVENT_IDX)
+            && uUsed == virtioReadAvailUsedEvent(pDevIns, pVirtio, pQ))
+            fEvent = true;
+        int rc = virtioWriteUsedElem(pDevIns, pVirtio, pQ, uUsed++, paDone[i].uHead, paDone[i].cbWritten);
+        if (RT_FAILURE(rc))
+            return rc;
+    }
+    /* The index is the publication point. Failed writes leave the old
+     * indices intact so the next packet overwrites any unpublished slots. */
+    ASMMemoryFence();
+    int rc = virtioWriteUsedRingIdx(pDevIns, pVirtio, pQ, uUsed);
+    if (RT_FAILURE(rc))
+        return rc;
+    pQ->uUsedIdxShadow = uUsed;
+    pQ->uAvailIdxShadow += cDone;
+    if (pVirtio->uDriverFeatures & VIRTIO_F_EVENT_IDX)
+    {
+        if (fEvent)
+            pQ->fUsedRingEvent = true;
+        virtioWriteUsedAvailEvent(pDevIns, pVirtio, pQ, pQ->uAvailIdxShadow);
+    }
+    ASMMemoryFence();
+    virtioCoreNotifyGuestDriver(pDevIns, pVirtio, uVirtq);
+    return VINF_SUCCESS;
+}
+
 /** API function: See Header file  */
 DECLHIDDEN(int) virtioCoreR3VirtqAvailBufNext(PVIRTIOCORE pVirtio, uint16_t uVirtq)
 {
@@ -1365,8 +1414,10 @@ DECLHIDDEN(int) virtioCoreR3VirtqUsedBufPut(PPDMDEVINS pDevIns, PVIRTIOCORE pVir
     while (cbRemain)
     {
         cbCopy = RT_MIN(pSgPhysReturn->cbSegLeft, cbRemain);
-        Assert(cbCopy > 0);
-        virtioCoreGCPhysWrite(pVirtio, pDevIns, (RTGCPHYS)pSgPhysReturn->GCPhysCur, pvBuf, cbCopy);
+        AssertReturn(cbCopy > 0, VERR_BUFFER_OVERFLOW);
+        int rc = virtioCoreGCPhysWrite(pVirtio, pDevIns, (RTGCPHYS)pSgPhysReturn->GCPhysCur, pvBuf, cbCopy);
+        if (RT_FAILURE(rc))
+            return rc;
         virtioCoreGCPhysChainAdvance(pSgPhysReturn, cbCopy);
         pvBuf += cbCopy;
         cbRemain -= cbCopy;

@@ -829,6 +829,18 @@ void virtioCorePutAllAvailBufsToUsedRing(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio
 DECLHIDDEN(int) virtioCoreR3VirtqAvailBufPeek(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint16_t uVirtqNbr,
                                               PVIRTQBUF pVirtqBuf);
 
+/** A whole receive packet is committed only after all its chains are filled. */
+typedef struct VIRTQCOMPLETION
+{
+    uint32_t uHead;
+    uint32_t cbWritten;
+} VIRTQCOMPLETION;
+
+DECLHIDDEN(int) virtioCoreR3VirtqPeekAt(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint16_t uVirtq,
+                                       uint16_t off, PVIRTQBUF pBuf);
+DECLHIDDEN(int) virtioCoreR3VirtqCommitPacket(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint16_t uVirtq,
+                                             uint16_t uStart, VIRTQCOMPLETION const *paDone, uint16_t cDone);
+
 /**
  * This function fetches the next buffer (descriptor chain) from the VirtIO "avail" ring of
  * indicated queue, separating the buf's s/g vectors into OUT (e.g. guest-to-host)

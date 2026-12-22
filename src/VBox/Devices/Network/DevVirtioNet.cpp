@@ -1999,108 +1999,56 @@ RT_NOREF(cb);
 
 
 /**
- * This handles the case where Rx packet must be transfered to guest driver via multiple buffers using
- * copy tactics slower than preferred method using a single virtq buf. Yet this is an available option
- * for guests. Although cited in the spec it's to accomodate guest that perhaps have memory constraints
- * wherein guest may benefit from smaller buffers (see MRG_RXBUF feature), in practice it is seen
- * that without MRG_RXBUF the linux guest enqueues 'huge' multi-segment buffers so that the largest
- * conceivable Rx packet can be contained in a single buffer, where for most transactions most of that
- * memory will be unfilled, so it is typically both wasteful and *slower* to avoid MRG_RXBUF.
- *
- * As an optimization, this multi-buffer copy is only used when:
- *
- *     A. Guest has negotiated MRG_RXBUF
- *     B. Next packet in the Rx avail queue isn't big enough to contain Rx pkt hdr+data.
- *
- * Architecture is defined in VirtIO 1.1 5.1.6 (Device Operations), which has improved
- * wording over the VirtIO 1.0 specification, but, as an implementation note, there is one
- * ambiguity that needs clarification:
- *
- *    The VirtIO 1.1, 5.1.6.4 explains something in a potentially misleading way. And note,
- *    the VirtIO spec makes a document-wide assertion that the distinction between
- *    "SHOULD" and "MUST" is to be taken quite literally.
- *
- *    The confusion is that VirtIO 1.1, 5.1.6.3.1 essentially says guest driver "SHOULD" populate
- *    Rx queue with buffers large enough to accomodate full pkt hdr + data. That's a grammatical
- *    error (dangling participle).
- *
- *    In practice we MUST assume "SHOULD" strictly applies to the word *populate*, -not- to buffer
- *    size, because ultimately buffer minimum size is predicated on configuration parameters,
- *    specifically, when MRG_RXBUF feature is disabled, the driver *MUST* provide Rx bufs
- *    (if and when it can provide them), that are *large enough* to hold pkt hdr + payload.
- *
- *    Therefore, proper interpretation of 5.1.6.3.1 is, the guest *should* (ideally) keep Rx virtq
- *    populated with appropriately sized buffers to *prevent starvation* (i.e. starvation may be
- *    unavoidable thus can't be prohibited). As it would be a ludicrous to presume 5.1.6.3.1 is
- *    giving guests leeway to violate MRG_RXBUF feature buf size constraints.
- *
- * @param pDevIns               PDM instance
- * @param pThis                 Device instance
- * @param pvBuf                 Pointer to incoming GSO Rx data from downstream device
- * @param cb                    Amount of data given
- * @param rxPktHdr              Rx pkt Header that's been massaged into VirtIO semantics
- * @param pRxVirtq              Pointer to Rx virtq
- * @param pVirtqBuf             Initial virtq buffer to start copying Rx hdr/pkt to guest into
- *
+ * Copy the tail first so the header can carry the final buffer count even
+ * when it crosses a segment boundary. No avail or used indices are advanced
+ * until the complete packet is ready. Reuse the caller's large VIRTQBUF.
  */
-static int virtioNetR3RxPktMultibufXfer(PPDMDEVINS pDevIns, PVIRTIONET pThis, uint8_t *pvPktBuf, size_t cb,
-                                        PVIRTIONETPKTHDR pRxPktHdr, PVIRTIONETVIRTQ pRxVirtq, PVIRTQBUF pVirtqBuf)
+static int virtioNetR3RxPktMultibufXfer(PPDMDEVINS pDevIns, PVIRTIONET pThis, const uint8_t *pbPkt, size_t cb,
+                                        PVIRTIONETPKTHDR pHdr, PVIRTIONETVIRTQ pRxVirtq, PVIRTQBUF pBuf)
 {
-
-    size_t cbBufRemaining = pVirtqBuf->cbPhysReturn;
-    size_t cbPktHdr = pThis->cbPktHdr;
-
-    AssertMsgReturn(cbBufRemaining >= pThis->cbPktHdr,
-                    ("guest-provided Rx buf not large enough to store pkt hdr"), VERR_INTERNAL_ERROR);
-
-    Log7Func(("  Sending packet header to guest...\n"));
-
-    /* Copy packet header to rx buf provided by caller. */
-    size_t cbHdrEnqueued = pVirtqBuf->cbPhysReturn == cbPktHdr ? cbPktHdr : 0;
-    virtioCoreR3VirtqUsedBufPut(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, cbPktHdr, pRxPktHdr, pVirtqBuf, cbHdrEnqueued);
-
-    /* Cache address of uNumBuffers field of pkthdr to update ex post facto */
-    RTGCPHYS GCPhysNumBuffers = pVirtqBuf->pSgPhysReturn->paSegs[0].GCPhys + RT_UOFFSETOF(VIRTIONETPKTHDR, uNumBuffers);
-    uint16_t cVirtqBufsUsed = 0;
-    cbBufRemaining -= cbPktHdr;
-    /*
-     * Copy packet to guest using as many buffers as necessary, tracking and handling whether
-     * the buf containing the packet header was already written to the Rx queue's used buffer ring.
-     */
-    uint64_t uPktOffset = 0;
-    while(uPktOffset < cb)
+    PVIRTIOCORE pCore = &pThis->Virtio;
+    uint16_t const uIdx = pRxVirtq->uIdx;
+    uint16_t const uStart = pCore->aVirtqueues[uIdx].uAvailIdxShadow;
+    size_t const cbHdr = pThis->cbPktHdr;
+    if (pBuf->cbPhysReturn < cbHdr)
+        return VERR_BUFFER_OVERFLOW;
+    size_t const cbFirst = pBuf->cbPhysReturn - cbHdr;
+    VIRTQCOMPLETION aDone[VIRTQ_SIZE];
+    aDone[0].uHead = pBuf->uHeadIdx;
+    aDone[0].cbWritten = (uint32_t)pBuf->cbPhysReturn;
+    uint16_t cDone = 1;
+    size_t off = cbFirst;
+    while (off < cb)
     {
-        Log7Func(("  Sending packet data (in buffer #%d) to guest...\n", cVirtqBufsUsed));
-        size_t cbBounded = RT_MIN(cbBufRemaining, cb - uPktOffset);
-        (void) virtioCoreR3VirtqUsedBufPut(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, cbBounded,
-                                    pvPktBuf + uPktOffset, pVirtqBuf, cbBounded + (cbPktHdr - cbHdrEnqueued) /* cbEnqueue */);
-        ++cVirtqBufsUsed;
-        cbBufRemaining -= cbBounded;
-        uPktOffset += cbBounded;
-        if (uPktOffset < cb)
-        {
-            cbHdrEnqueued = cbPktHdr;
-            int rc = virtioCoreR3VirtqAvailBufGet(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, pVirtqBuf, true);
-#ifdef VIRTIO_REL_INFO_DUMP
-            if (rc == VERR_INVALID_STATE)
-                return virtioNetAttemptToRecover(pDevIns);
-            if (rc == VERR_NOT_AVAILABLE)
-                return VINF_SUCCESS;
-#endif /* VIRTIO_REL_INFO_DUMP */
-            AssertMsgReturn(rc == VINF_SUCCESS || rc == VERR_NOT_AVAILABLE, ("%Rrc\n", rc), rc);
-            AssertMsgReturn(rc == VINF_SUCCESS && pVirtqBuf->cbPhysReturn,
-                            ("Not enough Rx buffers in queue to accomodate ethernet packet\n"),
-                            VERR_INTERNAL_ERROR);
-            cbBufRemaining = pVirtqBuf->cbPhysReturn;
-        }
+        if (cDone >= VIRTQ_SIZE || cDone >= pCore->aVirtqueues[uIdx].uQueueSize)
+            return VERR_BUFFER_OVERFLOW;
+        int rc = virtioCoreR3VirtqPeekAt(pDevIns, pCore, uIdx, cDone, pBuf);
+        if (rc == VERR_NOT_AVAILABLE)
+            return VERR_TRY_AGAIN;
+        if (RT_FAILURE(rc))
+            return rc;
+        size_t const cbPart = RT_MIN(pBuf->cbPhysReturn, cb - off);
+        if (!cbPart)
+            return VERR_INVALID_PARAMETER;
+        rc = virtioCoreR3VirtqUsedBufPut(pDevIns, pCore, uIdx, cbPart, pbPkt + off, pBuf, 0);
+        if (RT_FAILURE(rc))
+            return rc;
+        aDone[cDone].uHead = pBuf->uHeadIdx;
+        aDone[cDone++].cbWritten = (uint32_t)cbPart;
+        off += cbPart;
     }
 
-    /* Fix-up pkthdr (in guest phys. memory) with number of buffers (descriptors) that were processed */
-    int rc = virtioCoreGCPhysWrite(&pThis->Virtio, pDevIns, GCPhysNumBuffers, &cVirtqBufsUsed, sizeof(cVirtqBufsUsed));
-    AssertMsgRCReturn(rc, ("Failure updating descriptor count in pkt hdr in guest physical memory\n"), rc);
-
-    virtioCoreVirtqUsedRingSync(pDevIns, &pThis->Virtio, pRxVirtq->uIdx);
-    Log7(("\n"));
+    int rc = virtioCoreR3VirtqPeekAt(pDevIns, pCore, uIdx, 0, pBuf);
+    if (RT_FAILURE(rc))
+        return rc;
+    if (pBuf->uHeadIdx != aDone[0].uHead || pBuf->cbPhysReturn != cbFirst + cbHdr)
+        return VERR_INVALID_STATE;
+    pHdr->uNumBuffers = cDone;
+    rc = virtioCoreR3VirtqUsedBufPut(pDevIns, pCore, uIdx, cbHdr, pHdr, pBuf, 0);
+    if (RT_SUCCESS(rc) && cbFirst)
+        rc = virtioCoreR3VirtqUsedBufPut(pDevIns, pCore, uIdx, cbFirst, pbPkt, pBuf, 0);
+    if (RT_SUCCESS(rc))
+        rc = virtioCoreR3VirtqCommitPacket(pDevIns, pCore, uIdx, uStart, aDone, cDone);
     return rc;
 }
 
@@ -2130,40 +2078,39 @@ static int virtioNetR3CopyRxPktToGuest(PPDMDEVINS pDevIns, PVIRTIONET pThis, PVI
     VirtqBuf.cRefs     = 1;
 
     PVIRTQBUF pVirtqBuf = &VirtqBuf;
-    int rc = virtioCoreR3VirtqAvailBufGet(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, pVirtqBuf, true);
+    STAM_PROFILE_START(&pThis->StatReceiveStore, a);
+    int rc = virtioCoreR3VirtqPeekAt(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, 0, pVirtqBuf);
+    if (RT_FAILURE(rc))
+    {
+        STAM_PROFILE_STOP(&pThis->StatReceiveStore, a);
+#ifdef VIRTIO_REL_INFO_DUMP
+        if (rc == VERR_INVALID_STATE)
+            return virtioNetAttemptToRecover(pDevIns);
+#endif
+        return rc;
+    }
+    if (RT_LIKELY(pVirtqBuf->cbPhysReturn >= cbPktHdr && cb <= pVirtqBuf->cbPhysReturn - cbPktHdr))
+    {
+        uint16_t const uStart = pThis->Virtio.aVirtqueues[pRxVirtq->uIdx].uAvailIdxShadow;
+        VIRTQCOMPLETION const Done = { pVirtqBuf->uHeadIdx, (uint32_t)(cb + cbPktHdr) };
+        pRxPktHdr->uNumBuffers = 1;
+        rc = virtioCoreR3VirtqUsedBufPut(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, cbPktHdr, pRxPktHdr, pVirtqBuf, 0);
+        if (RT_SUCCESS(rc))
+            rc = virtioCoreR3VirtqUsedBufPut(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, cb, pvBuf, pVirtqBuf, 0);
+        if (RT_SUCCESS(rc))
+            rc = virtioCoreR3VirtqCommitPacket(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, uStart, &Done, 1);
+    }
+    else if (FEATURE_ENABLED(MRG_RXBUF))
+        rc = virtioNetR3RxPktMultibufXfer(pDevIns, pThis, (const uint8_t *)pvBuf, cb, pRxPktHdr, pRxVirtq, pVirtqBuf);
+    else
+        rc = VERR_BUFFER_OVERFLOW;
+    STAM_PROFILE_STOP(&pThis->StatReceiveStore, a);
 #ifdef VIRTIO_REL_INFO_DUMP
     if (rc == VERR_INVALID_STATE)
         return virtioNetAttemptToRecover(pDevIns);
-    if (rc == VERR_NOT_AVAILABLE)
-        return VINF_SUCCESS;
-#endif /* VIRTIO_REL_INFO_DUMP */
-    AssertMsgReturn(rc == VINF_SUCCESS || rc == VERR_NOT_AVAILABLE, ("%Rrc\n", rc), rc);
-    AssertMsgReturn(rc == VINF_SUCCESS && pVirtqBuf->cbPhysReturn,
-                    ("Not enough Rx buffers or capacity to accommodate ethernet packet\n"),
-                    VERR_INTERNAL_ERROR);
-
-    /*
-     * Try to do fast (e.g. single-buffer) copy to guest, even if MRG_RXBUF feature is enabled
-     */
-    STAM_PROFILE_START(&pThis->StatReceiveStore, a);
-    if (RT_LIKELY(FEATURE_DISABLED(MRG_RXBUF))
-        || RT_LIKELY(pVirtqBuf->cbPhysReturn > cb + cbPktHdr))
-    {
-        Log7Func(("Send Rx packet header and data to guest (single-buffer copy)...\n"));
-        pRxPktHdr->uNumBuffers = 1;
-        rc = virtioCoreR3VirtqUsedBufPut(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, cbPktHdr,  pRxPktHdr, pVirtqBuf, 0  /* cbEnqueue */);
-        if (rc == VINF_SUCCESS)
-            rc = virtioCoreR3VirtqUsedBufPut(pDevIns, &pThis->Virtio, pRxVirtq->uIdx, cb, pvBuf, pVirtqBuf, cbPktHdr + cb /* cbEnqueue */);
-        virtioCoreVirtqUsedRingSync(pDevIns, &pThis->Virtio, pRxVirtq->uIdx);
-        AssertMsgReturn(rc == VINF_SUCCESS, ("%Rrc\n", rc), rc);
-    }
-    else
-    {
-        Log7Func(("Send Rx pkt to guest (merged-buffer copy [MRG_RXBUF feature])...\n"));
-        rc = virtioNetR3RxPktMultibufXfer(pDevIns, pThis, (uint8_t *)pvBuf, cb, pRxPktHdr, pRxVirtq, pVirtqBuf);
+#endif
+    if (RT_FAILURE(rc))
         return rc;
-    }
-    STAM_PROFILE_STOP(&pThis->StatReceiveStore, a);
 #ifdef VIRTIO_REL_INFO_DUMP
     if (ASMAtomicXchgBool(&pThis->Virtio.fRecovering, false))
         LogRel(("[%s] Recovery complete on successfully receiving a packet\n", pThis->szInst));
@@ -3007,10 +2954,16 @@ static DECLCALLBACK(void) virtioNetR3NetworkDown_XmitPending(PPDMINETWORKDOWN pI
     PVIRTIONETCC    pThisCC = RT_FROM_MEMBER(pInterface, VIRTIONETCC, INetworkDown);
     PPDMDEVINS      pDevIns = pThisCC->pDevIns;
     PVIRTIONET      pThis   = PDMDEVINS_2_DATA(pThisCC->pDevIns, PVIRTIONET);
-    PVIRTIONETVIRTQ pTxVirtq  = &pThis->aVirtqs[TXQIDX(0)];
+    PVIRTIONETWORKER pWorker = &pThis->aWorkers[TXQIDX(0)];
     STAM_COUNTER_INC(&pThis->StatTransmitByNetwork);
 
-    (void)virtioNetR3TransmitPkts(pDevIns, pThis, pThisCC, pTxVirtq, true /*fOnWorkerThread*/);
+    /* Do not run guest TX inline on the NAT poll thread. A resource
+     * notification can also end the worker's timed pressure backoff. */
+    if (pWorker->hEvtProcess != NIL_SUPSEMEVENT)
+    {
+        int rc = PDMDevHlpSUPSemEventSignal(pDevIns, pWorker->hEvtProcess);
+        AssertRC(rc);
+    }
 }
 
 /**
@@ -3310,10 +3263,12 @@ static DECLCALLBACK(int) virtioNetR3WorkerThread(PPDMDEVINS pDevIns, PPDMTHREAD 
                 && pThread->enmState == PDMTHREADSTATE_RUNNING
                 && !IS_VIRTQ_EMPTY(pDevIns, &pThis->Virtio, uIdx))
             {
-                /* Only the dedicated worker waits, never XmitPending or a
-                 * holder of the transmit lock. NAT may never signal a retry.
-                 * Do not let guest kicks cancel backoff under sustained load. */
-                RTThreadSleep(cMsRetry);
+                /* Resource notifications can end the wait early. The guest
+                 * kick path only signals when fSleeping is set. */
+                if (rcTx == VERR_TRY_AGAIN)
+                    PDMDevHlpSUPSemEventWaitNoResume(pDevIns, pWorker->hEvtProcess, cMsRetry);
+                else
+                    RTThreadSleep(cMsRetry);
                 cMsRetry = RT_MIN(cMsRetry * 2, 16U);
             }
             else

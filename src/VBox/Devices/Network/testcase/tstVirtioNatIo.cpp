@@ -1,0 +1,213 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* The Python runner inserts the actual ring, TCP timer and connect routines. */
+#include <algorithm>
+#include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+#define MIN(x,y) ((x) < (y) ? (x) : (y))
+#define SCALE_MS 1000000
+static uint32_t now;
+static uint64_t clockNs(void *) { return uint64_t(now) * SCALE_MS; }
+struct Callbacks { decltype(&clockNs) clock_get_ns = clockNs; };
+struct Slirp
+{
+    Callbacks *cb;
+    void *opaque;
+    uint32_t time_fasttimo, last_slowtimo;
+    bool do_slowtimo;
+};
+struct socket { int s, so_state; };
+#define SS_ISFCONNECTING 1
+#define SS_NOFDREF 2
+#define SS_PERSISTENT_MASK 4
+using socklen_t = unsigned;
+static int socketError, queryError;
+static int query(void *p)
+{
+    if (queryError) { errno = queryError; return -1; }
+    *static_cast<int *>(p) = socketError;
+    socketError = 0;
+    return 0;
+}
+#define getsockopt(fd,level,what,p,n) query(p)
+#define DECLINLINE(t) static t
+#define DECLHIDDEN(t) static t
+#define RT_ELEMENTS(a) (sizeof(a) / sizeof((a)[0]))
+#define RT_NOREF(a) (void)(a)
+#define RT_SUCCESS(x) ((x) >= 0)
+#define RT_FAILURE(x) ((x) < 0)
+#define RT_LIKELY(x) (x)
+#define RT_MIN std::min
+#define VINF_SUCCESS 0
+#define VERR_INVALID_PARAMETER -1
+#define VERR_INVALID_STATE -2
+#define VERR_NOT_AVAILABLE -3
+#define VERR_BUFFER_OVERFLOW -4
+#define VERR_TRY_AGAIN -5
+#define AssertReturn(x,err) do { if (!(x)) return err; } while (0)
+#define STAM_PROFILE_START(...)
+#define STAM_PROFILE_STOP(...)
+#define ASMMemoryFence() ((void)0)
+#define VIRTQ_SIZE 8
+#define VIRTQBUF_MAGIC 42
+#define VIRTIO_F_EVENT_IDX 1
+#define IS_DRIVER_OK(p) ((p)->ready)
+#define FEATURE_ENABLED(f) pThis->merged
+struct VIRTQCOMPLETION { uint32_t uHead, cbWritten; };
+struct Queue
+{
+    uint16_t uAvailIdxShadow = 0, uUsedIdxShadow = 0, uQueueSize = VIRTQ_SIZE, actual = 0, uIdx = 0;
+    bool uEnable = true, fUsedRingEvent = false;
+};
+struct Core
+{
+    Queue aVirtqueues[1];
+    bool fLegacyDriver = false, ready = true;
+    unsigned uDriverFeatures = 0;
+};
+struct Net { Core Virtio; uint8_t cbPktHdr = 12; bool merged = true; };
+struct Header { uint8_t data[10]; uint16_t uNumBuffers; };
+struct VIRTQBUF_T { unsigned u32Magic, cRefs, uHeadIdx; size_t cbPhysReturn, cursor; };
+using PVIRTQBUF = VIRTQBUF_T *;
+using PVIRTIONETPKTHDR = Header *;
+using PVIRTQUEUE = Queue *;
+using PVIRTIONETVIRTQ = Queue *;
+using PVIRTIOCORE = Core *;
+using PVIRTIONET = Net *;
+using PPDMDEVINS = void *;
+using PVIRTIONETCC = void *;
+static std::vector<uint8_t> buffers[VIRTQ_SIZE];
+static std::vector<VIRTQCOMPLETION> used;
+static int failHead = -1;
+static int syncs;
+#define virtioReadAvailRingIdx(d,c,q) ((q)->actual)
+#define virtioReadAvailDescIdx(d,c,q,i) ((i) % VIRTQ_SIZE)
+#define virtioReadAvailUsedEvent(...) 0
+#define virtioWriteUsedAvailEvent(...) ((void)0)
+static VIRTQCOMPLETION slots[VIRTQ_SIZE];
+static int failSlot = -1;
+static bool failIndex;
+static int virtioWriteUsedElem(void *, Core *, Queue *, uint16_t i, uint32_t head, uint32_t len)
+{
+    if (i == failSlot)
+        return VERR_INVALID_STATE;
+    slots[i % VIRTQ_SIZE] = {head, len};
+    return 0;
+}
+static int virtioWriteUsedRingIdx(void *, Core *, Queue *q, uint16_t end)
+{
+    if (failIndex)
+        return VERR_INVALID_STATE;
+    for (uint16_t i = q->uUsedIdxShadow; i != end; ++i)
+        used.push_back(slots[i % VIRTQ_SIZE]);
+    return 0;
+}
+#define virtioCoreNotifyGuestDriver(d,c,i) (++syncs)
+#define virtioCoreVirtqAvailBufCount(d,c,i) virtioCoreVirtqAvailCnt(d,c,&(c)->aVirtqueues[i])
+static int virtioCoreR3VirtqAvailBufGet(void *, Core *, uint16_t, uint16_t head, PVIRTQBUF b)
+{
+    b->uHeadIdx = head;
+    b->cbPhysReturn = buffers[head].size();
+    b->cursor = 0;
+    return 0;
+}
+static int virtioCoreR3VirtqUsedBufPut(void *, Core *, uint16_t, size_t cb, const void *src, PVIRTQBUF b, size_t enqueue)
+{
+    assert(!enqueue && b->cursor + cb <= b->cbPhysReturn);
+    if ((int)b->uHeadIdx == failHead)
+        return VERR_INVALID_STATE;
+    memcpy(buffers[b->uHeadIdx].data() + b->cursor, src, cb);
+    b->cursor += cb;
+    return 0;
+}
+
+#include "io.inc"
+
+static void testPacket()
+{
+    Net n;
+    auto &q = n.Virtio.aVirtqueues[0];
+    Header hdr{};
+    uint8_t payload[] = {1,2,3,4,5,6,7,8};
+    auto deliver = [&] {
+        return virtioNetR3CopyRxPktToGuest(nullptr, &n, nullptr, payload, sizeof(payload), &hdr, 12, &q);
+    };
+    q.uAvailIdxShadow = q.uUsedIdxShadow = UINT16_MAX;
+    q.actual = 0;
+    buffers[7].resize(14);
+    assert(virtioCoreVirtqAvailCnt(nullptr, &n.Virtio, &q) == 1);
+    assert(deliver() == VERR_TRY_AGAIN);
+    q.actual = 1;
+    buffers[0].resize(3);
+    assert(deliver() == VERR_TRY_AGAIN);
+    q.actual = 2;
+    buffers[1].resize(32);
+    failHead = 1;
+    assert(deliver() == VERR_INVALID_STATE);
+    assert(!syncs && used.empty() && q.uAvailIdxShadow == UINT16_MAX && q.uUsedIdxShadow == UINT16_MAX);
+    failHead = -1;
+    failSlot = 0; /* second used entry after wrap */
+    assert(deliver() == VERR_INVALID_STATE);
+    failSlot = -1;
+    failIndex = true;
+    assert(deliver() == VERR_INVALID_STATE);
+    assert(!syncs && used.empty() && q.uAvailIdxShadow == UINT16_MAX && q.uUsedIdxShadow == UINT16_MAX);
+    failIndex = false;
+    assert(!deliver() && syncs == 1 && used.size() == 3);
+    assert(q.uAvailIdxShadow == 2 && q.uUsedIdxShadow == 2);
+    assert(used[0].uHead == 7 && used[0].cbWritten == 14 && used[1].cbWritten == 3 && used[2].cbWritten == 3);
+    assert(buffers[7][10] == 3 && !memcmp(&buffers[7][12], payload, 2));
+    assert(!memcmp(buffers[0].data(), payload + 2, 3) && !memcmp(buffers[1].data(), payload + 5, 3));
+    n.merged = false;
+    q.actual = 3;
+    buffers[2].resize(19);
+    assert(deliver() == VERR_BUFFER_OVERFLOW && syncs == 1 && q.uAvailIdxShadow == 2);
+    buffers[2].resize(20);
+    assert(!deliver() && used.size() == 4 && syncs == 2 && buffers[2][10] == 1);
+    assert(!memcmp(&buffers[2][12], payload, 8));
+    puts("PASS: split RX shortage, write failure, 16-bit wrap, retry, exact fit and single publication");
+}
+}
+
+void testNatIo()
+{
+    testPacket();
+    Callbacks cb;
+    Slirp s{&cb, nullptr, 0, 100, true};
+    auto wait = [&](uint32_t t, uint32_t ms = 1000) {
+        now = t;
+        slirp_update_timeout(&s, &ms);
+        return ms;
+    };
+    assert(wait(100) == 499 && wait(590) == 9 && wait(599) == 0);
+    assert(wait(101, 0) == 0 && wait(101, 3) == 3);
+    s.time_fasttimo = 598;
+    assert(wait(598) == 1 && wait(599) == 0);
+    s.last_slowtimo = 598;
+    assert(wait(599) == 1 && wait(600) == 0);
+    s.time_fasttimo = 0;
+    s.last_slowtimo = UINT32_MAX - 2;
+    assert(wait(1) == 495);
+    struct socket so{1, SS_ISFCONNECTING};
+    queryError = EINTR;
+    assert(!slirp_connect_complete(&so) && so.so_state == SS_ISFCONNECTING);
+    for (int error : {EINPROGRESS, EAGAIN, EALREADY, ENOTCONN})
+    {
+        queryError = error;
+        assert(!slirp_connect_complete(&so) && so.so_state == SS_ISFCONNECTING);
+    }
+    queryError = 0;
+    assert(slirp_connect_complete(&so) && !so.so_state);
+    for (int error : {ECONNREFUSED, ENOTCONN})
+    {
+        so.so_state = SS_ISFCONNECTING;
+        socketError = error;
+        assert(slirp_connect_complete(&so) && so.so_state == SS_NOFDREF && !socketError);
+    }
+    puts("PASS: TCP timer deadlines, rollover, connect retry, completion and refusal");
+}

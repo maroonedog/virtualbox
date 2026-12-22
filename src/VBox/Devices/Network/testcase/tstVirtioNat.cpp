@@ -43,6 +43,7 @@ struct RTNETTCP { uint8_t ab[20]; };
 #define Log4(...)
 #define Log4Func(...)
 #define LogFlowFunc(...)
+#define LogFlowFuncEnter()
 #define LogRelMax(...)
 #define VERR_INVALID_STATE -13
 #define VINF_TRY_AGAIN 52
@@ -89,9 +90,31 @@ static bool ASMAtomicCmpXchgU32(std::atomic<unsigned> *a, unsigned v, unsigned c
     return a->compare_exchange_strong(c, v);
 }
 
-struct SG { size_t cbUsed; struct { void *pvSeg; } aSegs[1]; };
+struct SG
+{
+    size_t cbUsed;
+    struct { void *pvSeg; size_t cbSeg; } aSegs[1];
+    unsigned fFlags, cSegs;
+    size_t cbAvailable;
+    void *pvAllocator, *pvUser;
+};
+using PDMSCATTERGATHER = SG;
+using PPPDMSCATTERGATHER = SG **;
+#define PDMSCATTERGATHER_FLAGS_MAGIC 16
+#define PDMSCATTERGATHER_FLAGS_MAGIC_MASK 16
+#define PDMSCATTERGATHER_FLAGS_OWNER_1 1
+#define RTCritSectIsOwner(p) (*(p))
+#define RT_ALIGN_Z(x,y) (((x) + (y) - 1) & ~size_t((y) - 1))
+#define ASMAtomicAddU32(p,n) (p)->fetch_add(n)
+#define ASMAtomicSubU32(p,n) (p)->fetch_sub(n)
+#define ASMAtomicIncU32(p) ++*(p)
+#define SLIRP_POLL_IN 1
+#define SLIRP_POLL_PRI 2
+#define SLIRP_POLL_OUT 4
+#define SLIRP_POLL_ERR 8
 using PPDMSCATTERGATHER = SG *;
-struct PDMNETWORKGSO {};
+struct PDMNETWORKGSO { unsigned cbHdrsTotal, cbMaxSeg; };
+using PCPDMNETWORKGSO = const PDMNETWORKGSO *;
 using PPDMNETWORKGSO = PDMNETWORKGSO *;
 struct VIRTIONETPKTHDR
 {
@@ -113,7 +136,14 @@ struct Worker { unsigned uIdx; bool fSleeping, fNotified; int hEvtProcess; };
 using PVIRTIONETWORKER = Worker *;
 struct Queue { int uIdx; bool fCtlVirtq; };
 using PVIRTIONETVIRTQ = Queue *;
-struct Thread { int enmState = PDMTHREADSTATE_RUNNING; void *pvUser; };
+using RTTHREAD = int;
+#define RT_OS_DARWIN 1
+#define NIL_RTTHREAD 0
+#define RTThreadSelf() 1
+static unsigned pokes;
+static void RTThreadPoke(RTTHREAD h) { assert(h == 2); ++pokes; }
+struct ThreadStub { int enmState = PDMTHREADSTATE_RUNNING; void *pvUser; RTTHREAD Thread = 2; };
+using Thread = ThreadStub;
 using PPDMTHREAD = Thread *;
 struct Dev
 {
@@ -126,7 +156,7 @@ struct Dev
     std::atomic<unsigned> uIsTransmitting{0};
     unsigned cbPktHdr = 12, StatTransmitPackets = 0, StatTransmitBytes = 0;
     unsigned StatTransmitGSO = 0, StatTransmitCSum = 0, StatTransmitFailed = 0, StatTransmitRetries = 0;
-    unsigned StatTransmitByThread = 0;
+    unsigned StatTransmitByThread = 0, StatTransmitByNetwork = 0;
 };
 using PVIRTIONET = Dev *;
 using PPDMDEVINS = Dev *;
@@ -238,8 +268,10 @@ static int virtioCoreR3VirtqAvailBufPeek(void *, Core *, int, VIRTQBUF_T *b)
     b->pSgPhysSend = &buf;
     return pending ? 0 : VERR_NOT_AVAILABLE;
 }
+static bool rxRetry;
 static void RTThreadSleep(unsigned ms)
 {
+    if (rxRetry) { assert(ms == 1); return; }
     assert(!locked && !led && pending && delays.size() < 20);
     delays.push_back(ms);
 }
@@ -248,6 +280,11 @@ static RxMode rxMode;
 static std::vector<unsigned> waits;
 static int PDMDevHlpSUPSemEventWaitNoResume(Dev *d, int event, unsigned ms)
 {
+    if (event != d->hEventRxDescAvail && ms != RT_INDEFINITE_WAIT)
+    {
+        RTThreadSleep(ms);
+        return VERR_TIMEOUT;
+    }
     assert(!pending);
     if (event == d->hEventRxDescAvail)
     {
@@ -276,6 +313,8 @@ static int PDMDevHlpSUPSemEventWaitNoResume(Dev *d, int event, unsigned ms)
 
 static std::atomic<int> live{0}, wakes{0};
 static bool failDup, failQueue, synchronous;
+static void *RTMemAlloc(size_t cb) { ++live; return malloc(cb); }
+static void *RTMemAllocZ(size_t cb) { ++live; return calloc(1, cb); }
 static void *RTMemDup(const void *pv, size_t cb)
 {
     if (failDup)
@@ -286,6 +325,8 @@ static void *RTMemDup(const void *pv, size_t cb)
 static void RTMemFree(void *p) { assert(p); --live; free(p); }
 struct Down
 {
+    unsigned resumed = 0, noSpace = 0;
+    void pfnXmitPending(Down *) { ++resumed; }
     int waitRc = 0;
     unsigned received = 0;
     bool *stopOnWait = nullptr;
@@ -302,19 +343,34 @@ struct Down
         }
         return waitRc;
     }
-    int pfnReceive(Down *, void *, size_t) { ++received; return 0; }
+    int pfnReceive(Down *, void *, size_t)
+    {
+        if (noSpace) { --noSpace; return VERR_TRY_AGAIN; }
+        ++received;
+        return 0;
+    }
 } down;
+struct pollfd { int revents, events; };
+#define drvNAT_PollEventHostToSlirp(i) (i)
+#define SLIRP_POLL_HUP 16
+#define TXQIDX(i) (i)
+#define NIL_SUPSEMEVENT (-1)
+static unsigned txSignals;
+#define PDMDevHlpSUPSemEventSignal(d,e) (++txSignals, 0)
 struct NAT : Drv
 {
+    bool fRxThrottled = false, fTxNotifyOnEnd = false;
+    std::atomic<bool> fTxBlocked{false};
+    std::atomic<unsigned> cTxPending{0}, cbTxPending{0};
     bool XmitLock = false;
     Thread *pSlirpThread;
-    std::atomic<bool> fWakeupPending{false};
+    std::atomic<bool> fWakeupPending{false}, fWakeupMissed{false};
     unsigned cTxBatch = 0, cSockets = 0;
     size_t cbTxBatch = 0;
     int hSlirpReqQueue = 1, hRecvReqQueue = 2;
     int enmLinkState = 0, enmLinkStateWant = 0;
     unsigned StatConsumerFalse = 0;
-    struct { int revents; } aPolls[1]{};
+    struct pollfd aPolls[2]{};
     bool fRxStopping = false;
     std::atomic<unsigned> StatNATRecvWakeups{0};
     Down *pIAboveNet = &down;
@@ -326,12 +382,19 @@ static int RTCritSectTryEnter(bool *held) { return std::exchange(*held, true) ? 
 static void RTCritSectLeave(bool *held) { assert(std::exchange(*held, false)); }
 /* Fake the POSIX pipe even when the standalone tests are run on Windows. */
 static std::atomic<unsigned> pipeBytes{0}, writes{0};
-static int writeError, readError;
+static int writeError, readError, failWrites;
+static NAT *duringFailure;
+static void drvNATNotifyNATThread(NAT *, const char *);
 static int pipeWrite(size_t *cb)
 {
     ++writes;
-    if (writeError)
+    if (writeError || failWrites)
+    {
+        if (duringFailure)
+            drvNATNotifyNATThread(std::exchange(duringFailure, nullptr), "coalesced on error");
+        if (failWrites) { --failWrites; return VERR_INVALID_STATE; }
         return std::exchange(writeError, 0);
+    }
     ++pipeBytes;
     *cb = 1;
     return 0;
@@ -359,6 +422,12 @@ static std::vector<SG> requests;
 static int fakePoll(NAT *n, Thread *t, unsigned ms)
 {
     assert(pollMs.size() < 20 && n->cSockets == 1);
+    if (pollMs.empty() && failWrites)
+    {
+        duringFailure = n;
+        drvNATNotifyNATThread(n, "repeated write failure");
+        assert(!n->fWakeupPending && n->fWakeupMissed && !duringFailure && !pipeBytes && pokes == 1);
+    }
     pollMs.push_back(ms);
     if (pollMs.size() == stopAt)
         t->enmState = 2;
@@ -612,9 +681,11 @@ static void testNatPoll()
     readError = VERR_INTERRUPTED;
     drvNATDrainWakeup(&n);
     assert(!n.fWakeupPending && !pipeBytes && writes == 1);
+    duringFailure = &n;
     writeError = VERR_INVALID_STATE;
     drvNATNotifyNATThread(&n, "failed write");
-    assert(!n.fWakeupPending);
+    assert(n.fWakeupPending && pipeBytes == 1 && !duringFailure);
+    drvNATDrainWakeup(&n);
     writeError = VERR_INTERRUPTED;
     drvNATNotifyNATThread(&n, "retry");
     assert(n.fWakeupPending && pipeBytes == 1);
@@ -633,10 +704,13 @@ static void testNatPoll()
     };
     duringDrain = &n; /* The last request arrives between pipe read and rearm. */
     run(129, 100, 4);
-    assert(!duringDrain && writes == 4);
+    assert(!duringDrain && writes == 5);
     assert((pollMs == std::vector<unsigned>{0,0,0,1000}));
     run(5, 65536, 4);
     assert((pollMs == std::vector<unsigned>{0,0,0,1000}));
+    failWrites = 2;
+    run(1, 100, 3);
+    assert(!n.fWakeupMissed && (pollMs == std::vector<unsigned>{0,0,1000}));
     run(200, 100, 1); /* suspend during the first burst, drain remainder */
     printf("PASS: 1024 concurrent notifications -> 1 write, TX fairness, GSO budget and stop drain\n");
 }
@@ -662,6 +736,92 @@ static void testNatWait()
     puts("PASS: NAT preserves a waiting frame and checks stop before delivery");
 }
 
+static void testPressure()
+{
+    NAT n;
+    Thread t;
+    n.pSlirpThread = &t;
+    synchronous = false;
+    int const mask = SLIRP_POLL_IN | SLIRP_POLL_PRI | SLIRP_POLL_OUT | SLIRP_POLL_ERR;
+    assert(drvNATFilterReads(&n, mask) == mask);
+    for (unsigned i = 0; i < DRVNAT_RX_PAUSE; ++i)
+        assert(drvNAT_SendPacketCb(frame, sizeof(frame), &n) == sizeof(frame));
+    assert(drvNATFilterReads(&n, mask) == (SLIRP_POLL_OUT | SLIRP_POLL_ERR));
+    n.aPolls[1] = {SLIRP_POLL_ERR | SLIRP_POLL_HUP, SLIRP_POLL_IN | SLIRP_POLL_ERR};
+    assert(!drvNAT_GetREventsCb(1, &n));
+    n.aPolls[1].events = SLIRP_POLL_OUT;
+    assert(drvNAT_GetREventsCb(1, &n) == (SLIRP_POLL_ERR | SLIRP_POLL_HUP));
+    while (n.cPkts > DRVNAT_RX_RESUME)
+    {
+        assert(!drvNATFilterReads(&n, SLIRP_POLL_IN));
+        drvNATRecvWorker(&n, queue.back(), sizeof(frame));
+        queue.pop_back();
+    }
+    assert(pipeBytes == 1 && drvNATFilterReads(&n, mask) == mask);
+    drvNATDrainWakeup(&n);
+    for (auto *p : queue)
+        drvNATRecvWorker(&n, p, sizeof(frame));
+    queue.clear();
+    assert(!n.cPkts && !n.StatQueuePktDropped && !live);
+
+    synchronous = rxRetry = true;
+    down.noSpace = 2;
+    unsigned before = down.received;
+    assert(drvNAT_SendPacketCb(frame, sizeof(frame), &n) == sizeof(frame));
+    assert(!live && down.received == before + 1);
+    down.noSpace = 8;
+    assert(drvNAT_SendPacketCb(frame, sizeof(frame), &n) == sizeof(frame));
+    assert(n.StatQueuePktDropped == 1 && !live && down.received == before + 1);
+    synchronous = rxRetry = false;
+
+    PDMNETWORKGSO gsoInfo{40, 1400};
+    for (bool large : {false, true})
+    {
+        std::vector<SG *> held;
+        unsigned const limit = large ? DRVNAT_TX_BYTES / 65536 : DRVNAT_TX_PACKETS;
+        assert(!drvNATNetworkUp_BeginXmit(&n, true));
+        for (unsigned i = 0; i < limit; ++i)
+        {
+            SG *p;
+            assert(!drvNATNetworkUp_AllocBuf(&n, large ? 65535 : 64, large ? &gsoInfo : nullptr, &p));
+            held.push_back(p);
+        }
+        SG *p = nullptr;
+        assert(drvNATNetworkUp_AllocBuf(&n, 64, nullptr, &p) == VERR_TRY_AGAIN && !p);
+        assert(n.fTxNotifyOnEnd && !n.fTxBlocked && !pipeBytes);
+        if (!large)
+            for (auto *sgBuf : held)
+                sgBuf->aSegs[0].cbSeg = 64; /* E1000 shortens the segment. */
+        drvNATNetworkUp_EndXmit(&n);
+        assert(!n.XmitLock && !n.fTxNotifyOnEnd && n.fTxBlocked);
+        drvNATDrainWakeup(&n);
+        before = down.resumed;
+        while (held.size() > limit / 2)
+        {
+            assert(!drvNATProcessBatch(&n) && down.resumed == before);
+            drvNATFreeSgBuf(&n, held.back());
+            held.pop_back();
+        }
+        assert(!drvNATProcessBatch(&n) && down.resumed == before + 1);
+        assert(!drvNATProcessBatch(&n) && down.resumed == before + 1);
+        assert(!drvNATNetworkUp_BeginXmit(&n, true));
+        assert(!drvNATNetworkUp_AllocBuf(&n, 64, nullptr, &p));
+        drvNATNetworkUp_EndXmit(&n);
+        drvNATFreeSgBuf(&n, p);
+        for (auto *sgBuf : held)
+            drvNATFreeSgBuf(&n, sgBuf);
+        assert(!n.cTxPending && !n.cbTxPending && !live);
+    }
+    Dev dev;
+    cc.pDevIns = &dev;
+    virtioNetR3NetworkDown_XmitPending(&cc);
+    assert(txSignals == 1 && dev.StatTransmitByNetwork == 1);
+    cc.pDevIns = nullptr;
+    puts("PASS: RX pause/resume, bounded retry, TX packet/byte limits and single resume");
+}
+
+void testNatIo();
+
 int main()
 {
     testTx();
@@ -669,4 +829,6 @@ int main()
     testRxWait();
     testNatPoll();
     testNatWait();
+    testPressure();
+    testNatIo();
 }

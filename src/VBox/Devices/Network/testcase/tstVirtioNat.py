@@ -11,8 +11,8 @@ tx = (here.parent / "DevVirtioNet.cpp").read_text(encoding="utf-8")
 nat = (here.parent / "DrvNAT.cpp").read_text(encoding="utf-8")
 
 
-def function(source, signature):
-    start = source.index("static " + signature)
+def function(source, signature, prefix="static "):
+    start = source.index(prefix + signature)
     start_body = source.index("\n{", start)
     assert ";" not in source[start:start_body], signature
     return source[start:source.index("\n}", start_body) + 2]
@@ -20,7 +20,7 @@ def function(source, signature):
 
 parts = [line for line in (tx + "\n" + nat).splitlines()
          if line.startswith(("#define VIRTIONET_MAX_FRAME_SIZE ", "#define DRVNAT_MAX_RX_",
-                             "#define DRVNAT_TX_BATCH_", "#define IPV4_MAX_MTU "))]
+                             "#define DRVNAT_TX_", "#define DRVNAT_RX_", "#define DRVNAT_MAXFRAMESIZE ", "#define IPV4_MAX_MTU "))]
 parts.extend([
     function(tx, "int virtioNetR3CheckRxBufsAvail("),
     function(tx, "bool virtioNetR3AreRxBufsAvail("),
@@ -29,6 +29,11 @@ parts.extend([
     function(nat, "bool drvNATProcessBatch("),
     function(nat, "void drvNATNotifyNATThread(PDRVNAT pThis, const char *pszWho)\n{"),
     function(nat, "void drvNATDrainWakeup("),
+    function(nat, "int drvNATFilterReads("),
+    function(nat, "DECLCALLBACK(int) drvNAT_GetREventsCb(int idx, void *opaque)\n{"),
+    function(tx, "DECLCALLBACK(void) virtioNetR3NetworkDown_XmitPending("),
+    function(nat, "void drvNATFreeSgBuf("),
+    function(nat, "DECLCALLBACK(int) drvNATNetworkUp_AllocBuf("),
     function(nat, "DECLCALLBACK(int) drvNATNetworkUp_BeginXmit("),
     function(nat, "DECLCALLBACK(void) drvNATNetworkUp_EndXmit("),
     function(nat, "DECLCALLBACK(int) drvNATAsyncIoThread("),
@@ -43,6 +48,19 @@ parts.extend([
     function(nat, "ssize_t drvNAT_SendPacketCb("),
 ])
 
+core = (here.parents[1] / "VirtIO/VirtioCore.cpp").read_text(encoding="utf-8")
+slirp = (here.parents[3] / "libs/libslirp-4.9.5/src/slirp.c").read_text(encoding="utf-8")
+io = [line for line in slirp.splitlines() if line.startswith(("#define TIMEOUT_FAST ", "#define TIMEOUT_SLOW "))]
+io.extend([
+    function(slirp, "uint32_t slirp_timer_remaining("),
+    function(slirp, "void slirp_update_timeout("),
+    function(slirp, "bool slirp_connect_complete("),
+    function(core, "DECLINLINE(uint16_t) virtioCoreVirtqAvailCnt(", ""),
+    function(core, "DECLHIDDEN(int) virtioCoreR3VirtqPeekAt(", ""),
+    function(core, "DECLHIDDEN(int) virtioCoreR3VirtqCommitPacket(", ""),
+    function(tx, "int virtioNetR3RxPktMultibufXfer("),
+    function(tx, "int virtioNetR3CopyRxPktToGuest("),
+])
 # A void request silently discards the worker's yield status.
 submit = function(nat, "DECLCALLBACK(int) drvNATNetworkUp_SendBuf(")
 assert "RTREQFLAGS_IPRT_STATUS | RTREQFLAGS_NO_WAIT" in submit
@@ -50,10 +68,12 @@ assert "(PFNRT)drvNATSendWorker" in submit
 with tempfile.TemporaryDirectory() as tmp:
     code = (here / "tstVirtioNat.cpp").read_text(encoding="utf-8")
     Path(tmp, "test.cpp").write_text(code.replace('#include "callbacks.inc"', "\n\n".join(parts)), encoding="utf-8")
+    code = (here / "tstVirtioNatIo.cpp").read_text(encoding="utf-8")
+    Path(tmp, "io.cpp").write_text(code.replace('#include "io.inc"', "\n\n".join(io)), encoding="utf-8")
     if os.name == "nt" and shutil.which("cl"):
-        command = ["cl", "/nologo", "/std:c++17", "/EHsc", "/utf-8", "test.cpp"]
+        command = ["cl", "/nologo", "/std:c++17", "/EHsc", "/utf-8", "test.cpp", "io.cpp", "/Fe:test.exe"]
     else:
-        command = [os.environ.get("CXX", "c++"), "-pthread", "-std=c++17", "test.cpp", "-o", "test"]
+        command = [os.environ.get("CXX", "c++"), "-pthread", "-std=c++17", "test.cpp", "io.cpp", "-o", "test"]
     subprocess.run(command, cwd=tmp, check=True, env=dict(os.environ, TMP=".", TEMP="."))
     subprocess.run([str(Path(tmp, "test.exe" if os.name == "nt" else "test"))],
                    cwd=tmp, check=True, timeout=15)

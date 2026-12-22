@@ -845,32 +845,23 @@ void slirp_cleanup(Slirp *slirp)
 #define CONN_CANFRCV(so) \
     (((so)->so_state & (SS_FCANTRCVMORE | SS_ISFCONNECTED)) == SS_ISFCONNECTED)
 
-#ifdef VBOX
-/* Update the poll timeout according to pending slirp timers. */
-static void slirp_update_timeout(Slirp *slirp, int *timeout)
+/* A wakeup does not restart the TCP timer. Unsigned subtraction also
+ * covers a wrap of the 32-bit millisecond clock. */
+static uint32_t slirp_timer_remaining(uint32_t now, uint32_t start, uint32_t period)
 {
-    int t;
-#else
+    uint32_t elapsed = now - start;
+    return elapsed < period ? period - elapsed : 0;
+}
+
 static void slirp_update_timeout(Slirp *slirp, uint32_t *timeout)
 {
-    uint32_t t;
-#endif
-
-    if (*timeout <= TIMEOUT_FAST) {
-        return;
-    }
-
-    t = MIN(1000, *timeout);
-
-    /* If we have tcp timeout with slirp, then we will fill @timeout with
-     * more precise value.
-     */
-    if (slirp->time_fasttimo) {
-        *timeout = TIMEOUT_FAST;
-        return;
-    }
-    if (slirp->do_slowtimo) {
-        t = MIN(TIMEOUT_SLOW, t);
+    uint32_t t = MIN(1000U, *timeout);
+    if (t && (slirp->time_fasttimo || slirp->do_slowtimo)) {
+        uint32_t now = (uint32_t)(slirp->cb->clock_get_ns(slirp->opaque) / SCALE_MS);
+        if (slirp->time_fasttimo)
+            t = MIN(t, slirp_timer_remaining(now, slirp->time_fasttimo, TIMEOUT_FAST));
+        if (slirp->do_slowtimo)
+            t = MIN(t, slirp_timer_remaining(now, slirp->last_slowtimo, TIMEOUT_SLOW));
     }
     *timeout = t;
 }
@@ -1088,6 +1079,30 @@ void slirp_unregister_poll_socket(struct socket *so)
     }
 }
 
+/* Only leave the connecting state on a definitive result. A transient
+ * error must keep POLLOUT armed for the next pass. */
+static bool slirp_connect_complete(struct socket *so)
+{
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(so->s, SOL_SOCKET, SO_ERROR, (void *)&err, &len) < 0) {
+        err = errno;
+        if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK ||
+            err == EINPROGRESS || err == EALREADY || err == ENOTCONN)
+            return false;
+        if (!err)
+            err = EIO;
+    }
+    /* Reading SO_ERROR clears it. Never retry a reported socket error as
+     * though it were a transient failure of the query itself. */
+    so->so_state &= ~SS_ISFCONNECTING;
+    if (err) {
+        so->so_state &= SS_PERSISTENT_MASK;
+        so->so_state |= SS_NOFDREF;
+    }
+    return true;
+}
+
 void slirp_pollfds_poll(Slirp *slirp, int select_error,
                         SlirpGetREventsCb get_revents, void *opaque)
 {
@@ -1143,7 +1158,7 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
              * connection. We would then report it out of band, which the guest
              * would most probably not be ready for.
              */
-            if (revents & SLIRP_POLL_PRI) {
+            if (!(so->so_state & SS_ISFCONNECTING) && (revents & SLIRP_POLL_PRI)) {
                 ret = sorecvoob(so);
                 if (ret < 0) {
                     /* Socket error might have resulted in the socket being
@@ -1156,8 +1171,8 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
              */
             else
 #endif
-                if (revents &
-                     (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR | SLIRP_POLL_PRI)) {
+            if (!(so->so_state & SS_ISFCONNECTING) &&
+                (revents & (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR | SLIRP_POLL_PRI))) {
                 /*
                  * Check for incoming connections
                  */
@@ -1182,27 +1197,14 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
              * Check sockets for writing
              */
             if (!(so->so_state & SS_NOFDREF) &&
-                (revents & (SLIRP_POLL_OUT | SLIRP_POLL_ERR))) {
+                ((revents & (SLIRP_POLL_OUT | SLIRP_POLL_ERR)) ||
+                 ((so->so_state & SS_ISFCONNECTING) && (revents & SLIRP_POLL_HUP)))) {
                 /*
                  * Check for non-blocking, still-connecting sockets
                  */
                 if (so->so_state & SS_ISFCONNECTING) {
-                    /* Connected */
-                    so->so_state &= ~SS_ISFCONNECTING;
-
-                    ret = send(so->s, (const void *)&ret, 0, 0);
-                    if (ret < 0) {
-                        /* XXXXX Must fix, zero bytes is a NOP */
-                        if (errno == EAGAIN || errno == EWOULDBLOCK ||
-                            errno == EINPROGRESS || errno == ENOTCONN) {
-                            continue;
-                        }
-
-                        /* else failed */
-                        so->so_state &= SS_PERSISTENT_MASK;
-                        so->so_state |= SS_NOFDREF;
-                    }
-                    /* else so->so_state &= ~SS_ISFCONNECTING; */
+                    if (!slirp_connect_complete(so))
+                        continue;
 
                     /*
                      * Continue tcp_input
