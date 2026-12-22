@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Run the production virtio TX worker and NAT RX callbacks against fake PDM I/O."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+here = Path(__file__).resolve().parent
+tx = (here.parent / "DevVirtioNet.cpp").read_text(encoding="utf-8")
+nat = (here.parent / "DrvNAT.cpp").read_text(encoding="utf-8")
+
+
+def function(source, signature):
+    start = source.index("static " + signature)
+    start_body = source.index("\n{", start)
+    assert ";" not in source[start:start_body], signature
+    return source[start:source.index("\n}", start_body) + 2]
+
+
+parts = [line for line in (tx + "\n" + nat).splitlines()
+         if line.startswith(("#define VIRTIONET_MAX_FRAME_SIZE ", "#define DRVNAT_MAX_RX_",
+                             "#define IPV4_MAX_MTU "))]
+parts.extend([
+    function(tx, "int virtioNetR3ReadVirtioTxPktHdr("),
+    function(tx, "int virtioNetR3TransmitOne("),
+    function(tx, "int virtioNetR3TransmitPkts("),
+    function(tx, "DECLCALLBACK(int) virtioNetR3WorkerThread(PPDMDEVINS pDevIns, PPDMTHREAD pThread)\n{"),
+    function(nat, "DECLCALLBACK(int) drvNATRecv("),
+    function(nat, "int drvNATRecvSignal("),
+    function(nat, "DECLCALLBACK(int) drvNATRecvWakeup("),
+    function(nat, "DECLCALLBACK(void) drvNATRecvWorker("),
+    function(nat, "ssize_t drvNAT_SendPacketCb("),
+])
+
+with tempfile.TemporaryDirectory() as tmp:
+    code = (here / "tstVirtioNat.cpp").read_text(encoding="utf-8")
+    Path(tmp, "test.cpp").write_text(code.replace('#include "callbacks.inc"', "\n\n".join(parts)), encoding="utf-8")
+    if os.name == "nt" and shutil.which("cl"):
+        command = ["cl", "/nologo", "/std:c++17", "/EHsc", "/utf-8", "test.cpp"]
+    else:
+        command = [os.environ.get("CXX", "c++"), "-pthread", "-std=c++17", "test.cpp", "-o", "test"]
+    subprocess.run(command, cwd=tmp, check=True, env=dict(os.environ, TMP=".", TEMP="."))
+    subprocess.run([str(Path(tmp, "test.exe" if os.name == "nt" else "test"))],
+                   cwd=tmp, check=True, timeout=15)

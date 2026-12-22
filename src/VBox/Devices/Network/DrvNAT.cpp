@@ -99,6 +99,11 @@
 
 #define IPV4_MAX_MTU 65521
 #define IPV4_MIN_MTU 68
+/** Bound outstanding guest deliveries, including the frame blocked on RX.
+ * 512 standard frames are about 760 KiB. Allow jumbo MTUs up to the IPv4
+ * limit plus link headers, but never block the slirp poll/timer thread. */
+#define DRVNAT_MAX_RX_PACKETS 512
+#define DRVNAT_MAX_RX_FRAME   (IPV4_MAX_MTU + 64)
 
 #if RT_CLANG_PREREQ(3, 4) /* Most of the defined functions are not used. */
 # pragma clang diagnostic push
@@ -186,6 +191,8 @@ typedef struct DRVNAT
     RTCRITSECT              DevAccessLock;
     /** Number of in-flight packets. */
     volatile uint32_t       cPkts;
+    /** Stop accepting frames before waiting for the RX thread to suspend. */
+    volatile bool           fRxStopping;
     /** Transmit lock taken by BeginXmit and released by EndXmit. */
     RTCRITSECT              XmitLock;
 
@@ -234,7 +241,7 @@ static DECLCALLBACK(int) drvNATNotifyApplyPortForwardCommand(PDRVNAT pThis, bool
 /**
  * @callback_method_impl{FNPDMTHREADDRV}
  *
- * Queues guest process received packet. Triggered by drvNATRecvWakeup.
+ * Delivers queued packets to the guest. Signalled by drvNATRecvSignal.
  */
 static DECLCALLBACK(int) drvNATRecv(PPDMDRVINS pDrvIns, PPDMTHREAD pThread)
 {
@@ -243,26 +250,33 @@ static DECLCALLBACK(int) drvNATRecv(PPDMDRVINS pDrvIns, PPDMTHREAD pThread)
     if (pThread->enmState == PDMTHREADSTATE_INITIALIZING)
         return VINF_SUCCESS;
 
+    ASMAtomicWriteBool(&pThis->fRxStopping, false);
     while (pThread->enmState == PDMTHREADSTATE_RUNNING)
     {
         RTReqQueueProcess(pThis->hRecvReqQueue, 0);
-        if (ASMAtomicReadU32(&pThis->cPkts) == 0)
+        /* Each successful enqueue signals hEventRecv. A reservation alone
+         * does not imply there is work and must not make this thread spin. */
+        if (pThread->enmState == PDMTHREADSTATE_RUNNING)
             RTSemEventWait(pThis->hEventRecv, RT_INDEFINITE_WAIT);
     }
+    ASMAtomicWriteBool(&pThis->fRxStopping, true);
     return VINF_SUCCESS;
 }
 
-/**
- * @callback_method_impl{FNPDMTHREADWAKEUPDRV}
- */
+static int drvNATRecvSignal(PDRVNAT pThis)
+{
+    return RTSemEventSignal(pThis->hEventRecv);
+}
+
+/** @callback_method_impl{FNPDMTHREADWAKEUPDRV} */
 static DECLCALLBACK(int) drvNATRecvWakeup(PPDMDRVINS pDrvIns, PPDMTHREAD pThread)
 {
     RT_NOREF(pThread);
     PDRVNAT pThis = PDMINS_2_DATA(pDrvIns, PDRVNAT);
-    int rc = RTSemEventSignal(pThis->hEventRecv);
-
-    STAM_COUNTER_INC(&pThis->StatNATRecvWakeups);
-    return rc;
+    /* PDM suspends NATRX before the producer. RTReqQueueProcess also
+     * processes requests appended while draining, so close admission first. */
+    ASMAtomicWriteBool(&pThis->fRxStopping, true);
+    return drvNATRecvSignal(pThis);
 }
 
 /**
@@ -277,6 +291,14 @@ static DECLCALLBACK(int) drvNATRecvWakeup(PPDMDRVINS pDrvIns, PPDMTHREAD pThread
 static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
 {
     int rc;
+    /* Destruction drains pending requests after slirp and the threads
+     * have stopped. Do not wait for guest buffers in that case. */
+    if (ASMAtomicReadBool(&pThis->fRxStopping))
+    {
+        RTMemFree(pBuf);
+        ASMAtomicDecU32(&pThis->cPkts);
+        return;
+    }
     STAM_PROFILE_START(&pThis->StatNATRecv, a);
 
     rc = RTCritSectEnter(&pThis->DevAccessLock);
@@ -1229,7 +1251,7 @@ static int drvNAT_PollEventHostToSlirp(int iEvents) {
  * @param   cb      Size of packet.
  * @param   pvUser  Pointer to NAT State context.
  *
- * @returns Size of packet received or -1 on error.
+ * @returns Size accepted, or zero for a dropped frame (short write).
  *
  * @thread  NAT
  */
@@ -1238,26 +1260,47 @@ static ssize_t drvNAT_SendPacketCb(const void *pvBuf, ssize_t cb, void *pvUser /
     PDRVNAT const pThis = (PDRVNAT)pvUser;
     Assert(pThis);
 
+    /* libslirp treats a negative result as a critical error. Report a
+     * short write on overload instead, without claiming delivery. */
+    if (   ASMAtomicReadBool(&pThis->fRxStopping)
+        || !pThis->pSlirpThread
+        || pThis->pSlirpThread->enmState != PDMTHREADSTATE_RUNNING
+        || cb <= 0 || cb > DRVNAT_MAX_RX_FRAME)
+    {
+        STAM_REL_COUNTER_INC(&pThis->StatQueuePktDropped);
+        return 0;
+    }
+
+    uint32_t cPending;
+    do
+    {
+        cPending = ASMAtomicReadU32(&pThis->cPkts);
+        if (cPending >= DRVNAT_MAX_RX_PACKETS)
+        {
+            STAM_REL_COUNTER_INC(&pThis->StatQueuePktDropped);
+            return 0;
+        }
+    } while (!ASMAtomicCmpXchgU32(&pThis->cPkts, cPending + 1, cPending));
+
+    /* Reserve before publishing: the worker may finish before CallEx returns. */
     void * const pvNewBuf = RTMemDup(pvBuf, cb);
-    AssertReturn(pvNewBuf, -1);
+    if (pvNewBuf)
+    {
+        int rc = RTReqQueueCallEx(pThis->hRecvReqQueue, NULL /*ppReq*/, 0 /*cMillies*/, RTREQFLAGS_VOID | RTREQFLAGS_NO_WAIT,
+                                  (PFNRT)drvNATRecvWorker, 3, pThis, pvNewBuf, cb);
+        if (RT_SUCCESS(rc))
+        {
+            drvNATRecvSignal(pThis);
+            STAM_COUNTER_INC(&pThis->StatNATRecvWakeups);
+            STAM_COUNTER_INC(&pThis->StatQueuePktSent);
+            return cb;
+        }
+        RTMemFree(pvNewBuf);
+    }
 
-    LogFlow(("slirp_output BEGIN %p %d\n", pvNewBuf, cb));
-    Log6(("slirp_output: pvNewBuf=%p cb=%#x (pThis=%p)\n"
-          "%.*Rhxd\n", pvNewBuf, cb, pThis, cb, pvNewBuf));
-
-    /* don't queue new requests when the NAT thread is about to stop */
-    if (pThis->pSlirpThread->enmState != PDMTHREADSTATE_RUNNING)
-        return -1;
-
-    ASMAtomicIncU32(&pThis->cPkts);
-    int rc = RTReqQueueCallEx(pThis->hRecvReqQueue, NULL /*ppReq*/, 0 /*cMillies*/, RTREQFLAGS_VOID | RTREQFLAGS_NO_WAIT,
-                              (PFNRT)drvNATRecvWorker, 3, pThis, pvNewBuf, cb);
-    AssertRCStmt(rc, RTMemFree(pvNewBuf));
-    drvNATRecvWakeup(pThis->pDrvIns, pThis->pRecvThread);
-
-    STAM_COUNTER_INC(&pThis->StatQueuePktSent);
-    LogFlowFuncLeave();
-    return cb;
+    ASMAtomicDecU32(&pThis->cPkts);
+    STAM_REL_COUNTER_INC(&pThis->StatQueuePktDropped);
+    return 0;
 }
 
 /**
@@ -1510,6 +1553,7 @@ static DECLCALLBACK(void) drvNATDestruct(PPDMDRVINS pDrvIns)
 
     if (pThis)
     {
+        ASMAtomicWriteBool(&pThis->fRxStopping, true);
         if (pThis->pSlirp)
         {
             slirp_cleanup(pThis->pSlirp);
@@ -1520,6 +1564,8 @@ static DECLCALLBACK(void) drvNATDestruct(PPDMDRVINS pDrvIns)
 # define DRV_PROFILE_COUNTER(name, dsc)     DEREGISTER_COUNTER(name, pThis)
 # define DRV_COUNTING_COUNTER(name, dsc)    DEREGISTER_COUNTER(name, pThis)
 # include "slirp/counters.h"
+#else
+        PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatQueuePktDropped);
 #endif
         RTMemFree(pThis->aPolls);
         pThis->aPolls = NULL;
@@ -1528,6 +1574,9 @@ static DECLCALLBACK(void) drvNATDestruct(PPDMDRVINS pDrvIns)
     RTReqQueueDestroy(pThis->hSlirpReqQueue);
     pThis->hSlirpReqQueue = NIL_RTREQQUEUE;
 
+    /* RTReqQueueDestroy cancels requests without freeing their payloads. */
+    if (pThis->hRecvReqQueue != NIL_RTREQQUEUE)
+        RTReqQueueProcess(pThis->hRecvReqQueue, 0);
     RTReqQueueDestroy(pThis->hRecvReqQueue);
     pThis->hRecvReqQueue = NIL_RTREQQUEUE;
 
@@ -1836,6 +1885,9 @@ static DECLCALLBACK(int) drvNATConstruct(PPDMDRVINS pDrvIns, PCFGMNODE pCfg, uin
 # define DRV_PROFILE_COUNTER(name, dsc)     REGISTER_COUNTER(name, pThis, STAMTYPE_PROFILE, STAMUNIT_TICKS_PER_CALL, dsc)
 # define DRV_COUNTING_COUNTER(name, dsc)    REGISTER_COUNTER(name, pThis, STAMTYPE_COUNTER, STAMUNIT_COUNT,          dsc)
 # include "slirp/counters.h"
+#else
+    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatQueuePktDropped, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
+                           "Frames rejected by NAT RX queue", "/Drivers/NAT%u/QueuePktDropped", pDrvIns->iInstance);
 #endif
 
 #ifdef RT_OS_WINDOWS
