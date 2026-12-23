@@ -614,6 +614,18 @@ nine_context_box_upload(struct NineDevice9 *device,
                         unsigned src_layer_stride,
                         const struct pipe_box *src_box);
 
+bool
+nine_context_managed_upload(struct NineDevice9 *device,
+                        unsigned *counter,
+                        struct NineUnknown *src_ref,
+                        struct pipe_resource *res,
+                        unsigned level,
+                        const struct pipe_box *dst_box,
+                        enum pipe_format src_format,
+                        const void *src, unsigned src_stride,
+                        unsigned src_layer_stride,
+                        const struct pipe_box *src_box);
+
 struct pipe_query *
 nine_context_create_query(struct NineDevice9 *device, unsigned query_type);
 
@@ -643,7 +655,7 @@ void nine_state_set_defaults(struct NineDevice9 *, const D3DCAPS9 *,
                              bool is_reset);
 void nine_device_state_clear(struct NineDevice9 *);
 void nine_context_clear(struct NineDevice9 *);
-void nine_context_update_state(struct NineDevice9 *);
+bool nine_context_update_state(struct NineDevice9 *);
 
 void nine_state_init_sw(struct NineDevice9 *device);
 void nine_state_prepare_draw_sw(struct NineDevice9 *device,

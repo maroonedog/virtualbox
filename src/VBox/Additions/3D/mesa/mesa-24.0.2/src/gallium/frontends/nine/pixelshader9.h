@@ -134,8 +134,7 @@ NinePixelShader9_UpdateKey( struct NinePixelShader9 *ps,
         key |= ((uint64_t)1) << 52;
 
     res = ps->last_key != key;
-    if (res)
-        ps->next_key = key;
+    ps->next_key = key;
     return res;
 }
 

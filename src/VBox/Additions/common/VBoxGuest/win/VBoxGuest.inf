@@ -57,10 +57,12 @@ VBoxGuest_CopyFiles = 12 ; drivers
 VBoxTray_CopyFiles = 11 ; system32
 
 [Manufacturer]
-%ORACLE%=VBoxGuest@COMMA-NT-ARCH@
+%ORACLE%=VBoxGuestModels@COMMA-NT-ARCH@
+
+[VBoxGuestModels@DOT-NT-ARCH@]
+%VBoxGuest_DeviceDesc%=VBoxGuest,PCI\VEN_80ee&DEV_cafe
 
 [VBoxGuest@DOT-NT-ARCH@]
-%VBoxGuest_DeviceDesc%=VBoxGuest,PCI\VEN_80ee&DEV_cafe
 CopyFiles = VBoxGuest_CopyFiles
 CopyFiles = VBoxTray_CopyFiles ; Separate CopyFiles directive to make InfVerif.exe happy. Bug?
 AddReg = VBoxTray_Registry

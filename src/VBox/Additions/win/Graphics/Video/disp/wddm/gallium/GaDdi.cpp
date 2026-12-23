@@ -79,7 +79,9 @@ static HRESULT gaSurfaceCopyD2S(IDirect3DDevice9 *pDevice,
             Assert(hr == S_OK);
         }
 
-        hr = pSrcSurf->UnlockRect();
+        HRESULT const hrUnlock = pSrcSurf->UnlockRect();
+        if (SUCCEEDED(hr))
+            hr = hrUnlock;
         Assert(hr == S_OK);
     }
 
@@ -197,7 +199,25 @@ HRESULT APIENTRY GaDdiBlt(HANDLE hDevice, const D3DDDIARG_BLT *pData)
                     /* we support only Point & Linear, we ignore [Begin|Continue|End]PresentToDwm */
                     Assert((pData->Flags.Value & (~(0x00000100 | 0x00000200 | 0x00000400 | 0x00000001  | 0x00000002))) == 0);
 
-                    if (!pSrcRc->RcDesc.fFlags.RenderTarget || pDstRc->RcDesc.fFlags.RenderTarget)
+                    /* Nine can copy a 1:1 color region directly to a GPU texture.
+                     * Keep the old fallback for shadow-backed or incompatible resources. */
+                    RECT const &src = pData->SrcRect;
+                    RECT const &dst = pData->DstRect;
+                    bool const fDirect = pSrcRc != pDstRc
+                        && pDstRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_TEXTURE
+                        && !pDstRc->RcDesc.fFlags.Dynamic
+                        && pSrcRc->RcDesc.enmFormat == pDstRc->RcDesc.enmFormat
+                        && (pSrcRc->RcDesc.enmFormat == D3DDDIFMT_A8R8G8B8 || pSrcRc->RcDesc.enmFormat == D3DDDIFMT_X8R8G8B8)
+                        && pSrcRc->RcDesc.enmMultisampleType == D3DDDIMULTISAMPLE_NONE
+                        && pDstRc->RcDesc.enmMultisampleType == D3DDDIMULTISAMPLE_NONE
+                        && src.left >= 0 && src.top >= 0 && src.right > src.left && src.bottom > src.top
+                        && dst.left >= 0 && dst.top >= 0 && dst.right > dst.left && dst.bottom > dst.top
+                        && src.right - src.left == dst.right - dst.left && src.bottom - src.top == dst.bottom - dst.top
+                        && (UINT)src.right <= pSrcAlloc->SurfDesc.width && (UINT)src.bottom <= pSrcAlloc->SurfDesc.height
+                        && (UINT)dst.right <= pDstRc->aAllocations[pData->DstSubResourceIndex].SurfDesc.width
+                        && (UINT)dst.bottom <= pDstRc->aAllocations[pData->DstSubResourceIndex].SurfDesc.height;
+                    bool const fNeedsStaging = pSrcRc->RcDesc.fFlags.RenderTarget && !pDstRc->RcDesc.fFlags.RenderTarget;
+                    if (!fNeedsStaging || fDirect)
                     {
                         /** @todo It seems that Gallium flips the image vertically if scaling is applied.
                          * In this case the SVGA driver draws a quad using the source as texture
@@ -213,9 +233,9 @@ HRESULT APIENTRY GaDdiBlt(HANDLE hDevice, const D3DDDIARG_BLT *pData)
                          * At the moment NineDevice9_StretchRect includes VBox hack, see "Hack. Flip src Y."
                          */
                         hr = pDevice9If->StretchRect(pSrcSurfIf, &pData->SrcRect, pDstSurfIf, &pData->DstRect, Filter);
-                        Assert(hr == S_OK);
+                        Assert(hr == S_OK || (fNeedsStaging && hr == D3DERR_INVALIDCALL));
                     }
-                    else
+                    if (fNeedsStaging && (!fDirect || hr == D3DERR_INVALIDCALL))
                     {
                         /* If src is a render target and destination is not, StretchRect will fail.
                          * Instead use a very slow path: GetRenderTargetData + UpdateSurface with a tmp surface.
@@ -276,6 +296,82 @@ HRESULT APIENTRY GaDdiBlt(HANDLE hDevice, const D3DDDIARG_BLT *pData)
     return hr;
 }
 
+/* Nine derives every SYSTEMMEM offset from level zero. Windows can instead
+ * supply separate pointers and independently padded pitches for each mip. */
+static bool gaSharedAlphaLayout(PVBOXWDDMDISP_RESOURCE pRc, UINT cbPixel)
+{
+    UINT width = pRc->aAllocations[0].SurfDesc.d3dWidth;
+    uintptr_t const base = (uintptr_t)pRc->aAllocations[0].pvMem;
+    uintptr_t address = base;
+    for (UINT i = 0; i < pRc->cAllocations; ++i)
+    {
+        PVBOXWDDMDISP_ALLOCATION p = &pRc->aAllocations[i];
+        uint64_t const pitch = ((uint64_t)width * cbPixel + 3) & ~(uint64_t)3;
+        if (!address || (uintptr_t)p->pvMem != address || pitch != p->SurfDesc.pitch)
+            return false;
+        uint64_t const size = pitch * p->SurfDesc.height;
+        if (size > UINTPTR_MAX - address || size > UINT32_MAX - (address - base))
+            return false;
+        address += (uintptr_t)size;
+        width = width > 1 ? width / 2 : 1;
+    }
+    return true;
+}
+
+/* Use a one-level view of this allocation, without inferring its address
+ * from the previous mip. Only unaligned rows require a CPU copy. */
+static HRESULT gaUploadMip(IDirect3DDevice9 *pDevice, PVBOXWDDMDISP_ALLOCATION p,
+                           RECT const *pRect, IDirect3DSurface9 *pDst, POINT const *pPoint)
+{
+    if (   pRect->left < 0 || pRect->top < 0 || pRect->right <= pRect->left || pRect->bottom <= pRect->top
+        || (UINT)pRect->right > p->SurfDesc.width || (UINT)pRect->bottom > p->SurfDesc.height)
+        return E_INVALIDARG;
+    UINT const pitch = p->SurfDesc.pitch;
+    UINT const end = vboxWddmCalcRowSize(0, pRect->right, p->SurfDesc.format);
+    UINT const cbRow = vboxWddmCalcRowSize(pRect->left, pRect->right, p->SurfDesc.format);
+    if (!p->pvMem || !cbRow || cbRow > end || pitch < end || (uint64_t)(pRect->bottom - 1) * pitch + end > p->SurfDesc.cbSize)
+        return E_INVALIDARG;
+
+    HANDLE hMem = p->pvMem;
+    bool const fShare = !(pitch & 3)
+                     && vboxWddmCalcRowSize(0, p->SurfDesc.d3dWidth, p->SurfDesc.format) == pitch;
+    IDirect3DTexture9 *pTex = NULL;
+    HRESULT hr = pDevice->CreateTexture(fShare ? p->SurfDesc.d3dWidth : p->SurfDesc.width,
+                                        p->SurfDesc.height, 1, 0, vboxDDI2D3DFormat(p->SurfDesc.format),
+                                        D3DPOOL_SYSTEMMEM, &pTex, fShare ? &hMem : NULL);
+    if (FAILED(hr))
+        return hr;
+    if (!fShare)
+    {
+        D3DLOCKED_RECT lock;
+        hr = pTex->LockRect(0, &lock, pRect, 0);
+        if (SUCCEEDED(hr))
+        {
+            if (!lock.pBits || lock.Pitch <= 0 || (UINT)lock.Pitch < cbRow)
+                hr = E_FAIL;
+            else
+                for (UINT y = 0; y < (UINT)(pRect->bottom - pRect->top); ++y)
+                    memcpy((uint8_t *)lock.pBits + (size_t)y * lock.Pitch,
+                           (uint8_t const *)p->pvMem + (size_t)(pRect->top + y) * pitch + (end - cbRow), cbRow);
+            HRESULT const hrUnlock = pTex->UnlockRect(0);
+            if (SUCCEEDED(hr))
+                hr = hrUnlock;
+        }
+    }
+    if (SUCCEEDED(hr))
+    {
+        IDirect3DSurface9 *pSrc = NULL;
+        hr = pTex->GetSurfaceLevel(0, &pSrc);
+        if (SUCCEEDED(hr))
+        {
+            hr = pDevice->UpdateSurface(pSrc, pRect, pDst, pPoint);
+            pSrc->Release();
+        }
+    }
+    pTex->Release();
+    return hr;
+}
+
 HRESULT APIENTRY GaDdiTexBlt(HANDLE hDevice, const D3DDDIARG_TEXBLT *pData)
 {
     VBOXVDBG_BREAK_DDI();
@@ -306,15 +402,19 @@ HRESULT APIENTRY GaDdiTexBlt(HANDLE hDevice, const D3DDDIARG_TEXBLT *pData)
 /// @todo    VBOXVDBG_CHECK_SMSYNC(pDstRc);
 /// @todo    VBOXVDBG_CHECK_SMSYNC(pSrcRc);
 
-    if (   pSrcRc->aAllocations[0].SurfDesc.d3dWidth == pDstRc->aAllocations[0].SurfDesc.d3dWidth
-        && pSrcRc->aAllocations[0].SurfDesc.height   == pDstRc->aAllocations[0].SurfDesc.height
-        && pSrcRc->RcDesc.enmFormat == pDstRc->RcDesc.enmFormat
-        && pData->DstPoint.x   == 0
-        && pData->DstPoint.y   == 0
-        && pData->SrcRect.left == 0
-        && pData->SrcRect.top  == 0
-        && pData->SrcRect.right - pData->SrcRect.left == (LONG)pSrcRc->aAllocations[0].SurfDesc.width
-        && pData->SrcRect.bottom - pData->SrcRect.top == (LONG)pSrcRc->aAllocations[0].SurfDesc.height)
+    bool const fFull = pSrcRc->RcDesc.enmFormat == pDstRc->RcDesc.enmFormat
+        && pSrcRc->aAllocations[0].SurfDesc.width == pDstRc->aAllocations[0].SurfDesc.width
+        && pSrcRc->aAllocations[0].SurfDesc.height == pDstRc->aAllocations[0].SurfDesc.height
+        && pData->DstPoint.x == 0 && pData->DstPoint.y == 0
+        && pData->SrcRect.left == 0 && pData->SrcRect.top == 0
+        && pData->SrcRect.right == (LONG)pSrcRc->aAllocations[0].SurfDesc.width
+        && pData->SrcRect.bottom == (LONG)pSrcRc->aAllocations[0].SurfDesc.height;
+    bool const f2D = pSrcRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_TEXTURE
+                  && pDstRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_TEXTURE;
+    D3DDDIFORMAT const fmt = pSrcRc->RcDesc.enmFormat;
+    UINT const cbPixel = fmt == D3DDDIFMT_A4L4 ? 1 : (fmt == D3DDDIFMT_A8L8 || fmt == D3DDDIFMT_A4R4G4B4 ? 2 : 0);
+    bool const fSeparate = f2D && cbPixel && !gaSharedAlphaLayout(pSrcRc, cbPixel);
+    if (fFull && !fSeparate && pSrcRc->aAllocations[0].SurfDesc.d3dWidth == pDstRc->aAllocations[0].SurfDesc.d3dWidth)
     {
         IDirect3DBaseTexture9 *pD3DIfSrcTex = (IDirect3DBaseTexture9*)pSrcRc->aAllocations[0].pD3DIf;
         IDirect3DBaseTexture9 *pD3DIfDstTex = (IDirect3DBaseTexture9*)pDstRc->aAllocations[0].pD3DIf;
@@ -329,13 +429,16 @@ HRESULT APIENTRY GaDdiTexBlt(HANDLE hDevice, const D3DDDIARG_TEXBLT *pData)
         if (pSrcRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_TEXTURE)
         {
             IDirect3DTexture9 *p = (IDirect3DTexture9 *)pD3DIfSrcTex;
-            p->AddDirtyRect(&pData->SrcRect);
+            hr = p->AddDirtyRect(&pData->SrcRect);
         }
         else if (pSrcRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_CUBE_TEXTURE)
         {
             IDirect3DCubeTexture9 *p = (IDirect3DCubeTexture9 *)pD3DIfSrcTex;
-            p->AddDirtyRect((D3DCUBEMAP_FACES)pData->CubeMapFace, &pData->SrcRect);
+            hr = p->AddDirtyRect((D3DCUBEMAP_FACES)pData->CubeMapFace, &pData->SrcRect);
         }
+
+        if (FAILED(hr))
+            return hr;
 
         VBOXVDBG_CHECK_TEXBLT(
                 hr = pDevice9If->UpdateTexture(pD3DIfSrcTex, pD3DIfDstTex); Assert(hr == S_OK),
@@ -348,27 +451,37 @@ HRESULT APIENTRY GaDdiTexBlt(HANDLE hDevice, const D3DDDIARG_TEXBLT *pData)
     {
         Assert(pDstRc->aAllocations[0].enmD3DIfType != VBOXDISP_D3DIFTYPE_VOLUME_TEXTURE);
         Assert(pSrcRc->aAllocations[0].enmD3DIfType != VBOXDISP_D3DIFTYPE_VOLUME_TEXTURE);
-        Assert(pDstRc->RcDesc.MipLevels == 1);
-        Assert(pSrcRc->RcDesc.MipLevels == 1);
-
-        /// @todo Miplevels
-        IDirect3DSurface9 *pSrcSurfIf = NULL;
-        IDirect3DSurface9 *pDstSurfIf = NULL;
-        hr = VBoxD3DIfSurfGet(pDstRc, 0, &pDstSurfIf);
-        Assert(hr == S_OK);
-        if (hr == S_OK)
+        /* Copy each matching legacy alpha mip at its logical width. Do not
+         * create standalone textures for sub-block compressed mip levels. */
+        UINT const cLevels = fFull && f2D && cbPixel ? (pSrcRc->cAllocations < pDstRc->cAllocations
+                                           ? pSrcRc->cAllocations : pDstRc->cAllocations) : 1;
+        for (UINT i = 0; i < cLevels && SUCCEEDED(hr); ++i)
         {
-            hr = VBoxD3DIfSurfGet(pSrcRc, 0, &pSrcSurfIf);
-            Assert(hr == S_OK);
-            if (hr == S_OK)
+            RECT rect = pData->SrcRect;
+            if (i)
             {
-                VBOXVDBG_CHECK_TEXBLT(hr = pDevice9If->UpdateSurface(pSrcSurfIf, &pData->SrcRect, pDstSurfIf, &pData->DstPoint);
-                                      Assert(hr == S_OK),
-                                      pSrcRc, &pData->SrcRect,
-                                      pDstRc, &pData->DstPoint);
-                pSrcSurfIf->Release();
+                rect.right = (LONG)pSrcRc->aAllocations[i].SurfDesc.width;
+                rect.bottom = (LONG)pSrcRc->aAllocations[i].SurfDesc.height;
             }
-            pDstSurfIf->Release();
+            IDirect3DSurface9 *pSrcSurfIf = NULL;
+            IDirect3DSurface9 *pDstSurfIf = NULL;
+            hr = VBoxD3DIfSurfGet(pDstRc, i, &pDstSurfIf);
+            if (SUCCEEDED(hr))
+            {
+                if (fSeparate)
+                    hr = gaUploadMip(pDevice9If, &pSrcRc->aAllocations[i], &rect, pDstSurfIf, &pData->DstPoint);
+                else
+                {
+                    hr = VBoxD3DIfSurfGet(pSrcRc, i, &pSrcSurfIf);
+                    if (SUCCEEDED(hr))
+                    {
+                        VBOXVDBG_CHECK_TEXBLT(hr = pDevice9If->UpdateSurface(pSrcSurfIf, &rect, pDstSurfIf, &pData->DstPoint),
+                                              pSrcRc, &rect, pDstRc, &pData->DstPoint);
+                        pSrcSurfIf->Release();
+                    }
+                }
+                pDstSurfIf->Release();
+            }
         }
     }
 
@@ -540,27 +653,15 @@ HRESULT APIENTRY GaDdiFlush(HANDLE hDevice)
     if (   VBOXDISPMODE_IS_3D(pDevice->pAdapter)
         && pDevice9If) /* Windows 10 can call the Flush when pDevice9If is not yet initialized. */
     {
-#if 1
         /* Flush the Gallium pipe. */
         IGaDirect3DDevice9Ex *pGaD3DDevice9Ex = NULL;
-        HRESULT hr2 = pDevice9If->QueryInterface(IID_IGaDirect3DDevice9Ex, (void**)&pGaD3DDevice9Ex);
-        if (SUCCEEDED(hr2))
+        hr = pDevice9If->QueryInterface(IID_IGaDirect3DDevice9Ex, (void**)&pGaD3DDevice9Ex);
+        if (SUCCEEDED(hr))
         {
-            hr2 = pGaD3DDevice9Ex->GaFlush();
+            hr = pGaD3DDevice9Ex->GaFlush();
 
             pGaD3DDevice9Ex->Release();
         }
-#else
-        /** @todo remove. Test code for D3DQUERYTYPE_EVENT, which does the flush too. */
-        IDirect3DQuery9 *pQuery;
-        hr = pDevice9If->CreateQuery(D3DQUERYTYPE_EVENT, &pQuery);
-        if (SUCCEEDED(hr))
-        {
-            hr = pQuery->Issue(D3DISSUE_END);
-            while (pQuery->GetData(NULL, 0, D3DGETDATA_FLUSH) == S_FALSE);
-            pQuery->Release();
-        }
-#endif
 
         VBOXVDBG_DUMP_FLUSH(pDevice);
     }
@@ -585,7 +686,7 @@ HRESULT APIENTRY GaDdiPresent(HANDLE hDevice, const D3DDDIARG_PRESENT *pData)
     if (pData->hSrcResource)
     {
         pSrcRc = (PVBOXWDDMDISP_RESOURCE)pData->hSrcResource;
-        Assert(pSrcRc->cAllocations > pData->SrcSubResourceIndex);
+        AssertReturn(pSrcRc->cAllocations > pData->SrcSubResourceIndex, E_INVALIDARG);
         pSrcAlloc = &pSrcRc->aAllocations[pData->SrcSubResourceIndex];
         Assert(pSrcAlloc->hAllocation);
     }
@@ -593,7 +694,7 @@ HRESULT APIENTRY GaDdiPresent(HANDLE hDevice, const D3DDDIARG_PRESENT *pData)
     if (pData->hDstResource)
     {
         pDstRc = (PVBOXWDDMDISP_RESOURCE)pData->hDstResource;
-        Assert(pDstRc->cAllocations > pData->DstSubResourceIndex);
+        AssertReturn(pDstRc->cAllocations > pData->DstSubResourceIndex, E_INVALIDARG);
         pDstAlloc = &pDstRc->aAllocations[pData->DstSubResourceIndex];
         Assert(pDstAlloc->hAllocation);
     }
@@ -608,9 +709,8 @@ HRESULT APIENTRY GaDdiPresent(HANDLE hDevice, const D3DDDIARG_PRESENT *pData)
         Assert(hr == S_OK);
         if (SUCCEEDED(hr))
         {
-            HRESULT hr2 = pGaD3DDevice9Ex->GaFlush();
-            Assert(hr2 == S_OK);
-            RT_NOREF(hr2);
+            hr = pGaD3DDevice9Ex->GaFlush();
+            Assert(hr == S_OK);
         }
 
         pGaD3DDevice9Ex->Release();
@@ -813,7 +913,7 @@ HRESULT APIENTRY GaDdiLock(HANDLE hDevice, D3DDDIARG_LOCK *pData)
                         break;
                 }
 
-                if (FAILED(hr))
+                if (FAILED(hr) && !(pData->Flags.DoNotWait && hr == D3DERR_WASSTILLDRAWING))
                 {
                     WARN(("LockRect failed, hr %x", hr));
                 }
@@ -821,6 +921,9 @@ HRESULT APIENTRY GaDdiLock(HANDLE hDevice, D3DDDIARG_LOCK *pData)
 
             if (SUCCEEDED(hr))
             {
+                if (pData->Flags.NotifyOnly)
+                    pAlloc->LockInfo.fNotifyWrite = !pData->Flags.ReadOnly
+                                                 || (pAlloc->LockInfo.cLocks && pAlloc->LockInfo.fNotifyWrite);
                 ++pAlloc->LockInfo.cLocks;
 
                 if (!pData->Flags.NotifyOnly)
@@ -898,14 +1001,17 @@ HRESULT APIENTRY GaDdiLock(HANDLE hDevice, D3DDDIARG_LOCK *pData)
                                 &pAlloc->LockInfo.LockedBox,
                                 (D3DBOX *)pBox,
                                 dwD3DLockFlags);
-                if (FAILED(hr))
+                if (FAILED(hr) && !(pData->Flags.DoNotWait && hr == D3DERR_WASSTILLDRAWING))
                 {
-                    WARN(("LockRect failed, hr", hr));
+                    WARN(("LockBox failed, hr %x", hr));
                 }
             }
 
             if (SUCCEEDED(hr))
             {
+                if (pData->Flags.NotifyOnly)
+                    pAlloc->LockInfo.fNotifyWrite = !pData->Flags.ReadOnly
+                                                 || (pAlloc->LockInfo.cLocks && pAlloc->LockInfo.fNotifyWrite);
                 ++pAlloc->LockInfo.cLocks;
 
                 if (!pData->Flags.NotifyOnly)
@@ -1340,8 +1446,9 @@ HRESULT APIENTRY GaDdiUnlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *pData)
                 if (   enmD3DIfType == VBOXDISP_D3DIFTYPE_SURFACE
                     || enmD3DIfType == VBOXDISP_D3DIFTYPE_VOLUME_TEXTURE)
                 {
-                    /* Brute-force. */
-                    if (pAlloc->LockInfo.cLocks == 0)
+                    /* A read-only notification never changes the caller's
+                     * memory. A nested writer still requires one final sync. */
+                    if (pAlloc->LockInfo.cLocks == 0 && pAlloc->LockInfo.fNotifyWrite)
                     {
                         vboxVDbgPrintF((__FUNCTION__", sync to backend\n"));
                         GaD3DResourceSynchMem(pRc, /* fToBackend */ true);
@@ -2909,12 +3016,10 @@ HRESULT APIENTRY GaDdiSetTexture(HANDLE hDevice, UINT Stage, HANDLE hTexture)
     AssertMsgReturn(idx >= 0 && idx < RT_ELEMENTS(pDevice->aSamplerTextures),
                     ("Stage %d, idx %d, hTexture %p\n", Stage, idx, hTexture), E_FAIL);
 
-    Assert(pDevice->cSamplerTextures < RT_ELEMENTS(pDevice->aSamplerTextures));
-
     IDirect3DBaseTexture9 *pD3DIfTex = NULL;
     if (pRc)
     {
-        // VBOXVDBG_CHECK_SMSYNC(pRc);
+        AssertReturn(pRc->cAllocations, E_INVALIDARG);
         if (pRc->aAllocations[0].enmD3DIfType == VBOXDISP_D3DIFTYPE_TEXTURE)
         {
             pD3DIfTex = (IDirect3DTexture9*)pRc->aAllocations[0].pD3DIf;
@@ -2929,28 +3034,25 @@ HRESULT APIENTRY GaDdiSetTexture(HANDLE hDevice, UINT Stage, HANDLE hTexture)
         }
         else
         {
-            AssertFailed();
+            AssertFailedReturn(E_INVALIDARG);
         }
-
-        if (pD3DIfTex && !pDevice->aSamplerTextures[idx])
-        {
-            ++pDevice->cSamplerTextures;
-        }
+        AssertReturn(pD3DIfTex, E_INVALIDARG);
     }
-    else
+
+    HRESULT hr = pDevice9If->SetTexture(Stage, pD3DIfTex);
+    if (SUCCEEDED(hr))
     {
-        if (pDevice->aSamplerTextures[idx])
+        /* Keep the last successful binding on failure, including its count. */
+        if (pRc && !pDevice->aSamplerTextures[idx])
+            ++pDevice->cSamplerTextures;
+        else if (!pRc && pDevice->aSamplerTextures[idx])
         {
             Assert(pDevice->cSamplerTextures);
             --pDevice->cSamplerTextures;
         }
+        pDevice->aSamplerTextures[idx] = pRc;
+        Assert(pDevice->cSamplerTextures <= RT_ELEMENTS(pDevice->aSamplerTextures));
     }
-
-    Assert(pDevice->cSamplerTextures < RT_ELEMENTS(pDevice->aSamplerTextures));
-    pDevice->aSamplerTextures[idx] = pRc;
-
-    HRESULT hr = pDevice9If->SetTexture(Stage, pD3DIfTex);
-    Assert(hr == S_OK);
 
     vboxVDbgPrintF(("<== " __FUNCTION__ ", hDevice(0x%p), hr(0x%x)\n", hDevice, hr));
     return hr;
@@ -3795,7 +3897,9 @@ HRESULT APIENTRY GaDdiIssueQuery(HANDLE hDevice, const D3DDDIARG_ISSUEQUERY *pDa
 
     DWORD const d3dQueryFlags = vboxDDI2D3DIssueQueryFlags(pData->Flags);
     HRESULT hr = pQuery->pQueryIf->Issue(d3dQueryFlags);
-    Assert(hr == S_OK);
+    /* An event can fail to acquire a submission fence. Propagate that
+       failure to the runtime in both debug and release drivers. */
+    Assert(hr == S_OK || (pQuery->enmType == D3DDDIQUERYTYPE_EVENT && hr == D3DERR_DRIVERINTERNALERROR));
 
     vboxVDbgPrintF(("<== " __FUNCTION__ ", hDevice(0x%p)\n", hDevice));
     return hr;
@@ -3830,9 +3934,13 @@ HRESULT APIENTRY GaDdiGetQueryData(HANDLE hDevice, const D3DDDIARG_GETQUERYDATA 
 #endif
 
     HRESULT hr = pQuery->pQueryIf->GetData(pData->pData, cbData, 0);
-    Assert(hr == S_OK || hr == S_FALSE);
+    Assert(hr == S_OK || hr == S_FALSE
+           || (pQuery->enmType == D3DDDIQUERYTYPE_EVENT && hr == D3DERR_DRIVERINTERNALERROR));
 
 #ifdef DEBUG
+    /* GetData leaves the result untouched when a nonblocking poll is pending. */
+    if (hr != S_OK)
+        return hr;
     switch (pQuery->enmType)
     {
         case D3DDDIQUERYTYPE_EVENT:
@@ -4960,6 +5068,9 @@ static D3DDDIQUERYTYPE const gVBoxQueryTypes[] = {
 
 HRESULT APIENTRY GaDdiAdapterGetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *pData)
 {
+    if (!hAdapter || !pData || (!pData->pData && pData->DataSize))
+        return E_INVALIDARG;
+
     VBOXVDBG_BREAK_DDI();
 
     vboxVDbgPrint(("==> " __FUNCTION__ ", hAdapter(0x%p), caps type(%d)\n", hAdapter, pData->Type));
@@ -4996,21 +5107,32 @@ HRESULT APIENTRY GaDdiAdapterGetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *p
         }
 
         case D3DDDICAPS_GETFORMATCOUNT:
+            if (pData->DataSize < sizeof(uint32_t))
+                return E_INVALIDARG;
             *((uint32_t*)pData->pData) = pAdapter->Formats.cFormatOps;
             break;
 
         case D3DDDICAPS_GETFORMATDATA:
-            Assert(pData->DataSize == pAdapter->Formats.cFormatOps * sizeof(FORMATOP));
-            memcpy(pData->pData, pAdapter->Formats.paFormatOps, pAdapter->Formats.cFormatOps * sizeof(FORMATOP));
+            if (pAdapter->Formats.cFormatOps > pData->DataSize / sizeof(FORMATOP))
+                return E_INVALIDARG;
+            if (pAdapter->Formats.cFormatOps)
+            {
+                if (!pAdapter->Formats.paFormatOps)
+                    return E_FAIL;
+                memcpy(pData->pData, pAdapter->Formats.paFormatOps, pAdapter->Formats.cFormatOps * sizeof(FORMATOP));
+            }
             break;
 
         case D3DDDICAPS_GETD3DQUERYCOUNT:
+            if (pData->DataSize < sizeof(uint32_t))
+                return E_INVALIDARG;
             *((uint32_t*)pData->pData) = RT_ELEMENTS(gVBoxQueryTypes);
             break;
 
         case D3DDDICAPS_GETD3DQUERYDATA:
-            Assert(pData->DataSize == RT_ELEMENTS(gVBoxQueryTypes) * sizeof(D3DDDIQUERYTYPE));
-            memcpy(pData->pData, gVBoxQueryTypes, RT_ELEMENTS(gVBoxQueryTypes) * sizeof(D3DDDIQUERYTYPE));
+            if (pData->DataSize < sizeof(gVBoxQueryTypes))
+                return E_INVALIDARG;
+            memcpy(pData->pData, gVBoxQueryTypes, sizeof(gVBoxQueryTypes));
             break;
 
         case D3DDDICAPS_GETD3D3CAPS:
@@ -5141,6 +5263,8 @@ HRESULT APIENTRY GaDdiAdapterGetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *p
         }
 
         case D3DDDICAPS_GETGAMMARAMPCAPS:
+            if (pData->DataSize < sizeof(uint32_t))
+                return E_INVALIDARG;
             *((uint32_t*)pData->pData) = 0;
             break;
 
@@ -5230,5 +5354,5 @@ HRESULT APIENTRY GaDdiAdapterGetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *p
     }
 
     vboxVDbgPrint(("<== " __FUNCTION__ ", hAdapter(0x%p), caps type(%d)\n", hAdapter, pData->Type));
-    return S_OK;
+    return hr;
 }

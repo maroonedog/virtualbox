@@ -101,6 +101,18 @@ struct svga_texture
    uint16_t *dirty;
 
    enum svga_surface_state surface_state;
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+   bool exported;
+   struct pipe_fence_handle *readback_fence;
+   bool readback_retry; /* A single pending map, not a reusable guest copy. */
+   uint32_t readback_cid;
+   uintptr_t readback_context;
+   unsigned readback_level;
+   unsigned readback_usage;
+   struct pipe_box readback_box;
+   uint64_t readback_flush;
+   int64_t readback_started;
+#endif
 
    /**
     * A cached backing host side surface to be used if this texture is being
@@ -178,6 +190,9 @@ static inline void
 svga_age_texture_view(struct svga_texture *tex, unsigned level)
 {
    assert(level < ARRAY_SIZE(tex->view_age));
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+   tex->readback_retry = false;
+#endif
    tex->view_age[level] = ++(tex->age);
 }
 
@@ -225,6 +240,9 @@ svga_is_texture_level_defined(const struct svga_texture *tex,
 static inline void
 svga_set_texture_rendered_to(struct svga_texture *tex)
 {
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+   tex->readback_retry = false;
+#endif
    tex->surface_state = SVGA_SURFACE_STATE_RENDERED;
 }
 

@@ -32,7 +32,7 @@ src = r"""
 #define RT_ELEMENTS(a) (sizeof(a)/sizeof((a)[0]))
 #define RT_BOOL(x) (!!(x))
 #define RTMemAllocZ(x) new VBOXWDDMDISP_ADAPTER{}
-enum {S_OK=0,E_OUTOFMEMORY=-1,VBOXVIDEO_HWTYPE_VBOX=1,VBOXVIDEO_HWTYPE_VMSVGA=2,
+enum {S_OK=0,E_INVALIDARG=-2,E_FAIL=-3,E_OUTOFMEMORY=-1,VBOXVIDEO_HWTYPE_VBOX=1,VBOXVIDEO_HWTYPE_VMSVGA=2,
       VBOXWDDM_QAI_CAP_3D=4,FORMATOP_DISPLAYMODE=8,D3DDDIFMT_X8R8G8B8=22,D3DDDIFMT_R5G6B5=23,
       D3DDDICAPS_GETFORMATCOUNT=100,D3DDDICAPS_GETFORMATDATA=101};
 using HRESULT=int;
@@ -47,8 +47,8 @@ struct Adapter {int hAdapter,uIfVersion,uRtVersion,RtCallbacks,enmHwType,u32VBox
 using VBOXWDDMDISP_ADAPTER=Adapter;
 using PVBOXWDDMDISP_ADAPTER=Adapter*;
 struct Query {int Type; unsigned DataSize; void *pData;};
-void query(Adapter *pAdapter, Query *pData) {switch(pData->Type){
-""" + caps + "\n}}\n" + helper + "\n" + init + r"""
+HRESULT query(Adapter *pAdapter, Query *pData) {switch(pData->Type){
+""" + caps + "\n} return S_OK;}\n" + helper + "\n" + init + r"""
 int main() {
   int cb=0;
   for(int hw: {1,2}) for(int flag: {0,4}) for(bool dd: {false,true}) {
@@ -59,16 +59,24 @@ int main() {
     assert(p->f3D == (flag!=0 && !dd));
     unsigned count=99;
     Query q{D3DDDICAPS_GETFORMATCOUNT,sizeof(count),&count};
-    query(p,&q);
+    Query shortCount{D3DDDICAPS_GETFORMATCOUNT,1,&count};
+    assert(query(p,&shortCount)==E_INVALIDARG && count==99);
+    assert(query(p,&q)==S_OK);
     const bool expect = hw==VBOXVIDEO_HWTYPE_VMSVGA && flag!=0 && dd;
     assert(count==(expect?2u:0u));
     if(expect){
       FORMATOP out[2]{};
       Query get{D3DDDICAPS_GETFORMATDATA,sizeof(out),out};
-      query(p,&get);
+      Query truncated{D3DDDICAPS_GETFORMATDATA,sizeof(out)-1,out};
+      assert(query(p,&truncated)==E_INVALIDARG && !out[0].Format);
+      assert(query(p,&get)==S_OK);
       assert(out[0].Format==D3DDDIFMT_X8R8G8B8 && out[1].Format==D3DDDIFMT_R5G6B5);
       for(auto &f:out) assert(f.Operations==FORMATOP_DISPLAYMODE);
-    } else assert(!p->Formats.paFormatOps);
+    } else {
+      assert(!p->Formats.paFormatOps);
+      Query empty{D3DDDICAPS_GETFORMATDATA,0,nullptr};
+      assert(query(p,&empty)==S_OK);
+    }
     delete p;
   }
 }

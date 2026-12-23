@@ -124,6 +124,8 @@ public:
     dispatchThreads({texture.width(), texture.height(), texture.depth()});
   }
 
+  bool canMarshalGSDispatchArguments() const { return gs_draw_arguments_marshal != nullptr; }
+
   void
   MarshalGSDispatchArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
     encoder.setRenderPipelineState(gs_draw_arguments_marshal);
@@ -181,7 +183,7 @@ private:
   WMT::Reference<WMT::Function> fs_clear_sint_;
   WMT::Reference<WMT::Function> fs_clear_depth_;
   WMT::Reference<WMT::DepthStencilState> depth_write_state_;
-  std::unordered_map<WMTPixelFormat, WMT::Reference<WMT::RenderPipelineState>> pso_cache_;
+  std::unordered_map<uint64_t, WMT::Reference<WMT::RenderPipelineState>> pso_cache_;
   Rc<Texture> clearing_texture_;
   TextureViewKey clearing_texture_view_;
 };

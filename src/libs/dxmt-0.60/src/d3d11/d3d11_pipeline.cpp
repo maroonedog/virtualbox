@@ -80,6 +80,10 @@ public:
     if (PixelShader && !PixelShader->GetShader(&ps)) {
       return PixelShader.ptr();
     }
+    if (!vs.Function || (PixelShader && !ps.Function)) {
+      ERR("Cannot create a render pipeline with a failed shader");
+      return this;
+    }
 
     WMTRenderPipelineInfo info;
     WMT::InitializeRenderPipelineInfo(info);
@@ -116,7 +120,7 @@ public:
     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
 
-    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    state_ = device_->NewRenderState(info, err);
 
     if (state_ == nullptr) {
       ERR("Failed to create PSO: ", err.description().getUTF8String());
@@ -129,6 +133,9 @@ public:
   }
 
   bool GetIsDone() { return ready_; }
+  bool CompilationFailed() const override {
+    return ready_.load(std::memory_order_acquire) && !state_;
+  }
 
   void SetIsDone(bool state) {
     ready_.store(state);
@@ -201,8 +208,12 @@ public:
     if (!ComputeShader->GetShader(&cs)) {
       return ComputeShader.ptr();
     }
+    if (!cs.Function) {
+      ERR("Cannot create a compute pipeline with a failed shader");
+      return this;
+    }
 
-    state_ = device_->GetMTLDevice().newComputePipelineState(cs.Function, err);
+    state_ = device_->NewComputeState(cs.Function, err);
 
     if (!state_) {
       ERR("Failed to create compute PSO: ", err.description().getUTF8String());
@@ -215,6 +226,9 @@ public:
   }
 
   bool GetIsDone() { return ready_; }
+  bool CompilationFailed() const override {
+    return ready_.load(std::memory_order_acquire) && !state_;
+  }
 
   void SetIsDone(bool state) {
     ready_.store(state);

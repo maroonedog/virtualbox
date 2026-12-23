@@ -4,6 +4,7 @@
 #include "dxmt_dynamic.hpp"
 #include "dxmt_format.hpp"
 #include "mtld11_resource.hpp"
+#include "util_error.hpp"
 
 namespace dxmt {
 
@@ -74,7 +75,7 @@ public:
   D3D11Buffer(const tag_buffer::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, MTLD3D11Device *device) :
       TResourceBase<tag_buffer>(*pDesc, device) {
     buffer_ = new Buffer(
-        pDesc->BindFlags & D3D11_BIND_UNORDERED_ACCESS ? pDesc->ByteWidth + 16 : pDesc->ByteWidth,
+        pDesc->BindFlags & D3D11_BIND_UNORDERED_ACCESS ? uint64_t(pDesc->ByteWidth) + 16 : pDesc->ByteWidth,
         device->GetMTLDevice()
     );
     Flags<BufferAllocationFlag> flags;
@@ -88,6 +89,9 @@ public:
     else
       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
     auto allocation = buffer_->allocate(flags);
+    if (!allocation || !allocation->buffer() || ((pInitialData || pDesc->Usage == D3D11_USAGE_DYNAMIC) &&
+                                                 !allocation->mappedMemory(0)))
+      throw MTLD3DError("Failed to allocate a D3D11 buffer");
     if (pInitialData) {
       memcpy(allocation->mappedMemory(0), pInitialData->pSysMem, pDesc->ByteWidth);
     }
@@ -154,10 +158,9 @@ public:
         return E_INVALIDARG;
       }
       // StructuredBuffer
-      CalculateBufferViewOffsetAndSize(
-          this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset,
-          size
-      );
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       view_format = WMTPixelFormatR32Uint;
       viewElementOffset = finalDesc.Buffer.FirstElement * (desc.StructureByteStride >> 2);
       viewElementWidth = finalDesc.Buffer.NumElements * (desc.StructureByteStride >> 2);
@@ -166,9 +169,9 @@ public:
         return E_INVALIDARG;
       if (finalDesc.Format != DXGI_FORMAT_R32_TYPELESS)
         return E_INVALIDARG;
-      CalculateBufferViewOffsetAndSize(
-          this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size
-      );
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       view_format = WMTPixelFormatR32Uint;
       viewElementOffset = finalDesc.Buffer.FirstElement;
       viewElementWidth = finalDesc.Buffer.NumElements;
@@ -179,8 +182,9 @@ public:
       }
 
       view_format = format.PixelFormat;
-      offset = finalDesc.Buffer.FirstElement * format.BytesPerTexel;
-      size = finalDesc.Buffer.NumElements * format.BytesPerTexel;
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, format.BytesPerTexel, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       viewElementOffset = finalDesc.Buffer.FirstElement;
       viewElementWidth = finalDesc.Buffer.NumElements;
     }
@@ -224,26 +228,28 @@ public:
         return E_INVALIDARG;
       }
       // StructuredBuffer
-      CalculateBufferViewOffsetAndSize(
-          this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset,
-          size
-      );
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, desc.StructureByteStride, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       view_format = WMTPixelFormatR32Uint;
       // when structured buffer is interpreted as typed buffer for any reason
       viewElementOffset = finalDesc.Buffer.FirstElement * (desc.StructureByteStride >> 2);
       viewElementWidth = finalDesc.Buffer.NumElements * (desc.StructureByteStride >> 2);
       if (finalDesc.Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) {
         counter = new dxmt::Buffer(sizeof(uint32_t), m_parent->GetMTLDevice());
-        counter->rename(counter->allocate(BufferAllocationFlag::GpuManaged));
+        auto allocation = counter->allocate(BufferAllocationFlag::GpuManaged);
+        if (!allocation || !allocation->buffer() || !allocation->mappedMemory(0))
+          return E_OUTOFMEMORY;
+        counter->rename(std::move(allocation));
       }
     } else if (finalDesc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW) {
       if (!allow_raw_view)
         return E_INVALIDARG;
       if (finalDesc.Format != DXGI_FORMAT_R32_TYPELESS)
         return E_INVALIDARG;
-      CalculateBufferViewOffsetAndSize(
-          this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size
-      );
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, sizeof(uint32_t), finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       view_format = WMTPixelFormatR32Uint;
       viewElementOffset = finalDesc.Buffer.FirstElement;
       viewElementWidth = finalDesc.Buffer.NumElements;
@@ -254,8 +260,9 @@ public:
       }
 
       view_format = format.PixelFormat;
-      offset = finalDesc.Buffer.FirstElement * format.BytesPerTexel;
-      size = finalDesc.Buffer.NumElements * format.BytesPerTexel;
+      if (!CalculateBufferViewOffsetAndSize(
+              this->desc, format.BytesPerTexel, finalDesc.Buffer.FirstElement, finalDesc.Buffer.NumElements, offset, size))
+        return E_INVALIDARG;
       viewElementOffset = finalDesc.Buffer.FirstElement;
       viewElementWidth = finalDesc.Buffer.NumElements;
     }

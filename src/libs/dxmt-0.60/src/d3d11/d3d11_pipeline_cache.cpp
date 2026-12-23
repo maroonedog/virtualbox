@@ -2,12 +2,15 @@
 #include "airconv_public.h"
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
+#include "d3d11_metallib_cache.hpp"
 #include "d3d11_pipeline.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
 #include "../d3d10/d3d10_shader.hpp"
 #include "../d3d10/d3d10_input_layout.hpp"
 #include <cstring>
+#include <memory>
+#include <new>
 #include <shared_mutex>
 
 namespace dxmt {
@@ -17,31 +20,29 @@ class CachedSM50Shader final : public Shader {
   sm50_shader_t shader = nullptr;
   Sha1Hash hash_;
   MTL_SHADER_REFLECTION reflection_;
-  MTL_SM50_SHADER_ARGUMENT* arguments_info_buffer;
-  std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+  std::unique_ptr<MTL_SM50_SHADER_ARGUMENT[]> arguments_info_buffer;
+  // Graphics, geometry and tessellation have separate PSO locks but can
+  // all request variants of the same vertex or pixel shader.
+  dxmt::mutex variants_mutex;
+  std::unordered_map<ShaderVariant, Com<CompiledShader>> variants;
 
 public:
   CachedSM50Shader(MTLD3D11Device *device, sm50_shader_t shader_transfered,
                    const Sha1Hash &hash, MTL_SHADER_REFLECTION &reflection)
       : device(device), shader(shader_transfered), hash_(hash),
         reflection_(reflection) {
-    if (reflection_.NumConstantBuffers + reflection_.NumArguments) {
-      arguments_info_buffer = (MTL_SM50_SHADER_ARGUMENT *)malloc(
-          sizeof(MTL_SM50_SHADER_ARGUMENT) *
-          (reflection_.NumConstantBuffers + reflection_.NumArguments));
-      SM50GetArgumentsInfo(shader, arguments_info_buffer, arguments_info_buffer + reflection_.NumConstantBuffers);
-    } else {
-      arguments_info_buffer = nullptr;
+    const uint64_t count = uint64_t(reflection_.NumConstantBuffers) + reflection_.NumArguments;
+    if (count) {
+      if (count > SIZE_MAX / sizeof(MTL_SM50_SHADER_ARGUMENT))
+        throw std::bad_alloc();
+      arguments_info_buffer = std::make_unique<MTL_SM50_SHADER_ARGUMENT[]>(size_t(count));
+      SM50GetArgumentsInfo(shader, constant_buffers_info(), arguments_info());
     }
   }
 
   ~CachedSM50Shader() {
-    if (shader) {
+    if (shader)
       SM50Destroy(shader);
-      if (arguments_info_buffer)
-        free(arguments_info_buffer);
-      shader = nullptr;
-    }
   };
 
   CachedSM50Shader(CachedSM50Shader &&moved) = delete;
@@ -50,27 +51,37 @@ public:
   virtual sm50_shader_t handle() { return shader; };
   virtual MTL_SHADER_REFLECTION &reflection() { return reflection_; }
   virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() {
-    return arguments_info_buffer;
+    return arguments_info_buffer.get();
   };
   virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() {
-    return arguments_info_buffer + reflection_.NumConstantBuffers;
+    return reflection_.NumArguments ? arguments_info_buffer.get() + reflection_.NumConstantBuffers : nullptr;
   };
   virtual Com<CompiledShader> get_shader(ShaderVariant variant) {
-    auto c = variants.insert({variant, nullptr});
-    if (c.second) {
-      c.first->second = std::visit(
-          [=, this](auto var) {
-            return CreateVariantShader(device, this, var);
-          },
-          variant);
-      device->SubmitThreadgroupWork(c.first->second.get());
+    std::lock_guard<dxmt::mutex> lock(variants_mutex);
+    auto c = variants.try_emplace(variant);
+    if (c.second || c.first->second->CompilationFailed()) {
+      try {
+        auto compiled = std::visit(
+            [=, this](auto var) {
+              return CreateVariantShader(device, this, var);
+            },
+            variant);
+        if (!compiled)
+          throw std::bad_alloc();
+        // Old PSOs may still hold this variant when a new task replaces it.
+        c.first->second = compiled.release();
+        device->SubmitThreadgroupWork(c.first->second.ptr());
+      } catch (...) {
+        variants.erase(c.first);
+        throw;
+      }
     }
-    return c.first->second.get();
+    return c.first->second;
   }
   virtual const Sha1Hash &hash() { return hash_; };
 
 #ifdef DXMT_DEBUG
-  void *bytecode;
+  std::unique_ptr<char[]> bytecode;
   size_t bytecode_length;
 
   virtual void dump() {
@@ -78,7 +89,7 @@ public:
     dump_out.open("shader_dump_" + hash_.toString() + ".cso",
                   std::ios::out | std::ios::binary);
     if (dump_out) {
-      dump_out.write((char *)bytecode, bytecode_length);
+      dump_out.write(bytecode.get(), bytecode_length);
     }
     dump_out.close();
     WARN("shader dumped to ./shader_dump_" + hash_.toString() + ".cso");
@@ -94,7 +105,7 @@ public:
   CachedInputLayout(
       std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> &&attributes,
       uint32_t input_slot_mask)
-      : attributes_(attributes), input_slot_mask_(input_slot_mask) {}
+      : attributes_(std::move(attributes)), input_slot_mask_(input_slot_mask) {}
 
   virtual uint32_t input_slot_mask() final { return input_slot_mask_; }
 
@@ -163,11 +174,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       so_layouts;
   dxmt::mutex mutex_so_;
 
+  // Cached PSOs and variant entries share ownership of compilation tasks.
+  std::unordered_map<Sha1Hash, std::unique_ptr<CachedSM50Shader>> shaders_;
+  std::shared_mutex mutex_shares;
+
   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC,
                      Com<IMTLCompiledGraphicsPipeline>>
       pipelines_;
   dxmt::mutex mutex_;
 
+  TessellationMeshCache tessellation_meshes_;
   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC,
                      Com<IMTLCompiledTessellationPipeline>>
       pipelines_ts_;
@@ -177,9 +193,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                      Com<IMTLCompiledGeometryPipeline>>
       pipelines_gs_;
   dxmt::mutex mutex_gs_;
-
-  std::unordered_map<Sha1Hash, std::unique_ptr<CachedSM50Shader>> shaders_;
-  std::shared_mutex mutex_shares;
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
                                            void **ppvObject) final {
@@ -204,7 +217,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       std::shared_lock<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
     }
     sm50_error_t err;
@@ -215,88 +228,83 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       SM50FreeError(err);
       return nullptr;
     }
-    auto shader = std::make_unique<CachedSM50Shader>(device, sm50, sha1, reflection);
+    // The cache object assumes ownership of the parsed shader only once
+    // its argument table has been constructed successfully.
+    std::unique_ptr<CachedSM50Shader> shader;
+    try {
+      shader = std::make_unique<CachedSM50Shader>(device, sm50, sha1, reflection);
+    } catch (...) {
+      SM50Destroy(sm50);
+      throw;
+    }
+#if defined(__APPLE__) && defined(DXMT_NATIVE)
+    shader->library_cache = &device->GetMetallibCache();
+    shader->bytecode_digest = MetallibCache::digest(pBytecode, BytecodeLength);
+#endif
     {
       std::unique_lock<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
 #ifdef DXMT_DEBUG
-      shader->bytecode = malloc(BytecodeLength);
+      shader->bytecode = std::make_unique<char[]>(BytecodeLength);
       shader->bytecode_length = BytecodeLength;
-      memcpy(shader->bytecode, pBytecode, BytecodeLength);
+      memcpy(shader->bytecode.get(), pBytecode, BytecodeLength);
 #endif
       return shaders_.emplace(sha1, std::move(shader)).first->second.get();
+    }
+  }
+
+  template <typename Wrapper, typename Interface>
+  HRESULT AddShader(const void *bytecode, uint32_t length, Interface **out) {
+    if (out)
+      *out = nullptr;
+    try {
+      auto shader = CreateShader(bytecode, length);
+      if (!shader)
+        return E_FAIL;
+      if (!out)
+        return S_FALSE;
+      *out = ref(new Wrapper(device, shader));
+      return S_OK;
+    } catch (const std::bad_alloc &) {
+      return E_OUTOFMEMORY;
     }
   }
 
   virtual HRESULT AddVertexShader(const void *pBytecode,
                                   uint32_t BytecodeLength,
                                   ID3D11VertexShader **ppShader) override {
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_FAIL;
-    }
-    *ppShader =
-        ref(new TShaderBase<ID3D11VertexShader, MTLD3D10VertexShader>(device, managed_shader));
-    return S_OK;
+    return AddShader<TShaderBase<ID3D11VertexShader, MTLD3D10VertexShader>>(pBytecode, BytecodeLength, ppShader);
   }
 
   virtual HRESULT AddPixelShader(const void *pBytecode, uint32_t BytecodeLength,
                                  ID3D11PixelShader **ppShader) override {
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_FAIL;
-    }
-    *ppShader = ref(new TShaderBase<ID3D11PixelShader, MTLD3D10PixelShader>(device, managed_shader));
-    return S_OK;
+    return AddShader<TShaderBase<ID3D11PixelShader, MTLD3D10PixelShader>>(pBytecode, BytecodeLength, ppShader);
   }
 
   virtual HRESULT AddHullShader(const void *pBytecode, uint32_t BytecodeLength,
                                 ID3D11HullShader **ppShader) override {
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_FAIL;
-    }
-    *ppShader = ref(new TShaderBase<ID3D11HullShader>(device, managed_shader));
-    return S_OK;
+    return AddShader<TShaderBase<ID3D11HullShader>>(pBytecode, BytecodeLength, ppShader);
   }
 
   virtual HRESULT AddDomainShader(const void *pBytecode,
                                   uint32_t BytecodeLength,
                                   ID3D11DomainShader **ppShader) override {
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_FAIL;
-    }
-    *ppShader =
-        ref(new TShaderBase<ID3D11DomainShader>(device, managed_shader));
-    return S_OK;
+    return AddShader<TShaderBase<ID3D11DomainShader>>(pBytecode, BytecodeLength, ppShader);
   }
 
   virtual HRESULT AddGeometryShader(const void *pBytecode,
                                     uint32_t BytecodeLength,
                                     ID3D11GeometryShader **ppShader) override {
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_FAIL;
-    }
-    *ppShader =
-        ref(new TShaderBase<ID3D11GeometryShader, MTLD3D10GeometryShader>(device, managed_shader));
-    return S_OK;
+    return AddShader<TShaderBase<ID3D11GeometryShader, MTLD3D10GeometryShader>>(pBytecode, BytecodeLength, ppShader);
   }
 
   virtual HRESULT AddComputeShader(const void *pBytecode,
                                    uint32_t BytecodeLength,
                                    ID3D11ComputeShader **ppShader) override {
-    auto managed_shader = CreateShader(pBytecode, BytecodeLength);
-    if (!managed_shader) {
-      return E_FAIL;
-    }
-    *ppShader =
-        ref(new TShaderBase<ID3D11ComputeShader>(device, managed_shader));
-    return S_OK;
+    return AddShader<TShaderBase<ID3D11ComputeShader>>(pBytecode, BytecodeLength, ppShader);
   }
 
   HRESULT AddInputLayout(const void *pShaderBytecodeWithInputSignature,
@@ -313,16 +321,14 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return hr;
     }
     buffer.resize(num_metal_ia_elements);
-    if (!input_layouts.contains(buffer)) {
+    auto [it, inserted] = input_layouts.try_emplace(buffer);
+    if (inserted) {
       uint32_t input_slot_mask = 0;
-      for (auto &element : buffer) {
-        input_slot_mask |= (1 << element.Slot);
-      }
-      input_layouts.emplace(buffer, std::make_unique<CachedInputLayout>(
-                                        std::move(buffer), input_slot_mask));
+      for (const auto &element : buffer)
+        input_slot_mask |= (1u << element.Slot);
+      it->second = std::make_unique<CachedInputLayout>(std::move(buffer), input_slot_mask);
     }
-    *ppInputLayout =
-        ref(new MTLD3D11InputLayout(device, input_layouts.at(buffer).get()));
+    *ppInputLayout = ref(new MTLD3D11InputLayout(device, it->second.get()));
     return hr;
   }
 
@@ -355,21 +361,28 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return blend_states.CreateStateObject(pBlendDesc, ppBlendState);
   }
 
+  // The caller holds the cache lock. Reserve the entry before submitting
+  // any asynchronous work, then remove it if construction did not finish.
+  template <typename Cache, typename Create>
+  static void PopulatePipeline(Cache &cache, typename Cache::iterator it, Create &&create) {
+    try {
+      it->second = create();
+      if (!it->second)
+        throw std::bad_alloc();
+    } catch (...) {
+      cache.erase(it);
+      throw;
+    }
+  }
+
   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
                            IMTLCompiledGraphicsPipeline **ppPipeline) override {
     std::lock_guard<dxmt::mutex> lock(mutex_);
 
-    auto iter = pipelines_.find(*pDesc);
-    if (iter != pipelines_.end()) {
-      *ppPipeline = iter->second.ref();
-      return;
-    }
-    auto temp = dxmt::CreateGraphicsPipeline(device, pDesc);
-    if (!pipelines_.insert({*pDesc, temp}).second) // copy
-    {
-      D3D11_ASSERT(0 && "duplicated graphics pipeline");
-    }
-    *ppPipeline = std::move(temp);                          // move
+    auto [it, inserted] = pipelines_.try_emplace(*pDesc);
+    if (inserted || it->second->CompilationFailed())
+      PopulatePipeline(pipelines_, it, [&] { return dxmt::CreateGraphicsPipeline(device, pDesc); });
+    *ppPipeline = it->second.ref();
   }
 
   void GetTessellationPipeline(
@@ -377,35 +390,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       IMTLCompiledTessellationPipeline **ppPipeline) override {
     std::lock_guard<dxmt::mutex> lock(mutex_ts_);
 
-    auto iter = pipelines_ts_.find(*pDesc);
-    if (iter != pipelines_ts_.end()) {
-      *ppPipeline = iter->second.ref();
-      return;
-    }
-    auto temp = dxmt::CreateTessellationPipeline(device, pDesc);
-    if (!pipelines_ts_.insert({*pDesc, temp}).second) // copy
-    {
-      D3D11_ASSERT(0 && "duplicated tessellation pipeline");
-    }
-    *ppPipeline = std::move(temp);
+    auto [it, inserted] = pipelines_ts_.try_emplace(*pDesc);
+    if (inserted || it->second->CompilationFailed())
+      PopulatePipeline(pipelines_ts_, it, [&] { return dxmt::CreateTessellationPipeline(device, pDesc, tessellation_meshes_); });
+    *ppPipeline = it->second.ref();
   }
 
   void GetGeometryPipeline(
       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
       IMTLCompiledGeometryPipeline **ppPipeline) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_ts_);
+    std::lock_guard<dxmt::mutex> lock(mutex_gs_);
 
-    auto iter = pipelines_gs_.find(*pDesc);
-    if (iter != pipelines_gs_.end()) {
-      *ppPipeline = iter->second.ref();
-      return;
-    }
-    auto temp = dxmt::CreateGeometryPipeline(device, pDesc);
-    if (!pipelines_gs_.insert({*pDesc, temp}).second) // copy
-    {
-      D3D11_ASSERT(0 && "duplicated geometry pipeline");
-    }
-    *ppPipeline = std::move(temp);
+    auto [it, inserted] = pipelines_gs_.try_emplace(*pDesc);
+    if (inserted || it->second->CompilationFailed())
+      PopulatePipeline(pipelines_gs_, it, [&] { return dxmt::CreateGeometryPipeline(device, pDesc); });
+    *ppPipeline = it->second.ref();
   }
 
 public:

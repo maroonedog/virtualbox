@@ -310,6 +310,19 @@ d3d9_to_pipe_format_internal(D3DFORMAT format)
     screen->is_format_supported(screen, pipe_format, target, \
                                 sample_count, sample_count, bindings)
 
+/* Keep CPU storage (including external WDDM pointers) in the caller's
+ * layout. Only a sampled GPU image may use expanded BGRA backing. */
+static inline bool
+nine_legacy_alpha(D3DFORMAT format)
+{
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    return format == D3DFMT_A4R4G4B4 || format == D3DFMT_A8L8 || format == D3DFMT_A4L4;
+#else
+    (void)format;
+    return false;
+#endif
+}
+
 static inline enum pipe_format
 d3d9_to_pipe_format_checked(struct pipe_screen *screen,
                             D3DFORMAT format,
@@ -338,6 +351,11 @@ d3d9_to_pipe_format_checked(struct pipe_screen *screen,
      * fallback. */
     if (bypass_check || format_check_internal(result))
         return result;
+
+    if (nine_legacy_alpha(format) && target == PIPE_TEXTURE_2D && !srgb &&
+        !sample_count && bindings == PIPE_BIND_SAMPLER_VIEW &&
+        format_check_internal(PIPE_FORMAT_B8G8R8A8_UNORM))
+        return PIPE_FORMAT_B8G8R8A8_UNORM;
 
     /* fallback to another format for formats
      * that match several pipe_format */

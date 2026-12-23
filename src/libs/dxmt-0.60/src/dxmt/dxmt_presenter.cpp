@@ -93,7 +93,26 @@ Presenter::encodeCommands(WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Text
     layer_.setColorSpace(final_colorspace);
   }
 
+  // A layer can temporarily have no drawable. Do not start a render pass
+  // or pass a nil drawable to Metal while the window is being reconfigured.
+  if (!backbuffer || !layer_props_.drawable_width || !layer_props_.drawable_height)
+    return {};
   auto drawable = layer_.nextDrawable();
+  if (!drawable)
+    return {};
+  auto target = drawable.texture();
+  if (!target)
+    return {};
+  const auto width = target.width();
+  const auto height = target.height();
+  if (!width || !height)
+    return {};
+  const bool matched = backbuffer.width() == width && backbuffer.height() == height;
+  const auto &pipeline = matched ? present_blit_ : present_scale_;
+  if (!pipeline) {
+    pso_valid.clear();
+    return {};
+  }
 
   float edr_scale = 1.0f;
   struct DXMTPresentMetadata metadata;
@@ -101,8 +120,9 @@ Presenter::encodeCommands(WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Text
   metadata.max_display_luminance = display_edr_value_.maximum_potential_edr_color_component_value * 100;
 
   if (is_hdr) {
-    edr_scale = display_edr_value_.maximum_edr_color_component_value /
-                display_edr_value_.maximum_potential_edr_color_component_value;
+    if (display_edr_value_.maximum_potential_edr_color_component_value > 0)
+      edr_scale = display_edr_value_.maximum_edr_color_component_value /
+                  display_edr_value_.maximum_potential_edr_color_component_value;
 
     if (hdr_metadata) {
       metadata.max_content_luminance = std::max<uint32_t>(
@@ -116,25 +136,20 @@ Presenter::encodeCommands(WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Text
   WMT::InitializeRenderPassInfo(info);
   info.colors[0].load_action = WMTLoadActionDontCare;
   info.colors[0].store_action = WMTStoreActionStore;
-  info.colors[0].texture = drawable.texture();
+  info.colors[0].texture = target;
   auto encoder = cmdbuf.renderCommandEncoder(info);
+  if (!encoder)
+    return {};
   if (fence)
     encoder.waitForFence(fence, WMTRenderStageFragment);
   encoder.setFragmentTexture(backbuffer, 0);
-
-  double width = layer_props_.drawable_width;
-  double height = layer_props_.drawable_height;
 
   if (final_colorspace == WMTColorSpaceHDR_scRGB)
     edr_scale *= 0.8;
   metadata.edr_scale = edr_scale;
   encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height) {
-    encoder.setRenderPipelineState(present_blit_);
-  } else {
-    encoder.setRenderPipelineState(present_scale_);
-  }
-  encoder.setViewport({0, 0, width, height, 0, 1});
+  encoder.setRenderPipelineState(pipeline);
+  encoder.setViewport({0, 0, double(width), double(height), 0, 1});
   encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
 
   encoder.endEncoding();
@@ -155,7 +170,6 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata) {
 
   uint32_t true_data = true, false_data = false;
   WMTFunctionConstant constants[4];
-  constants[0].data.set(&true_data);
   constants[0].type = WMTDataTypeBool;
   constants[0].index = kPresentFCIndex_BackbufferSizeMatched;
   constants[1].data.set(is_pq ? &true_data : &false_data);
@@ -168,23 +182,25 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata) {
   constants[3].type = WMTDataTypeBool;
   constants[3].index = kPresentFCIndex_BackbufferIsSRGB;
 
-  WMT::Reference<WMT::Error> error;
   auto vs_present_quad = library.newFunction("vs_present_quad");
-  auto fs_present_quad = library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
-
-  constants[0].data.set(&false_data);
-  auto fs_present_quad_scaled =
-      library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
-  {
+  auto build = [&](uint32_t &matched) -> WMT::Reference<WMT::RenderPipelineState> {
+    if (!vs_present_quad)
+      return {};
+    constants[0].data.set(&matched);
+    WMT::Reference<WMT::Error> function_error;
+    auto fragment = library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), function_error);
+    if (!fragment)
+      return {};
     WMTRenderPipelineInfo present_pipeline;
     WMT::InitializeRenderPipelineInfo(present_pipeline);
     present_pipeline.colors[0].pixel_format = layer_props_.pixel_format;
     present_pipeline.vertex_function = vs_present_quad;
-    present_pipeline.fragment_function = fs_present_quad;
-    present_blit_ = device_.newRenderPipelineState(present_pipeline, error);
-    present_pipeline.fragment_function = fs_present_quad_scaled;
-    present_scale_ = device_.newRenderPipelineState(present_pipeline, error);
-  }
+    present_pipeline.fragment_function = fragment;
+    WMT::Reference<WMT::Error> pipeline_error;
+    return device_.newRenderPipelineState(present_pipeline, pipeline_error);
+  };
+  present_blit_ = build(true_data);
+  present_scale_ = build(false_data);
 }
 
 } // namespace dxmt

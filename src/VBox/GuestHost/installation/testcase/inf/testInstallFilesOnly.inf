@@ -1,0 +1,12 @@
+; Test fixture for tstVBoxWinDrvInstInf. No driver binary is distributed.
+[Version]
+Signature="$Windows NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider="VirtualBox Test"
+
+[DefaultInstall.NTAMD64]
+CopyFiles=@VBoxTest.sys
+
+[DestinationDirs]
+DefaultDestDir=12

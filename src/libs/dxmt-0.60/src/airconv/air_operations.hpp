@@ -48,14 +48,20 @@ AIRBuilderResult call_dot_product(uint32_t dimension, pvalue a, pvalue b);
 AIRBuilderResult call_float_mad(pvalue a, pvalue b, pvalue c);
 AIRBuilderResult call_count_zero(bool trail, pvalue a);
 
+struct FilteredSampler {
+  pvalue base, metadata, white, rg, b;
+  pvalue texture_metadata;
+  bool zero_offset;
+};
+
 AIRBuilderResult call_sample(
-  MSLTexture texture_type, pvalue handle, pvalue sampler, pvalue coord,
+  MSLTexture texture_type, pvalue handle, FilteredSampler sampler, pvalue coord,
   pvalue array_index, pvalue offset = nullptr, pvalue bias = nullptr,
   pvalue min_lod_clamp = nullptr, pvalue lod_level = nullptr
 );
 
 AIRBuilderResult call_sample_grad(
-  MSLTexture texture_type, pvalue handle, pvalue sampler_handle, pvalue coord,
+  MSLTexture texture_type, pvalue handle, FilteredSampler sampler, pvalue coord,
   pvalue array_index, pvalue dpdx, pvalue dpdy, pvalue minlod = nullptr,
   pvalue offset = nullptr
 );
@@ -68,8 +74,8 @@ AIRBuilderResult call_sample_compare(
 );
 
 AIRBuilderResult call_gather(
-  MSLTexture texture_type, pvalue handle, pvalue sampler_handle, pvalue coord,
-  pvalue array_index, pvalue offset = nullptr, pvalue component = nullptr
+  MSLTexture texture_type, pvalue handle, FilteredSampler sampler, pvalue coord,
+  pvalue array_index, pvalue offset = nullptr, unsigned component = 0
 );
 
 AIRBuilderResult call_gather_compare(

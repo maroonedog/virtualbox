@@ -1,0 +1,92 @@
+name: VirtualBox 7.2.22 ARM64 build
+on:
+  workflow_dispatch:
+  push:
+    branches: ['build/arm64-7.2.22']
+permissions:
+  contents: read
+jobs:
+  compare-display:
+    if: github.repository == 'maroonedog/virtualbox' && github.ref == 'refs/heads/build/arm64-7.2.22' && startsWith(github.event.head_commit.message, 'Test(display) ')
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/bin
+            src/VBox/Devices/Graphics
+            src/VBox/Frontends/VirtualBox/src/runtime
+            src/VBox/Main/src-client
+            src/libs/dxmt-0.60/src/dxmt
+            src/VBox/Additions/3D/mesa/mesa-24.0.2/src/gallium/drivers/svga
+            src/VBox/Additions/3D/mesa/mesa-24.0.2/src/gallium/frontends/nine
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: dbfd2fac5dd2c062c19033d023a698c7ead905b9
+          path: reference
+          sparse-checkout: |
+            src/VBox/Devices/Graphics
+            src/VBox/Frontends/VirtualBox/src/runtime
+      - name: Compare startup and Qt pixels with build 17
+        env:
+          VBOX_DISPLAY_REFERENCE: reference
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          bash -n tools/bin/ci-darwin-arm64.sh
+          python3 src/VBox/Devices/Graphics/testcase/tstDxmtStartup.py --compare-baseline
+          python3 src/VBox/Devices/Graphics/testcase/tstSvgaModeChange.py --compare-baseline
+          brew install qtbase
+          python3 tools/bin/tst-darwin-paint.py "$(brew --prefix qtbase)"
+          python3 tools/bin/tst-darwin-boot.py "$(brew --prefix qtbase)"
+  build:
+    if: github.repository == 'maroonedog/virtualbox' && github.ref == 'refs/heads/build/arm64-7.2.22' && !startsWith(github.event.head_commit.message, 'Test(display) ')
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Limit runner usage for platform-specific CI fixes. Default to both.
+        os: ${{ fromJSON(startsWith(github.event.head_commit.message, 'CI(win) ') && '["windows-2022"]' || startsWith(github.event.head_commit.message, 'CI(mac) ') && '["macos-15"]' || '["macos-15","windows-2022"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: true
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: runner.os == 'macOS'
+        with:
+          persist-credentials: false
+          ref: dbfd2fac5dd2c062c19033d023a698c7ead905b9
+          path: reference
+          sparse-checkout: |
+            src/VBox/Devices/Graphics
+            src/VBox/Frontends/VirtualBox/src/runtime
+      - name: Compile macOS ARM64 host and Metal backend
+        if: runner.os == 'macOS'
+        env:
+          VBOX_DISPLAY_REFERENCE: reference
+        run: bash tools/bin/ci-darwin-arm64.sh
+      - name: Cross-compile Windows ARM64 VBoxGuest and WDDM packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/bin/ci-windows-arm64.ps1
+      - name: Preserve verified graphics components if the full build fails
+        if: failure() && hashFiles('verified-components/*') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VirtualBox-7.2.22-${{ runner.os }}-arm64-components-only
+          path: verified-components/*
+          retention-days: 7
+          if-no-files-found: error
+      - name: Collect build output
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: VirtualBox-7.2.22-${{ runner.os }}-arm64-development
+          path: build-results/
+          retention-days: 7
+          if-no-files-found: error

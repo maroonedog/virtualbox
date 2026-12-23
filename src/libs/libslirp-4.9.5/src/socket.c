@@ -91,6 +91,10 @@ void sofree(struct socket *so)
     soqfree(so, &slirp->if_fastq);
     soqfree(so, &slirp->if_batchq);
 
+#ifdef VBOX
+    if (slirp->poll_resume == so)
+        slirp->poll_resume = NULL;
+#endif
     if (so == slirp->tcp_last_so) {
         slirp->tcp_last_so = &slirp->tcb;
     } else if (so == slirp->udp_last_so) {
@@ -169,6 +173,27 @@ size_t sopreprbuf(struct socket *so, struct iovec *iov, int *np)
     return iov[0].iov_len + (n - 1) * iov[1].iov_len;
 }
 
+#ifdef VBOX
+/* A single TCP read can fill a complete 128 KiB receive window. When
+ * sharing a poll pass, leave room for other sockets before NAT throttles
+ * reads. Keep MSS alignment and handle a circular buffer split at the end. */
+static int slirp_limit_tcp_read(struct iovec *iov, int n, size_t total, size_t mss)
+{
+    if (!mss)
+        return n;
+    size_t segments = MIN(32U, (32U * 1024U) / mss);
+    size_t limit = (segments ? segments : 1) * mss;
+    if (total <= limit)
+        return n;
+    if (iov[0].iov_len >= limit) {
+        iov[0].iov_len = limit;
+        return 1;
+    }
+    iov[1].iov_len = limit - iov[0].iov_len;
+    return 2;
+}
+#endif
+
 /*
  * Read from so's socket into sb_snd, updating all relevant sbuf fields
  * NOTE: This will only be called if it is select()ed for reading, so
@@ -189,7 +214,14 @@ int soread(struct socket *so)
      * soread wouldn't have been called if there weren't
      */
     buf_len = sopreprbuf(so, iov, &n);
-    assert(buf_len != 0);
+    /* HUP or ERR can accompany a write-only poll with no receive space.
+     * Do not treat a zero-length recv as EOF or access uninitialized iov. */
+    if (!buf_len)
+        return 0;
+#ifdef VBOX
+    if (so->so_next != so->so_prev)
+        n = slirp_limit_tcp_read(iov, n, buf_len, so->so_tcpcb->t_maxseg);
+#endif
 
     nn = recv(so->s, iov[0].iov_base, iov[0].iov_len, 0);
     if (nn <= 0) {
@@ -217,6 +249,7 @@ int soread(struct socket *so)
 
             DEBUG_MISC(" --- soread() disconnected, nn = %d, errno = %d-%s", nn,
                        errno, g_strerror(errno));
+            slirp_tcp_event(so, err ? "host-read" : "host-eof", err, !err);
             sofcantrcvmore(so);
 
             if (err == ECONNABORTED || err == ECONNRESET || err == ECONNREFUSED ||
@@ -408,7 +441,7 @@ int sosendoob(struct socket *so)
  */
 int sowrite(struct socket *so)
 {
-    int n, nn, noob = 0;
+    int n, nn = 0, noob = 0;
     struct sbuf *sb = &so->so_rcv;
     int len = sb->sb_cc;
     struct iovec iov[2];
@@ -496,6 +529,7 @@ int sowrite(struct socket *so)
     return noob + nn;
 
 err_disconnected:
+    slirp_tcp_event(so, "host-write", (noob < 0 || nn < 0) ? errno : 0, false);
     DEBUG_MISC(" --- sowrite disconnected, so->so_state = %x, errno = %d",
                so->so_state, errno);
     sofcantsendmore(so);

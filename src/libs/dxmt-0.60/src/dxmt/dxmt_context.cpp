@@ -30,18 +30,39 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.max_anisotroy = 1;
   dummy_sampler_info_.lod_average = false;
   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
-  dummy_cbuffer_host_ = wsi::aligned_malloc(65536, DXMT_PAGE_SIZE);
+  if (!dummy_sampler_)
+    throw MTLD3DError("Failed to allocate the fallback Metal sampler");
   dummy_cbuffer_info_.length = 65536;
+#ifdef DXMT_NATIVE
+  // Let Metal own the shared storage. A no-copy allocation would need the
+  // host VM page alignment, which can differ from DXMT_PAGE_SIZE.
+  dummy_cbuffer_info_.memory.set(nullptr);
+#else
+  dummy_cbuffer_host_ = wsi::aligned_malloc(dummy_cbuffer_info_.length, DXMT_PAGE_SIZE);
+  if (!dummy_cbuffer_host_)
+    throw MTLD3DError("Failed to allocate fallback constant buffer memory");
   dummy_cbuffer_info_.memory.set(dummy_cbuffer_host_);
+#endif
   dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
                                 WMTResourceHazardTrackingModeUntracked;
   dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
-  std::memset(dummy_cbuffer_info_.memory.get(), 0, 65536);
+  if (!dummy_cbuffer_ || !dummy_cbuffer_info_.memory.get()) {
+    dummy_cbuffer_ = nullptr;
+    wsi::aligned_free(dummy_cbuffer_host_);
+    throw MTLD3DError("Failed to create or map the shared Metal constant buffer");
+  }
   cpu_buffer_ = malloc(kEncodingContextCPUHeapSize);
+  if (!cpu_buffer_) {
+    dummy_cbuffer_ = nullptr;
+    wsi::aligned_free(dummy_cbuffer_host_);
+    throw MTLD3DError("Failed to allocate the CPU encoding heap");
+  }
+  std::memset(dummy_cbuffer_info_.memory.get(), 0, dummy_cbuffer_info_.length);
 };
 
 ArgumentEncodingContext::~ArgumentEncodingContext() {
   free(cpu_buffer_);
+  dummy_cbuffer_ = nullptr;
   wsi::aligned_free(dummy_cbuffer_host_);
 };
 
@@ -149,7 +170,7 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
     switch (arg.Type) {
     case SM50BindingType::ConstantBuffer: {
       auto &cbuf = cbuf_[slot];
-      if (!cbuf.buffer.ptr()) {
+      if (!cbuf.buffer.ptr() || cbuf.offset >= cbuf.buffer->length()) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
         makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
         continue;
@@ -250,13 +271,19 @@ ArgumentEncodingContext::encodeShaderResources(
     }
     case SM50BindingType::Sampler: {
       auto slot = 16 * unsigned(stage) + arg.SM50BindingSlot;
-      if (!sampler_[slot].sampler) {
-        encoded_buffer[arg.StructurePtrOffset] = dummy_sampler_info_.gpu_resource_id;
-        encoded_buffer[arg.StructurePtrOffset + 1] = (uint64_t)std::bit_cast<uint32_t>(0.0f);
-        break;
+      const auto &binding = sampler_[slot];
+      auto *out = &encoded_buffer[arg.StructurePtrOffset];
+      out[0] = binding.sampler ? binding.sampler_id : dummy_sampler_info_.gpu_resource_id;
+      out[1] = binding.sampler ? std::bit_cast<uint32_t>(binding.bias) : 0;
+      // Keep a valid handle in both slots even when the extra sample is disabled.
+      out[2] = out[0];
+      out[3] = out[4] = 0;
+      if (binding.sampler && binding.white) {
+        out[1] |= binding.border_flags;
+        out[2] = binding.white_id;
+        out[3] = binding.border_rg;
+        out[4] = binding.border_b;
       }
-      encoded_buffer[arg.StructurePtrOffset] = sampler_[slot].sampler_id;
-      encoded_buffer[arg.StructurePtrOffset + 1] = (uint64_t)std::bit_cast<uint32_t>(sampler_[slot].bias);
       break;
     }
     case SM50BindingType::SRV: {
@@ -280,14 +307,14 @@ ArgumentEncodingContext::encodeShaderResources(
           encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] =
               ((uint64_t)srv.slice.elementCount << 32) | (uint64_t)(srv.slice.firstElement + offset);
-          makeResident<stage, kind>(srv.buffer.ptr(), srv.viewId);
+          makeResident<stage, kind>(view);
         } else if (srv.texture.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          encoded_buffer[arg.StructurePtrOffset] =
-              access(srv.texture, viewIdChecked, DXMT_ENCODER_RESOURCE_ACESS_READ).gpu_resource_id;
-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
+          const auto &view = access(srv.texture, viewIdChecked, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
+          encoded_buffer[arg.StructurePtrOffset + 1] = view.sample_metadata;
+          makeResident<stage, kind>(view);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
@@ -316,17 +343,18 @@ ArgumentEncodingContext::encodeShaderResources(
       } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
         if (uav.buffer.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
-          auto [view, offset] = access(uav.buffer, uav.viewId, DXMT_ENCODER_RESOURCE_ACESS_READ);
+          auto [view, offset] = access(uav.buffer, uav.viewId, access_flags);
           encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] =
               ((uint64_t)uav.slice.elementCount << 32) | (uint64_t)(uav.slice.firstElement + offset);
-          makeResident<stage, kind>(uav.buffer.ptr(), uav.viewId, read, write);
+          makeResident<stage, kind>(view, read, write);
         } else if (uav.texture.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          encoded_buffer[arg.StructurePtrOffset] = access(uav.texture, viewIdChecked, access_flags).gpu_resource_id;
+          const auto &view = access(uav.texture, viewIdChecked, access_flags);
+          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
+          makeResident<stage, kind>(view, read, write);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
@@ -400,8 +428,8 @@ ArgumentEncodingContext::clearColor(Rc<Texture> &&texture, unsigned viewId, unsi
   encoder_info->clear_dsv = 0;
   encoder_info->color = color;
   encoder_info->array_length = arrayLength;
-  encoder_info->width = texture->width();
-  encoder_info->height = texture->height();
+  encoder_info->width = texture->width(viewId);
+  encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
   encoder_info->texture = access(texture, viewId, DXMT_ENCODER_RESOURCE_ACESS_WRITE).texture;
@@ -416,14 +444,17 @@ ArgumentEncodingContext::clearDepthStencil(
     Rc<Texture> &&texture, unsigned viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
 ) {
   assert(!encoder_current);
+  const unsigned planes = flag & DepthStencilPlanarFlags(texture->pixelFormat(viewId));
+  if (!planes)
+    return; // A zero clear_dsv denotes a color clear, not an empty depth/stencil clear.
   auto encoder_info = allocate<ClearEncoderData>();
   encoder_info->type = EncoderType::Clear;
   encoder_info->id = nextEncoderId();
-  encoder_info->clear_dsv = flag & DepthStencilPlanarFlags(texture->pixelFormat());
+  encoder_info->clear_dsv = planes;
   encoder_info->depth_stencil = {depth, stencil};
   encoder_info->array_length = arrayLength;
-  encoder_info->width = texture->width();
-  encoder_info->height = texture->height();
+  encoder_info->width = texture->width(viewId);
+  encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
   encoder_info->texture = access(texture, viewId, DXMT_ENCODER_RESOURCE_ACESS_WRITE).texture;
@@ -677,9 +708,26 @@ ArgumentEncodingContext::currentFrameStatistics() {
   return queue_.statistics.at(frame_id_);
 }
 
+void *
+ArgumentEncodingContext::allocateOverflow(size_t size, size_t alignment) {
+  if (!alignment || size > SIZE_MAX - (alignment - 1))
+    throw std::bad_alloc();
+  const size_t capacity = std::max<size_t>(1024 * 1024, size + alignment - 1);
+  auto block = std::unique_ptr<uint8_t[]>(new uint8_t[capacity]);
+  const size_t pad = align_forward_adjustment(block.get(), alignment);
+  auto *result = block.get() + pad;
+  overflow_.push_back(std::move(block));
+  cpu_next_ = result + size;
+  cpu_remaining_ = capacity - pad - size;
+  return result;
+}
+
 void
 ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id) {
-  cpu_buffer_offset_ = 0;
+  // The previous chunk has been completely encoded into Metal at this point.
+  overflow_.clear();
+  cpu_next_ = static_cast<uint8_t *>(cpu_buffer_);
+  cpu_remaining_ = kEncodingContextCPUHeapSize;
   seq_id_ = seq_id;
   frame_id_ = frame_id;
 }
@@ -721,7 +769,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   std::unique_ptr<VisibilityResultReadback> visibility_readback {};
 
-  if (auto count = vro_state_.reset()) {
+  // End can land in a later chunk with no draws of its own. Retire
+  // that chunk too, without allocating an empty Metal buffer.
+  auto count = vro_state_.reset();
+  if (count || !pending_queries_.empty()) {
     visibility_readback = std::make_unique<VisibilityResultReadback>(
         device_, seqId, count, pending_queries_
     );
@@ -734,10 +785,23 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
       if (data->use_visibility_result) {
-        assert(visibility_readback);
-        data->info.visibility_buffer = visibility_readback->visibility_result_heap;
+        if (visibility_readback && visibility_readback->visibility_result_heap) {
+          data->info.visibility_buffer = visibility_readback->visibility_result_heap;
+        } else {
+          // No visibility buffer: keep unrelated rendering and synchronization,
+          // but never ask Metal to write counters to an absent allocation.
+          for (auto cmd = static_cast<wmtcmd_base *>(data->cmd_head.next.get()); cmd;
+               cmd = static_cast<wmtcmd_base *>(cmd->next.get())) {
+            if (cmd->type == WMTRenderCommandSetVisibilityMode)
+              cmd->type = WMTRenderCommandNop;
+          }
+        }
       }
       auto gpu_buffer_ = data->allocated_argbuf;
+      // CPU argument encoding and pass optimization can overlap compilation.
+      // Finish patching the command chain before Metal sees any of this pass.
+      for (auto &resolve : data->pending_pipelines)
+        resolve();
       auto encoder = cmdbuf.renderCommandEncoder(data->info);
       encoder.setVertexBuffer(gpu_buffer_, 0, 16);
       encoder.setVertexBuffer(gpu_buffer_, 0, 29);
@@ -826,10 +890,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       auto drawable = data->presenter->encodeCommands(cmdbuf, {}, data->backbuffer);
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
-      if (data->after > 0)
-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
-      else
-        cmdbuf.presentDrawable(drawable);
+      if (drawable) {
+        if (data->after > 0)
+          cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+        else
+          cmdbuf.presentDrawable(drawable);
+      }
       data->~PresentData();
       break;
     }
@@ -923,7 +989,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 }
 
 DXMT_ENCODER_LIST_OP
-ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *latter) {
+ArgumentEncodingContext::checkEncoderRelation(EncoderData *&former, EncoderData *latter) {
   if (former->type == EncoderType::Null)
     return DXMT_ENCODER_LIST_OP_SWAP;
   if (latter->type == EncoderType::Null)
@@ -967,8 +1033,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         if (clear->clear_dsv == 0) {
           currentFrameStatistics().clear_pass_optimized++;
           clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
+          former = &encoder_head; // Live null sentinel for subsequent optimizer visits.
           return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
         }
       } else {
@@ -982,8 +1047,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
           currentFrameStatistics().clear_pass_optimized++;
           clear->~ClearEncoderData();
-          clear->next = nullptr;
-          clear->type = EncoderType::Null;
+          former = &encoder_head; // Live null sentinel for subsequent optimizer visits.
           return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
         }
       }
@@ -993,11 +1057,11 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       auto render = reinterpret_cast<RenderEncoderData *>(former);
       auto clear = reinterpret_cast<ClearEncoderData *>(latter);
 
-      if (clear->clear_dsv) {
-        if (render->info.depth.texture == clear->texture.handle) {
+      if (clear->clear_dsv && render->info.render_target_array_length == clear->array_length) {
+        if (isClearDepthSignatureMatched(clear, render)) {
           render->info.depth.store_action = WMTStoreActionDontCare;
         }
-        if (render->info.stencil.texture == clear->texture.handle) {
+        if (isClearStencilSignatureMatched(clear, render)) {
           render->info.stencil.store_action = WMTStoreActionDontCare;
         }
       }
@@ -1036,6 +1100,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         r0->pretess_cmd_head.next.set(nullptr);
         r0->pretess_cmd_tail = (wmtcmd_base *)&r0->pretess_cmd_head;
       }
+      r1->pending_pipelines.splice(r1->pending_pipelines.begin(), r0->pending_pipelines);
       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
       r1->use_geometry = r0->use_geometry || r1->use_geometry;
       std::move(
@@ -1053,8 +1118,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       currentFrameStatistics().render_pass_optimized++;
       r0->~RenderEncoderData();
-      r0->next = nullptr;
-      r0->type = EncoderType::Null;
+      former = &encoder_head;
 
       return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
     }
@@ -1065,10 +1129,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
 bool
 ArgumentEncodingContext::hasDataDependency(EncoderData *latter, EncoderData *former) {
-  if (latter->type == EncoderType::Clear && former->type == EncoderType::Clear) {
-    // FIXME: prove it's safe to return false
-    return false;
-  }
   // read-after-write
   if (!former->buf_write.isDisjointWith(latter->buf_read))
     return true;

@@ -13,6 +13,10 @@ DEFINE_COM_INTERFACE("77f0bbd5-2be7-4e9e-ad61-70684ff19e01",
   virtual WMT::SamplerState GetSamplerState() = 0;
   virtual uint64_t GetArgumentHandle() = 0;
   virtual float GetLODBias() = 0;
+  virtual WMT::SamplerState GetWhiteSampler() = 0;
+  virtual uint64_t GetWhiteHandle() = 0;
+  virtual const float *GetBorderColor() = 0;
+  virtual uint64_t GetBorderFlags() = 0;
 };
 
 DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
@@ -34,6 +38,7 @@ DEFINE_COM_INTERFACE("279a1d66-2fc1-460c-a0a7-a7a5f2b7a48f",
                      IMTLD3D11BlendState)
     : public ID3D11BlendState1 {
   virtual bool IsDualSourceBlending() = 0;
+  virtual size_t PipelineHash(uint32_t num_rt) const = 0;
   virtual void SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo* blend_info, uint32_t num_rt) = 0;
 };
 
@@ -57,8 +62,16 @@ template <> struct equal_to<D3D11_SAMPLER_DESC> {
 
 template <> struct hash<D3D11_BLEND_DESC1> {
   size_t operator()(const D3D11_BLEND_DESC1 &v) const noexcept {
+    return hashTargets(v, nullptr);
+  }
+
+  // PSO equality ignores independent targets beyond NumColorAttachments.
+  // Cache every relevant prefix when creating an immutable blend state.
+  static size_t hashTargets(const D3D11_BLEND_DESC1 &v, size_t *prefix) noexcept {
     dxmt::HashState hash;
     hash.add((v.IndependentBlendEnable << 1) | v.AlphaToCoverageEnable);
+    if (prefix)
+      prefix[0] = hash;
     uint32_t num_blend_target = v.IndependentBlendEnable ? 8 : 1;
     for (unsigned i = 0; i < num_blend_target; i++) {
       auto &blend_target = v.RenderTarget[i];
@@ -76,6 +89,8 @@ template <> struct hash<D3D11_BLEND_DESC1> {
       if (blend_target.LogicOpEnable) {
         hash.add(blend_target.LogicOp);
       }
+      if (prefix)
+        prefix[i + 1] = hash;
     }
     return hash;
   };

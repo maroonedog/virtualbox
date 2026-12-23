@@ -27,6 +27,7 @@
 
 /* Qt includes: */
 #include <QApplication>
+#include <QFileInfo>
 #include <QVBoxLayout>
 
 /* GUI includes: */

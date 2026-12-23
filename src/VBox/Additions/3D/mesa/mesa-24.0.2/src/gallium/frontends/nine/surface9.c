@@ -40,6 +40,7 @@
 #include "pipe/p_state.h"
 
 #include "util/u_math.h"
+#include "util/os_time.h"
 #include "util/u_inlines.h"
 #include "util/u_surface.h"
 
@@ -127,7 +128,9 @@ NineSurface9_ctor( struct NineSurface9 *This,
                                                          This->base.info.nr_samples,
                                                          This->base.info.bind,
                                                          false,
-                                                         pDesc->Pool == D3DPOOL_SCRATCH);
+                                                         pDesc->Pool == D3DPOOL_SCRATCH ||
+                                                         (pDesc->Pool == D3DPOOL_SYSTEMMEM &&
+                                                          nine_legacy_alpha(pDesc->Format)));
 
     if (This->base.info.format == PIPE_FORMAT_NONE && pDesc->Format != D3DFMT_NULL)
         return D3DERR_INVALIDCALL;
@@ -185,6 +188,7 @@ NineSurface9_ctor( struct NineSurface9 *This,
         return hr;
 
     This->transfer = NULL;
+    This->poll_usage = 0;
 
     This->texture = TextureType;
     This->level = Level;
@@ -427,6 +431,25 @@ NineSurface9_GetSystemMemOffset(enum pipe_format format, unsigned stride,
     return y * stride + x_offset;
 }
 
+/* A shared readback can be invalidated by every intervening flush.
+ * Budget the whole run of matching failed polls, not each new fence. */
+static bool
+nine_surface_poll_expired(struct NineSurface9 *This, unsigned usage, const struct pipe_box *box)
+{
+    const int64_t now = os_time_get_nano();
+    const int64_t limit = INT64_C(5000000000);
+    const struct pipe_box *prev = &This->poll_box;
+    if (This->poll_usage != usage || now - This->poll_last > limit ||
+        prev->x != box->x || prev->y != box->y || prev->z != box->z ||
+        prev->width != box->width || prev->height != box->height || prev->depth != box->depth) {
+        This->poll_usage = usage;
+        This->poll_started = now;
+        This->poll_box = *box;
+    }
+    This->poll_last = now;
+    return now - This->poll_started >= limit;
+}
+
 HRESULT NINE_WINAPI
 NineSurface9_LockRect( struct NineSurface9 *This,
                        D3DLOCKED_RECT *pLockedRect,
@@ -501,6 +524,8 @@ NineSurface9_LockRect( struct NineSurface9 *This,
         enum pipe_format format = This->base.info.format;
         unsigned stride = This->stride;
         uint8_t *data = nine_get_pointer(This->base.base.device->allocator, This->data_internal ? This->data_internal : This->data);
+        if (!data)
+            return E_OUTOFMEMORY;
         if (This->data_internal) {
             format = This->format_internal;
             stride = This->stride_internal;
@@ -538,13 +563,34 @@ NineSurface9_LockRect( struct NineSurface9 *This,
                                                 &This->transfer);
         if (no_refs)
             nine_context_get_pipe_release(This->base.base.device);
-        if (!This->transfer) {
+        if (!pLockedRect->pBits || !This->transfer) {
             DBG("texture_map failed\n");
             if (Flags & D3DLOCK_DONOTWAIT)
-                return D3DERR_WASSTILLDRAWING;
+                return nine_surface_poll_expired(This, usage, &box)
+                       ? D3DERR_DRIVERINTERNALERROR : D3DERR_WASSTILLDRAWING;
+            This->poll_usage = 0;
             return D3DERR_INVALIDCALL;
         }
+        This->poll_usage = 0;
         pLockedRect->Pitch = This->transfer->stride;
+    }
+
+    /* Keep dirty tracking independent of the actual write. NO_DIRTY_UPDATE
+     * still modifies storage. Preserve full conversion for block formats. */
+    if (This->data_internal) {
+        if (Flags & D3DLOCK_READONLY)
+            This->write_box.width = 0;
+        else if (box.x < 0 || box.y < 0 || box.width <= 0 || box.height <= 0 ||
+                 (unsigned)box.x + box.width > This->desc.Width ||
+                 (unsigned)box.y + box.height > This->desc.Height ||
+                 util_format_get_blockwidth(This->format_internal) != 1 ||
+                 util_format_get_blockheight(This->format_internal) != 1 ||
+                 util_format_get_blockwidth(This->base.info.format) != 1 ||
+                 util_format_get_blockheight(This->base.info.format) != 1)
+            u_box_2d_zslice(0, 0, This->layer, This->desc.Width, This->desc.Height,
+                            &This->write_box);
+        else
+            This->write_box = box;
     }
 
     if (!(Flags & (D3DLOCK_NO_DIRTY_UPDATE | D3DLOCK_READONLY))) {
@@ -559,7 +605,6 @@ NineSurface9_LockRect( struct NineSurface9 *This,
 HRESULT NINE_WINAPI
 NineSurface9_UnlockRect( struct NineSurface9 *This )
 {
-    struct pipe_box dst_box, src_box;
     struct pipe_context *pipe;
     DBG("This=%p lock_count=%u\n", This, This->lock_count);
     user_assert(This->lock_count, D3DERR_INVALIDCALL);
@@ -572,37 +617,42 @@ NineSurface9_UnlockRect( struct NineSurface9 *This )
     --This->lock_count;
 
     if (This->data_internal) {
+        const struct pipe_box *box = &This->write_box;
         nine_pointer_weakrelease(This->base.base.device->allocator, This->data_internal);
+        if (!box->width)
+            return D3D_OK;
         if (This->data) {
-            (void) util_format_translate(This->base.info.format,
+            bool ok = util_format_translate(This->base.info.format,
                                          nine_get_pointer(This->base.base.device->allocator, This->data),
                                          This->stride,
-                                         0, 0,
+                                         box->x, box->y,
                                          This->format_internal,
                                          nine_get_pointer(This->base.base.device->allocator, This->data_internal),
                                          This->stride_internal,
-                                         0, 0,
-                                         This->desc.Width, This->desc.Height);
+                                         box->x, box->y,
+                                         box->width, box->height);
             nine_pointer_weakrelease(This->base.base.device->allocator, This->data);
             nine_pointer_strongrelease(This->base.base.device->allocator, This->data_internal);
+            if (!ok)
+                return D3DERR_DRIVERINTERNALERROR;
         } else {
-            u_box_2d_zslice(0, 0, This->layer,
-                            This->desc.Width, This->desc.Height, &dst_box);
-            u_box_2d_zslice(0, 0, 0,
-                            This->desc.Width, This->desc.Height, &src_box);
+            struct pipe_box src_box = *box;
+            src_box.z = 0; /* Each cube face has its own CPU allocation. */
 
-            nine_context_box_upload(This->base.base.device,
+            bool uploaded = nine_context_managed_upload(This->base.base.device,
                                     &This->pending_uploads_counter,
                                     (struct NineUnknown *)This,
                                     This->base.resource,
                                     This->level,
-                                    &dst_box,
+                                    box,
                                     This->format_internal,
                                     nine_get_pointer(This->base.base.device->allocator, This->data_internal),
                                     This->stride_internal,
                                     0, /* depth = 1 */
                                     &src_box);
             nine_pointer_delayedstrongrelease(This->base.base.device->allocator, This->data_internal, &This->pending_uploads_counter);
+            if (!uploaded)
+                return D3DERR_DRIVERINTERNALERROR;
         }
     } else if (This->data) {
         nine_pointer_weakrelease(This->base.base.device->allocator, This->data);
@@ -647,7 +697,7 @@ IDirect3DSurface9Vtbl NineSurface9_vtable = {
 
 /* When this function is called, we have already checked
  * The copy regions fit the surfaces */
-void
+HRESULT
 NineSurface9_CopyMemToDefault( struct NineSurface9 *This,
                                struct NineSurface9 *From,
                                const POINT *pDestPoint,
@@ -686,7 +736,7 @@ NineSurface9_CopyMemToDefault( struct NineSurface9 *This,
                     copy_width, copy_height, &src_box);
 
     if (This->data_internal) {
-        (void) util_format_translate(This->format_internal,
+        bool ok = util_format_translate(This->format_internal,
                                      nine_get_pointer(This->base.base.device->allocator, This->data_internal),
                                      This->stride_internal,
                                      dst_x, dst_y,
@@ -697,9 +747,11 @@ NineSurface9_CopyMemToDefault( struct NineSurface9 *This,
                                      copy_width, copy_height);
         nine_pointer_weakrelease(This->base.base.device->allocator, From->data);
         nine_pointer_strongrelease(This->base.base.device->allocator, This->data_internal);
+        if (!ok)
+            return D3DERR_DRIVERINTERNALERROR;
     }
 
-    nine_context_box_upload(This->base.base.device,
+    bool uploaded = nine_context_managed_upload(This->base.base.device,
                             &From->pending_uploads_counter,
                             (struct NineUnknown *)From,
                             r_dst,
@@ -711,6 +763,8 @@ NineSurface9_CopyMemToDefault( struct NineSurface9 *This,
                             0, /* depth = 1 */
                             &src_box);
     nine_pointer_delayedstrongrelease(This->base.base.device->allocator, From->data, &From->pending_uploads_counter);
+    if (!uploaded)
+        return D3DERR_DRIVERINTERNALERROR;
 
     if (From->texture == D3DRTYPE_TEXTURE) {
         struct NineTexture9 *tex =
@@ -727,15 +781,16 @@ NineSurface9_CopyMemToDefault( struct NineSurface9 *This,
     }
 
     NineSurface9_MarkContainerDirty(This);
+    return D3D_OK;
 }
 
-void
+HRESULT
 NineSurface9_CopyDefaultToMem( struct NineSurface9 *This,
                                struct NineSurface9 *From )
 {
     struct pipe_context *pipe;
     struct pipe_resource *r_src = From->base.resource;
-    struct pipe_transfer *transfer;
+    struct pipe_transfer *transfer = NULL;
     struct pipe_box src_box;
     uint8_t *p_dst;
     const uint8_t *p_src;
@@ -756,9 +811,15 @@ NineSurface9_CopyDefaultToMem( struct NineSurface9 *This,
     p_src = pipe->texture_map(pipe, r_src, From->level,
                                PIPE_MAP_READ,
                                &src_box, &transfer);
+    if (!p_src || !transfer)
+        return D3DERR_INVALIDCALL;
+
     p_dst = nine_get_pointer(This->base.base.device->allocator, This->data);
 
-    assert (p_src && p_dst);
+    if (!p_dst) {
+        pipe->texture_unmap(pipe, transfer);
+        return E_OUTOFMEMORY;
+    }
 
     util_copy_rect(p_dst, This->base.info.format,
                    This->stride, 0, 0,
@@ -769,6 +830,7 @@ NineSurface9_CopyDefaultToMem( struct NineSurface9 *This,
     pipe->texture_unmap(pipe, transfer);
 
     nine_pointer_weakrelease(This->base.base.device->allocator, This->data);
+    return D3D_OK;
 }
 
 
@@ -799,19 +861,19 @@ NineSurface9_UploadSelf( struct NineSurface9 *This,
         box.depth = 1;
     }
 
-    nine_context_box_upload(This->base.base.device,
-                            &This->pending_uploads_counter,
-                            (struct NineUnknown *)This,
-                            res,
-                            This->level,
-                            &box,
-                            res->format,
-                            nine_get_pointer(This->base.base.device->allocator, This->data),
-                            This->stride,
-                            0, /* depth = 1 */
-                            &box);
+    if (!res)
+        return D3DERR_OUTOFVIDEOMEMORY;
+    const void *data = nine_get_pointer(This->base.base.device->allocator, This->data);
+    if (!data)
+        return E_OUTOFMEMORY;
+    bool ok = nine_context_managed_upload(This->base.base.device,
+                                          &This->pending_uploads_counter,
+                                          (struct NineUnknown *)This, res,
+                                          This->level, &box, res->format, data,
+                                          This->stride, 0, &box);
     nine_pointer_delayedstrongrelease(This->base.base.device->allocator, This->data, &This->pending_uploads_counter);
-
+    if (!ok)
+        return D3DERR_DRIVERINTERNALERROR;
     return D3D_OK;
 }
 
@@ -831,6 +893,7 @@ NineSurface9_SetResource( struct NineSurface9 *This,
      * for MANAGED textures, and they are not render targets. */
     assert(This->base.pool == D3DPOOL_MANAGED);
     This->level = level;
+    This->poll_usage = 0;
     pipe_resource_reference(&This->base.resource, resource);
 }
 
@@ -852,6 +915,7 @@ NineSurface9_SetResourceResize( struct NineSurface9 *This,
     assert(!This->texture);
 
     PROCESS_IF_BOUND(This);
+    This->poll_usage = 0;
     pipe_resource_reference(&This->base.resource, resource);
 
     This->desc.Width = This->base.info.width0 = resource->width0;

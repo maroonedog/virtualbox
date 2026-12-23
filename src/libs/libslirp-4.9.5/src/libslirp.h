@@ -87,6 +87,12 @@ enum {
     SLIRP_POLL_PRI = 1 << 2,
     SLIRP_POLL_ERR = 1 << 3,
     SLIRP_POLL_HUP = 1 << 4,
+#ifdef VBOX
+    /* get_revents only: resume at this socket after RX backpressure. */
+    SLIRP_POLL_DEFERRED = 1 << 5,
+    /* A write-only poll set has no read turn to give away. */
+    SLIRP_POLL_RX_PAUSED = 1 << 6,
+#endif
 };
 
 /* Debugging flags. */

@@ -2307,7 +2307,8 @@ static int vmsvgaR3TransferSurfaceLevel(PVGASTATECC pThisCC,
                                         PVMSVGAMOB pMob,
                                         SVGA3dSurfaceImageId const *pImage,
                                         SVGA3dBox const *pBox,
-                                        SVGA3dTransferType enmTransfer)
+                                        SVGA3dTransferType enmTransfer,
+                                        uint32_t *pfChain = NULL)
 {
     if (vmsvga3dIsMultisampleSurface(pThisCC, pImage->sid))
     {
@@ -2331,37 +2332,62 @@ static int vmsvgaR3TransferSurfaceLevel(PVGASTATECC pThisCC,
         AssertFailedReturn(VERR_INVALID_PARAMETER);
 
     VMSVGA3D_MAPPED_SURFACE map;
-    int rc = vmsvga3dSurfaceMap(pThisCC, pImage, pBox, enmMapType, VMSVGA3D_MAP_F_NONE, &map);
+    uint32_t const fMap = pfChain ? *pfChain : VMSVGA3D_MAP_F_NONE;
+    int rc = vmsvga3dSurfaceMap(pThisCC, pImage, pBox, enmMapType, fMap, &map);
     if (RT_SUCCESS(rc))
     {
+        /* A backend falling back at level zero must not skip later copies. */
+        if (pfChain)
+            *pfChain &= map.fMapFlags;
         /* Copy mapped surface <-> MOB. */
         VMSGA3D_BOX_DIMENSIONS dims;
         rc = vmsvga3dGetBoxDimensions(pThisCC, pImage, pBox, &dims);
         if (RT_SUCCESS(rc))
         {
-            for (uint32_t z = 0; z < map.box.d; ++z)
+            /* A tight slice can cross many guest pages. GboTransfer already
+             * walks those segments, so avoid looking up every row separately.
+             * Padded maps and narrow rectangles must preserve the gaps. */
+            uint64_t const cbSlice = (uint64_t)dims.cbRow * map.cRows;
+            bool const fTight =    dims.cbPitch > 0 && (uint32_t)dims.cbPitch == dims.cbRow
+                                && map.cbRowPitch == dims.cbRow && cbSlice <= UINT32_MAX;
+            uint32_t const cTransfers = fTight ? 1 : map.cRows;
+            uint32_t const cbTransfer = fTight ? (uint32_t)cbSlice : dims.cbRow;
+            /* Check the last byte before copying any slice. Single-row
+             * buffer mappings do not need a meaningful row pitch. */
+            uint64_t const offBase = (uint64_t)dims.offSubresource + dims.offBox;
+            if (   !cbTransfer || !map.cRows || !map.box.d || dims.cbRow != map.cbRow || dims.cRows != map.cRows
+                || (map.cRows > 1 && (dims.cbPitch <= 0 || dims.cbRow > (uint32_t)dims.cbPitch || dims.cbRow > map.cbRowPitch)))
+                rc = VERR_INVALID_PARAMETER;
+            else
             {
-                uint8_t *pu8Map = (uint8_t *)map.pvData + z * map.cbDepthPitch;
-                uint32_t offMob = dims.offSubresource + dims.offBox + z * dims.cbDepthPitch;
+                uint64_t const offLast = offBase + (uint64_t)(map.box.d - 1) * dims.cbDepthPitch;
+                uint64_t const cbSpan = (uint64_t)(cTransfers - 1) * (uint32_t)dims.cbPitch + cbTransfer;
+                if (offLast > pMob->Gbo.cbTotal || cbSpan > pMob->Gbo.cbTotal - offLast)
+                    rc = VERR_INVALID_PARAMETER;
+            }
+            RT_UNTRUSTED_VALIDATED_FENCE();
 
-                for (uint32_t iRow = 0; iRow < map.cRows; ++iRow)
+            for (uint32_t z = 0; z < map.box.d && RT_SUCCESS(rc); ++z)
+            {
+                uint8_t * const pu8Slice = (uint8_t *)map.pvData + (size_t)z * map.cbDepthPitch;
+                uint64_t const offSlice = offBase + (uint64_t)z * dims.cbDepthPitch;
+                for (uint32_t i = 0; i < cTransfers; ++i)
                 {
+                    uint8_t * const pu8Map = pu8Slice + (size_t)i * map.cbRowPitch;
+                    uint32_t const offMob = (uint32_t)(offSlice + (uint64_t)i * (uint32_t)dims.cbPitch);
                     if (enmTransfer == SVGA3D_READ_HOST_VRAM)
-                        rc = vmsvgaR3GboWrite(pSvgaR3State, &pMob->Gbo, offMob, pu8Map, dims.cbRow);
+                        rc = vmsvgaR3GboWrite(pSvgaR3State, &pMob->Gbo, offMob, pu8Map, cbTransfer);
                     else
-                        rc = vmsvgaR3GboRead(pSvgaR3State, &pMob->Gbo, offMob, pu8Map, dims.cbRow);
+                        rc = vmsvgaR3GboRead(pSvgaR3State, &pMob->Gbo, offMob, pu8Map, cbTransfer);
                     AssertRCBreak(rc);
-
-                    pu8Map += map.cbRowPitch;
-                    offMob += dims.cbPitch;
                 }
             }
         }
 
-        // vmsvga3dMapWriteBmpFile(&map, "Dynamic");
-
-        bool const fWritten = (enmTransfer == SVGA3D_WRITE_HOST_VRAM);
-        vmsvga3dSurfaceUnmap(pThisCC, pImage, &map, fWritten);
+        bool const fWritten = RT_SUCCESS(rc) && enmTransfer == SVGA3D_WRITE_HOST_VRAM;
+        int const rcUnmap = vmsvga3dSurfaceUnmap(pThisCC, pImage, &map, fWritten);
+        if (RT_SUCCESS(rc))
+            rc = rcUnmap;
     }
 
     return rc;
@@ -2491,6 +2517,11 @@ static void vmsvga3dCmdReadbackGBSurface(PVGASTATECC pThisCC, SVGA3dCmdReadbackG
         if (pMob)
         {
             uint32 const arraySize = vmsvga3dGetArrayElements(pThisCC, pCmd->sid);
+            uint32_t fChain = VMSVGA3D_MAP_F_NONE;
+#ifdef VBOX_WITH_DXMT
+            if (arraySize == 1 && entrySurface.numMipLevels > 1)
+                fChain = VMSVGA3D_MAP_F_READ_CHAIN;
+#endif
             for (uint32_t iArray = 0; iArray < arraySize; ++iArray)
             {
                 for (uint32_t iMipmap = 0; iMipmap < entrySurface.numMipLevels; ++iMipmap)
@@ -2500,7 +2531,7 @@ static void vmsvga3dCmdReadbackGBSurface(PVGASTATECC pThisCC, SVGA3dCmdReadbackG
                     image.face = iArray;
                     image.mipmap = iMipmap;
 
-                    rc = vmsvgaR3TransferSurfaceLevel(pThisCC, pMob, &image, /* all pBox = */ NULL, SVGA3D_READ_HOST_VRAM);
+                    rc = vmsvgaR3TransferSurfaceLevel(pThisCC, pMob, &image, NULL, SVGA3D_READ_HOST_VRAM, &fChain);
                     AssertRCBreak(rc);
                 }
             }
@@ -2591,9 +2622,9 @@ static void vmsvga3dCmdDefineGBScreenTarget(PVGASTATE pThis, PVGASTATECC pThisCC
          * D3D11 backend copies the screen target surface content to this target asynchronously.
          */
         rc = vmsvgaR3CreateScreenOutputTarget(pThis, pThisCC, pScreen, &pScreen->pScreenOutputTarget);
-        AssertLogRelMsg(RT_SUCCESS(rc),
-            ("VMSVGA: failed to create output target for screen %u (%ux%u) %Rrc\n",
-             pCmd->stid, pCmd->width, pCmd->height, rc));
+        if (RT_FAILURE(rc))
+            LogRelMax(16, ("VMSVGA: failed to create output target for screen %u (%ux%u) %Rrc\n",
+                           pCmd->stid, pCmd->width, pCmd->height, rc));
 
         pThis->svga.fGFBRegisters = false;
         vmsvgaR3ChangeMode(pThis, pThisCC);
@@ -4079,6 +4110,19 @@ static int vmsvga3dCmdDXTransferFromBuffer(PVGASTATECC pThisCC, SVGA3dCmdDXTrans
         /* Check that the source is a buffer. */
         if (mapBuffer.format == SVGA3D_BUFFER && mapBuffer.box.h == 1 && mapBuffer.box.d == 1)
         {
+#ifdef VBOX_WITH_DXMT
+            VMSVGA3DBACKENDFUNCSMAP const *pFuncs = pThisCC->svga.pSvgaR3State->pFuncsMap;
+            if (pFuncs && pFuncs->pfnUploadTexture2D && imageBuffer.sid != imageSurface.sid)
+            {
+                rc = pFuncs->pfnUploadTexture2D(pThisCC, &imageSurface, &pCmd->destBox, &mapBuffer,
+                                                pCmd->srcOffset, pCmd->srcPitch);
+                if (rc != VERR_NOT_SUPPORTED)
+                {
+                    vmsvga3dSurfaceUnmap(pThisCC, &imageBuffer, &mapBuffer, false);
+                    return rc;
+                }
+            }
+#endif
             /*
              * Map the surface.
              */
@@ -7893,7 +7937,16 @@ int vmsvgaR3Process3dCmd(PVGASTATE pThis, PVGASTATECC pThisCC, uint32_t idDXCont
     }
 
     if (RT_FAILURE(rcParse))
+    {
         LogRelMax(16, ("VMSVGA: command %d: %Rrc\n", enmCmdId, rcParse));
+#ifdef VBOX_WITH_DXMT
+        /* A failed direct upload cannot be replayed as a successful copy. */
+        if (   rcParse == VERR_NOT_AVAILABLE
+            && (   enmCmdId == SVGA_3D_CMD_DX_TRANSFER_FROM_BUFFER
+                || enmCmdId == SVGA_3D_CMD_DX_PRED_TRANSFER_FROM_BUFFER))
+            return rcParse;
+#endif
+    }
     return VINF_SUCCESS;
 }
 # undef VMSVGAFIFO_CHECK_3D_CMD_MIN_SIZE_BREAK
@@ -8234,9 +8287,9 @@ void vmsvgaR3CmdDefineScreen(PVGASTATE pThis, PVGASTATECC pThisCC, SVGAFifoCmdDe
 
     /* Create an output target for the guest screen content. */
     int rc = vmsvgaR3CreateScreenOutputTarget(pThis, pThisCC, pScreen, &pScreen->pScreenOutputTarget);
-    AssertLogRelMsg(RT_SUCCESS(rc),
-        ("VMSVGA: failed to create output target for screen %u (%ux%u) %Rrc\n",
-         idScreen, uWidth, uHeight, rc));
+    if (RT_FAILURE(rc))
+        LogRelMax(16, ("VMSVGA: failed to create output target for screen %u (%ux%u) %Rrc\n",
+                       idScreen, uWidth, uHeight, rc));
 
     pThis->svga.fGFBRegisters = false;
     vmsvgaR3ChangeMode(pThis, pThisCC);

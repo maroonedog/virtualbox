@@ -108,8 +108,10 @@ typedef FNVBOXWINDRIVERLOGMSG *PFNVBOXWINDRIVERLOGMSG;
 /** Do not destroy internal data for later inspection.
  *  Only used by testcases and should be avoided in general. */
 #define VBOX_WIN_DRIVERINSTALL_F_NO_DESTROY RT_BIT(3)
+/** Guest Additions requires an installed VBoxWddm device, not just a staged INF. */
+#define VBOX_WIN_DRIVERINSTALL_F_REQUIRE_WDDM RT_BIT(4)
 /** Validation mask. */
-#define VBOX_WIN_DRIVERINSTALL_F_VALID_MASK 0xf
+#define VBOX_WIN_DRIVERINSTALL_F_VALID_MASK 0x1f
 
 /**
  * Enumeration for Windows driver service functions.

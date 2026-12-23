@@ -785,7 +785,7 @@ VMM_INT_DECL(PCEMEXITREC) EMHistoryAddExit(PVMCPUCC pVCpu, uint64_t uFlagsAndTyp
     /*
      * If common exit type, we will insert/update the exit into the exit record hash table.
      */
-    if (   (uFlagsAndTypeAndInfo & (EMEXIT_F_KIND_MASK | EMEXIT_F_CS_EIP | EMEXIT_F_UNFLATTENED_PC)) == EMEXIT_F_KIND_EM
+    if (   (uFlagsAndTypeAndInfo & (EMEXIT_F_KIND_MASK | EMEXIT_F_CS_EIP | EMEXIT_F_UNFLATTENED_PC | EMEXIT_F_HISTORY_ONLY)) == EMEXIT_F_KIND_EM
 #ifdef IN_RING0
         && pVCpu->em.s.fExitOptimizationEnabledR0
         && ( !(uFlagsAndTypeAndInfo & EMEXIT_F_HM) || pVCpu->em.s.fExitOptimizationEnabledR0PreemptDisabled)

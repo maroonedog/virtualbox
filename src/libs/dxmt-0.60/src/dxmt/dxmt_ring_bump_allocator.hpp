@@ -6,6 +6,7 @@
 #include "util_math.hpp"
 #include <mutex>
 #include <queue>
+#include <new>
 
 namespace dxmt {
 
@@ -75,6 +76,8 @@ public:
     Block block{};
     buffer_info_.length = block_size;
     block.buffer = device_.newBuffer(buffer_info_);
+    if (!block.buffer)
+      throw std::bad_alloc();
     block.gpu_address = buffer_info_.gpu_address;
     return block;
   };
@@ -98,10 +101,10 @@ public:
     void *mapped_address;
 
     ~Block() {
-      if (mapped_address) {
-        free(mapped_address);
-        mapped_address = nullptr;
-      }
+#ifdef __i386__
+      buffer = nullptr;
+      free(mapped_address);
+#endif
     };
 
     Block() = default;
@@ -118,12 +121,23 @@ public:
   Block
   allocate(size_t block_size) {
     Block block{};
-    block.mapped_address = malloc(block_size);
-    WMTBufferInfo info;
+    WMTBufferInfo info{};
     info.options = buffer_info_;
+#ifdef __i386__
+    block.mapped_address = malloc(block_size);
+    if (!block.mapped_address)
+      throw std::bad_alloc();
     info.memory.set(block.mapped_address);
+#else
+    // Use Metal-owned shared storage. The GPU may outlive the CPU ring
+    // entry and malloc does not guarantee no-copy page alignment.
+    info.memory.set(nullptr);
+#endif
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
+    if (!block.buffer || !info.memory.get())
+      throw std::bad_alloc();
+    block.mapped_address = info.memory.get();
     block.gpu_address = info.gpu_address;
     return block;
   };
@@ -159,6 +173,8 @@ public:
   allocate(size_t block_size) {
     Block block{};
     block.ptr = malloc(block_size);
+    if (!block.ptr)
+      throw std::bad_alloc();
     return block;
   };
 };
@@ -171,7 +187,8 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
   std::lock_guard<mutex> lock(mutex_);
   while (!fifo.empty()) {
     auto &latest = fifo.back();
-    if ((align(latest.allocated_size, alignment) + size) > latest.total_size) {
+    const auto offset = align(latest.allocated_size, alignment);
+    if (offset < latest.allocated_size || offset > latest.total_size || size > latest.total_size - offset) {
       break;
     }
     latest.last_used_seq_id = seq_id;
@@ -209,19 +226,20 @@ typename RingBumpState<Allocator, BlockSize, mutex>::Allocation &
 RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
     uint64_t seq_id, uint64_t coherent_id, size_t block_size
 ) {
-  if (!fifo.empty()) {
+  while (!fifo.empty()) {
     auto &front = fifo.front();
-    if (front.last_used_seq_id < coherent_id) {
-      if (front.total_size >= block_size) {
-        front.last_used_seq_id = seq_id;
-        front.allocated_size = 0;
-        fifo.push(std::move(front));
-        fifo.pop();
-        return fifo.back();
-      } else {
-        ERR("forced to allocate new block of size ", block_size);
-      }
+    if (front.last_used_seq_id >= coherent_id)
+      break;
+    if (front.total_size >= block_size) {
+      front.last_used_seq_id = seq_id;
+      front.allocated_size = 0;
+      fifo.push(std::move(front));
+      fifo.pop();
+      return fifo.back();
     }
+    // A retired small block must not hide usable large blocks for another
+    // kStagingBlockLifetime submissions. Never skip past a live allocation.
+    fifo.pop();
   }
   fifo.push({
       .allocated_size = 0,

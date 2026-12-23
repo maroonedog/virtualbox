@@ -36,7 +36,8 @@ public:
   }
   Rc<StagingResource>
   staging(UINT Subresource) final {
-    assert(Subresource == 0);
+    if (Subresource != 0)
+      return {};
     return internal;
   }
   Rc<DynamicBuffer>
@@ -55,11 +56,15 @@ CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     ID3D11Buffer **ppBuffer) {
   auto metal = pDevice->GetMTLDevice();
   auto byte_width = pDesc->ByteWidth;
-  auto buffer = new StagingResource(metal, byte_width, WMTResourceStorageModeShared, byte_width, byte_width);
+  Rc<StagingResource> buffer = new StagingResource(metal, byte_width, WMTResourceStorageModeShared, byte_width, byte_width);
+  if (!buffer->valid())
+    return E_OUTOFMEMORY;
   if (pInitialData) {
+    if (!pInitialData->pSysMem)
+      return E_INVALIDARG;
     memcpy(buffer->mappedImmediateMemory(), pInitialData->pSysMem, byte_width);
   }
-  *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new StagingBuffer(pDesc, pDevice, buffer)));
+  *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new StagingBuffer(pDesc, pDevice, std::move(buffer))));
   return S_OK;
 }
 
@@ -99,7 +104,9 @@ public:
   }
   Rc<StagingResource>
   staging(UINT Subresource) final {
-    return subresources.at(Subresource);
+    if (Subresource >= subresource_count)
+      return {};
+    return subresources[Subresource];
   }
   Rc<DynamicBuffer>
   dynamicBuffer(UINT *, UINT *) final {
@@ -129,19 +136,17 @@ HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
   }
   std::vector<Rc<StagingResource>> subresources;
   for (auto &sub : EnumerateSubresources(finalDesc)) {
-    uint32_t w, h, d;
-    GetMipmapSize(&finalDesc, sub.MipLevel, &w, &h, &d);
     uint32_t bpr, bpi, buf_len;
-    if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, bpr, bpi, buf_len))) {
+    if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, sub.MipLevel, bpr, bpi, buf_len)))
       return E_FAIL;
-    }
     D3D11_ASSERT(subresources.size() == sub.SubresourceId);
-    auto buffer = new StagingResource(metal, buf_len, WMTResourceStorageModeShared, bpr, bpi);
-    if (pInitialData) {
-      // FIXME: SysMemPitch and SysMemSlicePitch should be respected!
-      memcpy(buffer->mappedImmediateMemory(), pInitialData[sub.SubresourceId].pSysMem, buf_len);
-    }
-    subresources.push_back(buffer);
+    Rc<StagingResource> buffer = new StagingResource(metal, buf_len, WMTResourceStorageModeShared, bpr, bpi);
+    if (!buffer->valid())
+      return E_OUTOFMEMORY;
+    if (pInitialData && !InitMappedTexture(pDevice, finalDesc, sub.MipLevel, pInitialData[sub.SubresourceId],
+                                         buffer->mappedImmediateMemory(), bpr, bpi, buf_len))
+      return E_INVALIDARG;
+    subresources.push_back(std::move(buffer));
   }
 
   *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(ref(
@@ -187,30 +192,17 @@ HRESULT CreateStagingTextureInternal(MTLD3D11Device *pDevice,
                                      uint32_t MipLevel,
                                      uint32_t SubresourceId) {
 
-  uint32_t w, h, d;
-  GetMipmapSize(pDesc, MipLevel, &w, &h, &d);
   uint32_t bpr, bpi, buf_len;
-  if (FAILED(GetLinearTextureLayout(pDevice, *pDesc, MipLevel, bpr, bpi, buf_len))) {
+  if (FAILED(GetLinearTextureLayout(pDevice, *pDesc, MipLevel, bpr, bpi, buf_len)))
     return E_FAIL;
-  }
   D3D11_ASSERT(subresources.size() == SubresourceId);
-  auto buffer = new StagingResource(metal, buf_len, WMTResourceStorageModeShared, bpr, bpi);
-  if (pInitialData) {
-    if (bpr > pInitialData[SubresourceId].SysMemPitch)
-    {
-            uint8_t *pbDst = (uint8_t *)buffer->mappedImmediateMemory();
-      const uint8_t *pbSrc = (const uint8_t *)pInitialData[SubresourceId].pSysMem;
-      for (uint32_t i = 0; i < h; i++)
-      {
-        memcpy(pbDst, pbSrc, pInitialData[SubresourceId].SysMemPitch);
-        pbDst += bpr;
-        pbSrc += pInitialData[SubresourceId].SysMemPitch;
-      }
-    }
-    else
-      memcpy(buffer->mappedImmediateMemory(), pInitialData[SubresourceId].pSysMem, buf_len);
-  }
-  subresources.push_back(buffer);
+  Rc<StagingResource> buffer = new StagingResource(metal, buf_len, WMTResourceStorageModeShared, bpr, bpi);
+  if (!buffer->valid())
+    return E_OUTOFMEMORY;
+  if (pInitialData && !InitMappedTexture(pDevice, *pDesc, MipLevel, pInitialData[SubresourceId],
+                                       buffer->mappedImmediateMemory(), bpr, bpi, buf_len))
+    return E_INVALIDARG;
+  subresources.push_back(std::move(buffer));
 
   return S_OK;
 }

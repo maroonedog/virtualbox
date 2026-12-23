@@ -193,6 +193,11 @@ struct Slirp {
     /* tcp states */
     struct socket tcb;
     struct socket *tcp_last_so;
+#ifdef VBOX
+    struct socket *poll_resume; /* first deferred read, cleared by sofree */
+    unsigned poll_resume_group;
+    unsigned tcp_error_logs, tcp_eof_logs;
+#endif
     tcp_seq tcp_iss; /* tcp initial send seq # */
     uint32_t tcp_now; /* for RFC 1323 timestamps */
 
@@ -235,6 +240,12 @@ struct Slirp {
     const struct ip4_lomap_desc *mLoopbackMap;
 #endif
 };
+
+#ifdef VBOX
+void slirp_tcp_event(struct socket *so, const char *reason, int error, bool orderly);
+#else
+# define slirp_tcp_event(so, reason, error, orderly) ((void)0)
+#endif
 
 /*
  * Send one packet from each session.

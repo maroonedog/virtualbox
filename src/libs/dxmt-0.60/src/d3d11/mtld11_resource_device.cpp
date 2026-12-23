@@ -236,6 +236,12 @@ public:
       ERR("DeviceTexture: Failed to create texture SRV");
       return E_FAIL;
     }
+    // Validate the normalized ranges before Metal narrows them to 16 bits.
+    if (!descriptor.miplevelCount || descriptor.firstMiplevel >= this->desc.MipLevels ||
+        descriptor.miplevelCount > this->desc.MipLevels - descriptor.firstMiplevel ||
+        !descriptor.arraySize || descriptor.firstArraySlice >= arraySize ||
+        descriptor.arraySize > arraySize - descriptor.firstArraySlice)
+      return E_INVALIDARG;
     if (!ppView) {
       return S_FALSE;
     }

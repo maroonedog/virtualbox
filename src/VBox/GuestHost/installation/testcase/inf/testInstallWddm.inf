@@ -1,0 +1,28 @@
+; SPDX-License-Identifier: GPL-3.0-only
+; The test target fixes the platform decoration to AMD64 even on ARM64.
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%Vendor%
+
+[Manufacturer]
+%Vendor%=VBoxWDDM,NTAMD64.6.0
+
+[VBoxWDDM.NTAMD64.6.0]
+%Adapter%=VBoxWDDM_Install,PCI\VEN_80EE&DEV_BEEF
+
+[VBoxWDDM_Install]
+
+[VBoxWDDM_Install.Services]
+AddService=VBoxWddm,0x00000002,VBoxWDDM_Service_Inst
+
+[VBoxWDDM_Service_Inst]
+ServiceType=1
+StartType=3
+ErrorControl=0
+ServiceBinary=%12%\VBoxWddm.sys
+
+[Strings]
+Vendor="VirtualBox Test"
+Adapter="Test WDDM adapter"

@@ -27,6 +27,7 @@
 
 /* Qt includes: */
 #include <QComboBox>
+#include <QFile>
 #include <QGridLayout>
 #include <QLabel>
 #include <QListWidget>

@@ -29,6 +29,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
+#include <QFile>
 #include <QtGlobal>
 #include <QtHelp/QHelpContentWidget>
 #include <QtHelp/QHelpEngine>

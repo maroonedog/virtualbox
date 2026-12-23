@@ -33,6 +33,7 @@ InitializeAndNormalizeViewDescriptor(
   }
 
   Descriptor.usage = WMTTextureUsageShaderRead;
+  Descriptor.opaque_alpha = IsOpaqueX8Format(ViewDesc.Format);
   FixDepthStencilFormat(pTexture, metal_format);
   WMTTextureType TextureType = pTexture->textureType();
   switch (ViewDesc.ViewDimension) {
@@ -159,12 +160,16 @@ InitializeAndNormalizeViewDescriptor(
     break;
   }
   case D3D_SRV_DIMENSION_TEXTURECUBEARRAY: {
-    D3D11_ASSERT((ViewDesc.TextureCubeArray.First2DArrayFace % 6) == 0);
-    D3D11_ASSERT((ArraySize % 6) == 0);
+    const auto firstFace = ViewDesc.TextureCubeArray.First2DArrayFace;
+    if (firstFace >= ArraySize || firstFace % 6 || ArraySize % 6)
+      return E_INVALIDARG;
+    const auto availableCubes = (ArraySize - firstFace) / 6;
     if (~ViewDesc.TextureCubeArray.MipLevels == 0)
       ViewDesc.TextureCubeArray.MipLevels = MiplevelCount - ViewDesc.TextureCubeArray.MostDetailedMip;
     if (~ViewDesc.TextureCubeArray.NumCubes == 0)
-      ViewDesc.TextureCubeArray.NumCubes = (ArraySize - ViewDesc.TextureCubeArray.First2DArrayFace) / 6;
+      ViewDesc.TextureCubeArray.NumCubes = availableCubes;
+    if (!ViewDesc.TextureCubeArray.NumCubes || ViewDesc.TextureCubeArray.NumCubes > availableCubes)
+      return E_INVALIDARG;
     if (TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray) {
       Descriptor.type = WMTTextureTypeCubeArray;
       Descriptor.format = metal_format.PixelFormat;

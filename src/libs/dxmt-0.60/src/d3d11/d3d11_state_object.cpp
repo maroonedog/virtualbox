@@ -1,4 +1,6 @@
 
+#include <iterator>
+#include "airconv_public.h"
 #include "Metal.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_state_object.hpp"
@@ -185,10 +187,21 @@ public:
   friend class MTLD3D11DeviceContext;
   MTLD3D11SamplerState(MTLD3D11Device *device, const WMTSamplerInfo &info,
                        WMT::Reference<WMT::SamplerState> &&samplerState,
-                       const D3D11_SAMPLER_DESC &desc, float lod_bias)
+                       const D3D11_SAMPLER_DESC &desc, float lod_bias,
+                       WMT::Reference<WMT::SamplerState> &&white, uint64_t white_id)
       : ManagedDeviceChild<IMTLD3D11SamplerState>(device), desc_(desc),
         metal_sampler_state_(std::move(samplerState)), d3d10_(this), info(info),
-        lod_bias(lod_bias) {}
+        lod_bias(lod_bias), white_(std::move(white)), white_id_(white_id) {
+    if (!white_)
+      return;
+    border_flags_ = SM50_BORDER_COLOR;
+    if (desc.AddressU == D3D11_TEXTURE_ADDRESS_BORDER)
+      border_flags_ |= SM50_BORDER_U;
+    if (desc.AddressV == D3D11_TEXTURE_ADDRESS_BORDER)
+      border_flags_ |= SM50_BORDER_V;
+    if (!D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter) && info.min_filter == info.mag_filter)
+      border_flags_ |= info.min_filter == WMTSamplerMinMagFilterNearest ? SM50_BORDER_POINT : SM50_BORDER_LINEAR;
+  }
   ~MTLD3D11SamplerState() {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -229,6 +242,10 @@ public:
   virtual uint64_t GetArgumentHandle() { return info.gpu_resource_id; }
 
   virtual float GetLODBias() { return lod_bias; }
+  WMT::SamplerState GetWhiteSampler() override { return white_; }
+  uint64_t GetWhiteHandle() override { return white_id_; }
+  const float *GetBorderColor() override { return desc_.BorderColor; }
+  uint64_t GetBorderFlags() override { return border_flags_; }
 
 private:
   const D3D11_SAMPLER_DESC desc_;
@@ -236,6 +253,9 @@ private:
   MTLD3D10SamplerState d3d10_;
   WMTSamplerInfo info;
   float lod_bias;
+  WMT::Reference<WMT::SamplerState> white_;
+  uint64_t white_id_;
+  uint64_t border_flags_ = 0;
 };
 
 // BlendState
@@ -246,7 +266,8 @@ public:
   friend class MTLD3D11DeviceContext;
   MTLD3D11BlendState(MTLD3D11Device *device, const D3D11_BLEND_DESC1 &desc)
       : ManagedDeviceChild<IMTLD3D11BlendState>(device), desc_(desc), d3d10_(this) {
-    dual_source_blending_ =
+    std::hash<D3D11_BLEND_DESC1>::hashTargets(desc_, pipeline_hashes_);
+    dual_source_blending_ = desc_.RenderTarget[0].BlendEnable &&
         (desc_.RenderTarget[0].SrcBlend >= D3D11_BLEND_SRC1_COLOR ||
          desc_.RenderTarget[0].SrcBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
          desc_.RenderTarget[0].DestBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
@@ -294,8 +315,8 @@ public:
       pDesc->RenderTarget[i].BlendOp = renderTarget.BlendOp;
       pDesc->RenderTarget[i].BlendOpAlpha = renderTarget.BlendOpAlpha;
       pDesc->RenderTarget[i].SrcBlend = renderTarget.SrcBlend;
-      pDesc->RenderTarget[i].DestBlend = renderTarget.SrcBlendAlpha;
-      pDesc->RenderTarget[i].SrcBlendAlpha = renderTarget.DestBlend;
+      pDesc->RenderTarget[i].DestBlend = renderTarget.DestBlend;
+      pDesc->RenderTarget[i].SrcBlendAlpha = renderTarget.SrcBlendAlpha;
       pDesc->RenderTarget[i].DestBlendAlpha = renderTarget.DestBlendAlpha;
     }
   }
@@ -305,6 +326,10 @@ public:
   }
 
   bool IsDualSourceBlending() { return dual_source_blending_; }
+
+  size_t PipelineHash(uint32_t num_rt) const override {
+    return pipeline_hashes_[desc_.IndependentBlendEnable ? num_rt : 1];
+  }
 
   void SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo *info, uint32_t num_rt) {
     for (unsigned rt = 0; rt < num_rt; rt++) {
@@ -336,7 +361,6 @@ public:
     if (!desc_.IndependentBlendEnable && desc_.RenderTarget[0].LogicOpEnable) {
 #ifdef DXMT_NO_PRIVATE_API
       ERR("OutputMerger LogicOp is not supported");
-      continue;
 #else
       info->logic_operation_enabled = true;
       info->logic_operation = kLogicOpMap[desc_.RenderTarget[0].LogicOp];
@@ -347,6 +371,7 @@ public:
 
 private:
   const D3D11_BLEND_DESC1 desc_;
+  size_t pipeline_hashes_[9]{};
   bool dual_source_blending_;
   MTLD3D10BlendState d3d10_;
 };
@@ -552,19 +577,29 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   std::lock_guard<dxmt::mutex> lock(mutex_cache);
   InitReturnPtr(ppDepthStencilState);
 
-  // TODO: validation
   if (!pDesc)
+    return E_INVALIDARG;
+
+  auto validFace = [](const D3D11_DEPTH_STENCILOP_DESC &face) {
+    auto validOp = [](unsigned op) { return op && op < std::size(kStencilOperationMap); };
+    return validOp(face.StencilFailOp) && validOp(face.StencilDepthFailOp) && validOp(face.StencilPassOp) &&
+           face.StencilFunc > 0 && unsigned(face.StencilFunc) < std::size(kCompareFunctionMap);
+  };
+  if (pDesc->DepthEnable && (!pDesc->DepthFunc || unsigned(pDesc->DepthFunc) >= std::size(kCompareFunctionMap)))
+    return E_INVALIDARG;
+  if (pDesc->StencilEnable && (!validFace(pDesc->FrontFace) || !validFace(pDesc->BackFace)))
     return E_INVALIDARG;
 
   if (!ppDepthStencilState)
     return S_FALSE;
 
-  if (cache.contains(*pDesc)) {
-    cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
+  auto [it, inserted] = cache.try_emplace(*pDesc);
+  if (!inserted) {
+    it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
     return S_OK;
   }
 
-  WMTDepthStencilInfo info;
+  WMTDepthStencilInfo info{};
   info.depth_compare_function = WMTCompareFunctionAlways;
   info.depth_write_enabled = false;
   info.front_stencil.enabled = false;
@@ -604,41 +639,51 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   }
 
   auto state_default = device->GetMTLDevice().newDepthStencilState(info);
+  if (!state_default) {
+    cache.erase(it);
+    return E_FAIL;
+  }
 
   if (pDesc->StencilEnable) {
     info.front_stencil.enabled = false;
     info.back_stencil.enabled = false;
     auto stencil_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
+    if (!stencil_effective_disabled) {
+      cache.erase(it);
+      return E_FAIL;
+    }
     if (pDesc->DepthEnable) {
       info.depth_compare_function = WMTCompareFunctionAlways;
       info.depth_write_enabled = false;
       auto depthstencil_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
-      cache.emplace(*pDesc,
-                    std::make_unique<MTLD3D11DepthStencilState>(
-                        device, state_default, stencil_effective_disabled,
-                        depthstencil_effective_disabled, *pDesc));
+      if (!depthstencil_effective_disabled) {
+        cache.erase(it);
+        return E_FAIL;
+      }
+      it->second = std::make_unique<MTLD3D11DepthStencilState>(
+          device, state_default, stencil_effective_disabled, depthstencil_effective_disabled, *pDesc);
     } else {
       // stencil_effective_disabled has no depth either...
-      cache.emplace(*pDesc,
-                    std::make_unique<MTLD3D11DepthStencilState>(
-                        device, state_default, stencil_effective_disabled,
-                        stencil_effective_disabled, *pDesc));
+      it->second = std::make_unique<MTLD3D11DepthStencilState>(
+          device, state_default, stencil_effective_disabled, stencil_effective_disabled, *pDesc);
     }
   } else {
     if (pDesc->DepthEnable) {
       info.depth_compare_function = WMTCompareFunctionAlways;
       info.depth_write_enabled = false;
       auto depth_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
-      cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
-                                device, state_default, state_default,
-                                depth_effective_disabled, *pDesc));
+      if (!depth_effective_disabled) {
+        cache.erase(it);
+        return E_FAIL;
+      }
+      it->second = std::make_unique<MTLD3D11DepthStencilState>(
+          device, state_default, state_default, depth_effective_disabled, *pDesc);
     } else {
-      cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
-                                device, state_default, state_default,
-                                state_default, *pDesc));
+      it->second = std::make_unique<MTLD3D11DepthStencilState>(
+          device, state_default, state_default, state_default, *pDesc);
     }
   }
-  cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
+  it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
   return S_OK;
 }
 
@@ -656,14 +701,10 @@ HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
   if (!ppRasterizerState)
     return S_FALSE;
 
-  if (cache.contains(*pRasterizerDesc)) {
-    cache.at(*pRasterizerDesc)->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
-    return S_OK;
-  }
-
-  cache.emplace(*pRasterizerDesc, std::make_unique<MTLD3D11RasterizerState>(
-                                      device, pRasterizerDesc));
-  cache.at(*pRasterizerDesc)->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
+  auto [it, inserted] = cache.try_emplace(*pRasterizerDesc);
+  if (inserted)
+    it->second = std::make_unique<MTLD3D11RasterizerState>(device, pRasterizerDesc);
+  it->second->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
 
   return S_OK;
 }
@@ -682,17 +723,25 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
 
   D3D11_SAMPLER_DESC desc = *pSamplerDesc;
 
-  // FIXME: validation
+  auto validAddress = [](unsigned mode) { return mode && mode <= std::size(kAddressModeMap); };
+  if (!validAddress(desc.AddressU) || !validAddress(desc.AddressV) || !validAddress(desc.AddressW))
+    return E_INVALIDARG;
+  if (D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter) &&
+      (!desc.ComparisonFunc || unsigned(desc.ComparisonFunc) >= std::size(kCompareFunctionMap)))
+    return E_INVALIDARG;
+  if (D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter) && (!desc.MaxAnisotropy || desc.MaxAnisotropy > 16))
+    return E_INVALIDARG;
 
   if (!ppSamplerState)
     return S_FALSE;
 
-  if (cache.contains(*pSamplerDesc)) {
-    cache.at(*pSamplerDesc)->QueryInterface(IID_PPV_ARGS(ppSamplerState));
+  auto [it, inserted] = cache.try_emplace(*pSamplerDesc);
+  if (!inserted) {
+    it->second->QueryInterface(IID_PPV_ARGS(ppSamplerState));
     return S_OK;
   }
 
-  WMTSamplerInfo info;
+  WMTSamplerInfo info{};
 
   info.lod_average = false;
   info.mip_filter = WMTSamplerMipFilterNotMipmapped;
@@ -726,39 +775,35 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
 
   // address modes
   // U-S  V-T W-R
-  if (desc.AddressU > 0 && desc.AddressU < 6) {
-    info.s_address_mode = kAddressModeMap[desc.AddressU - 1];
-  }
-  if (desc.AddressV > 0 && desc.AddressV < 6) {
-    info.t_address_mode = kAddressModeMap[desc.AddressV - 1];
-  }
-  if (desc.AddressW > 0 && desc.AddressW < 6) {
-    info.r_address_mode = kAddressModeMap[desc.AddressW - 1];
-  }
+  info.s_address_mode = kAddressModeMap[desc.AddressU - 1];
+  info.t_address_mode = kAddressModeMap[desc.AddressV - 1];
+  info.r_address_mode = kAddressModeMap[desc.AddressW - 1];
 
   info.compare_function = WMTCompareFunctionNever;
-  if (D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter)) {
-    if (desc.ComparisonFunc < 1 || desc.ComparisonFunc > 8) {
-      WARN("CreateSamplerState: invalid ComparisonFunc");
-    } else {
-      info.compare_function = kCompareFunctionMap[desc.ComparisonFunc];
-    }
-  }
+  if (D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter))
+    info.compare_function = kCompareFunctionMap[desc.ComparisonFunc];
 
-  // border color
+  // A pair of identical filters with black and white borders lets AIR
+  // recover the border contribution without approximating derivatives or LOD.
+  bool needs_white = false;
   info.border_color = WMTSamplerBorderColorOpaqueWhite;
   if ((desc.AddressU == D3D11_TEXTURE_ADDRESS_BORDER ||
        desc.AddressV == D3D11_TEXTURE_ADDRESS_BORDER ||
        desc.AddressW == D3D11_TEXTURE_ADDRESS_BORDER)) {
-    if (desc.BorderColor[0] == 0.0f && desc.BorderColor[1] == 0.0f &&
-        desc.BorderColor[2] == 0.0f && desc.BorderColor[3] == 0.0f) {
+    if (desc.BorderColor[3] == 0.0f) {
       info.border_color = WMTSamplerBorderColorTransparentBlack;
+      needs_white = !D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter) &&
+                    (desc.BorderColor[0] != 0 || desc.BorderColor[1] != 0 || desc.BorderColor[2] != 0);
     } else if (desc.BorderColor[0] == 0.0f && desc.BorderColor[1] == 0.0f &&
                desc.BorderColor[2] == 0.0f && desc.BorderColor[3] == 1.0f) {
       info.border_color = WMTSamplerBorderColorOpaqueBlack;
     } else if (desc.BorderColor[0] == 1.0f && desc.BorderColor[1] == 1.0f &&
                desc.BorderColor[2] == 1.0f && desc.BorderColor[3] == 1.0f) {
       info.border_color = WMTSamplerBorderColorOpaqueWhite;
+    } else if (!D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter)) {
+      // Reconstruct arbitrary RGBA using the existing uniform border path.
+      info.border_color = WMTSamplerBorderColorTransparentBlack;
+      needs_white = true;
     } else {
       WARN("CreateSamplerState: Unsupported border color (",
            desc.BorderColor[0], ", ", desc.BorderColor[1], ", ",
@@ -770,11 +815,26 @@ StateObjectCache<D3D11_SAMPLER_DESC, IMTLD3D11SamplerState>::CreateStateObject(
   info.normalized_coords = true;
 
   auto mtl_sampler = device->GetMTLDevice().newSamplerState(info);
+  if (!mtl_sampler) {
+    cache.erase(it);
+    return E_FAIL;
+  }
 
-  cache.emplace(*pSamplerDesc, std::make_unique<MTLD3D11SamplerState>(
-                                   device, info, std::move(mtl_sampler), desc,
-                                   desc.MipLODBias));
-  cache.at(*pSamplerDesc)->QueryInterface(IID_PPV_ARGS(ppSamplerState));
+  WMT::Reference<WMT::SamplerState> white;
+  uint64_t white_id = 0;
+  if (needs_white) {
+    auto white_info = info;
+    white_info.border_color = WMTSamplerBorderColorOpaqueWhite;
+    white = device->GetMTLDevice().newSamplerState(white_info);
+    if (!white) {
+      cache.erase(it);
+      return E_FAIL;
+    }
+    white_id = white_info.gpu_resource_id;
+  }
+  it->second = std::make_unique<MTLD3D11SamplerState>(
+      device, info, std::move(mtl_sampler), desc, desc.MipLODBias, std::move(white), white_id);
+  it->second->QueryInterface(IID_PPV_ARGS(ppSamplerState));
 
   return S_OK;
 };
@@ -790,12 +850,24 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
   if (!pBlendStateDesc)
     return E_INVALIDARG;
 
+  auto validFactor = [](unsigned factor) {
+    return (factor >= D3D11_BLEND_ZERO && factor <= D3D11_BLEND_SRC_ALPHA_SAT) ||
+           (factor >= D3D11_BLEND_BLEND_FACTOR && factor < std::size(kBlendFactorMap));
+  };
+  static_assert(std::size(kBlendFactorMap) == std::size(kBlendAlphaFactorMap));
+  auto validOp = [](unsigned op) { return op && op < std::size(kBlendOpMap); };
   unsigned num_blend_target = pBlendStateDesc->IndependentBlendEnable ? 8 : 1;
   for (unsigned i = 0; i < num_blend_target; i++) {
     auto &blend_target = pBlendStateDesc->RenderTarget[i];
-    if (blend_target.BlendEnable && blend_target.LogicOpEnable) {
+    if (blend_target.RenderTargetWriteMask >= std::size(kColorWriteMaskMap))
       return E_INVALIDARG;
-    }
+    if (blend_target.LogicOpEnable && (blend_target.BlendEnable || unsigned(blend_target.LogicOp) >= std::size(kLogicOpMap)))
+      return E_INVALIDARG;
+    if (blend_target.BlendEnable &&
+        (!validOp(blend_target.BlendOp) || !validOp(blend_target.BlendOpAlpha) ||
+         !validFactor(blend_target.SrcBlend) || !validFactor(blend_target.DestBlend) ||
+         !validFactor(blend_target.SrcBlendAlpha) || !validFactor(blend_target.DestBlendAlpha)))
+      return E_INVALIDARG;
   }
 
   if (!ppBlendState)
@@ -807,14 +879,10 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
   desc_normalized.IndependentBlendEnable =
       bool(desc_normalized.IndependentBlendEnable);
 
-  if (cache.contains(desc_normalized)) {
-    cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
-    return S_OK;
-  }
-
-  cache.emplace(desc_normalized,
-                std::make_unique<MTLD3D11BlendState>(device, desc_normalized));
-  cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
+  auto [it, inserted] = cache.try_emplace(desc_normalized);
+  if (inserted)
+    it->second = std::make_unique<MTLD3D11BlendState>(device, desc_normalized);
+  it->second->QueryInterface(IID_PPV_ARGS(ppBlendState));
 
   return S_OK;
 }

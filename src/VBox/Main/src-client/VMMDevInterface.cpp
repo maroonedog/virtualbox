@@ -35,6 +35,7 @@
 #include "MouseImpl.h"
 
 #include <VBox/vmm/pdmdrv.h>
+#include <VBox/vmm/vmmr3vtable.h>
 #include <VBox/VMMDev.h>
 #include <VBox/shflsvc.h>
 #include <iprt/asm.h>
@@ -608,6 +609,24 @@ static DECLCALLBACK(int) vmmdevGetHostGraphicsCapability(PPDMIVMMDEVCONNECTOR pI
         {
             BOOL f3DEnabled = FALSE;
             pGraphicsAdapter->IsFeatureEnabled(GraphicsFeature_Acceleration3D, &f3DEnabled);
+            /* ARM Windows selects the full WDDM driver before it can read
+             * SVGA registers. A configured but failed backend is display-only. */
+            if (f3DEnabled)
+            {
+                f3DEnabled = FALSE;
+                Console::SafeVMPtrQuiet ptrVM(pConsole);
+                PPDMIBASE pBase = NULL;
+                if (   ptrVM.isOk()
+                    && RT_SUCCESS(ptrVM.vtable()->pfnPDMR3QueryDeviceLun(ptrVM.rawUVM(), "vga", 0, 0, &pBase))
+                    && pBase)
+                {
+                    PPDMIDISPLAY3DSTATUS pStatus = PDMIBASE_QUERY_INTERFACE(pBase, PDMIDISPLAY3DSTATUS);
+                    if (pStatus && pStatus->pfnIsEnabled(pBase))
+                        f3DEnabled = TRUE;
+                }
+                if (!f3DEnabled)
+                    LogRelMax(4, ("VMMDev: VGA acceleration unavailable, reporting display-only mode\n"));
+            }
             *pCapValue = (uint32_t)f3DEnabled;
         } break;
         case VBOX_GRAPHICS_DEVCAP_NUM_DISPLAYS:

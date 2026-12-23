@@ -357,7 +357,9 @@ struct DXMTGSDispatchMarshal {
 
     device DXMTDispatchArguments& output = task.dispatch_arguments_out;
 
-    output.x = (task.draw_arguments.x - 1) / task.vertex_count_per_warp + 1;
+    // A GPU-generated draw can be empty. Avoid wrapping zero to UINT_MAX.
+    uint count = task.draw_arguments.x;
+    output.x = count ? (count - 1) / task.vertex_count_per_warp + 1 : 0;
     output.y = task.draw_arguments.y;
     output.z = 1;
 

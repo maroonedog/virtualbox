@@ -382,7 +382,7 @@
 /** Interrupt Routing Registers for extended SPI range, start offset - RW. */
 #define GIC_DIST_REG_IROUTERnE_OFF_START                0x8000
 /** Interrupt Routing Registers for extended SPI range, last offset - RW. */
-#define GIC_DIST_REG_IROUTERnE_OFF_LAST                 0x9ffc
+#define GIC_DIST_REG_IROUTERnE_OFF_LAST                 0x9ff8
 /** Interrupt Routing Registers for extended SPI range, range in bytes. */
 #define GIC_DIST_REG_IROUTERnE_RANGE_SIZE               (GIC_DIST_REG_IROUTERnE_OFF_LAST + sizeof(uint64_t) - GIC_DIST_REG_IROUTERnE_OFF_START)
 

@@ -50,6 +50,7 @@
 #include <VBox/gic.h>
 #include "dtrace/VBoxVMM.h"
 
+#include <iprt/time.h>
 #include <iprt/armv8.h>
 #include <iprt/asm.h>
 #include <iprt/asm-arm.h>
@@ -938,6 +939,15 @@ static void nemR3DarwinLogState(PVMCC pVM, PVMCPUCC pVCpu)
 #endif /* LOG_ENABLED */
 
 
+/** s_aCpumRegs has X0..X30 followed by PC, FPCR and FPSR. Skip the
+ * entire GPR prefix on selective exits that only need the trailing entries. */
+static uint32_t nemDarwinFirstReg(uint64_t fWanted)
+{
+    AssertCompile(RT_ELEMENTS(s_aCpumRegs) == 31 + 3);
+    return fWanted & CPUMCTX_EXTRN_GPRS_MASK ? 0 : 31;
+}
+
+
 static int nemR3DarwinCopyStateFromHv(PVMCC pVM, PVMCPUCC pVCpu, uint64_t fWhat)
 {
     RT_NOREF(pVM);
@@ -953,7 +963,7 @@ static int nemR3DarwinCopyStateFromHv(PVMCC pVM, PVMCPUCC pVCpu, uint64_t fWhat)
     if (   hrc == HV_SUCCESS
         && (fWhat & (CPUMCTX_EXTRN_GPRS_MASK | CPUMCTX_EXTRN_PC | CPUMCTX_EXTRN_FPCR | CPUMCTX_EXTRN_FPSR)))
     {
-        for (uint32_t i = 0; i < RT_ELEMENTS(s_aCpumRegs); i++)
+        for (uint32_t i = nemDarwinFirstReg(fWhat); i < RT_ELEMENTS(s_aCpumRegs); i++)
         {
             if (s_aCpumRegs[i].fCpumExtrn & fWhat)
             {
@@ -1076,7 +1086,9 @@ static int nemR3DarwinCopyStateFromHv(PVMCC pVM, PVMCPUCC pVCpu, uint64_t fWhat)
         AssertMsgReturn(rc == VINF_SUCCESS, ("rc=%Rrc\n", rc), RT_FAILURE_NP(rc) ? rc : VERR_NEM_IPE_1);
     }
 
-    /* Almost done, just update extern flags. */
+    /* Do not claim partially imported registers are authoritative on error. */
+    if (hrc != HV_SUCCESS)
+        return nemR3DarwinHvSts2Rc(hrc);
     pVCpu->cpum.GstCtx.fExtrn &= ~fWhat;
     if (!(pVCpu->cpum.GstCtx.fExtrn & CPUMCTX_EXTRN_ALL))
         pVCpu->cpum.GstCtx.fExtrn = 0;
@@ -1103,9 +1115,9 @@ static int nemR3DarwinExportGuestState(PVMCC pVM, PVMCPUCC pVCpu)
     if (   (fExtrn & (CPUMCTX_EXTRN_GPRS_MASK | CPUMCTX_EXTRN_PC | CPUMCTX_EXTRN_FPCR | CPUMCTX_EXTRN_FPSR))
         !=           (CPUMCTX_EXTRN_GPRS_MASK | CPUMCTX_EXTRN_PC | CPUMCTX_EXTRN_FPCR | CPUMCTX_EXTRN_FPSR))
     {
-        for (uint32_t i = 0; i < RT_ELEMENTS(s_aCpumRegs); i++)
+        for (uint32_t i = nemDarwinFirstReg(~fExtrn); i < RT_ELEMENTS(s_aCpumRegs); i++)
         {
-            if (!(s_aCpumRegs[i].fCpumExtrn & pVCpu->cpum.GstCtx.fExtrn))
+            if (!(s_aCpumRegs[i].fCpumExtrn & fExtrn))
             {
                 uint64_t *pu64 = (uint64_t *)((uint8_t *)&pVCpu->cpum.GstCtx + s_aCpumRegs[i].offCpumCtx);
                 hrc |= hv_vcpu_set_reg(pVCpu->nem.s.hVCpu, s_aCpumRegs[i].enmHvReg, *pu64);
@@ -1199,7 +1211,8 @@ static int nemR3DarwinExportGuestState(PVMCC pVM, PVMCPUCC pVCpu)
         && !(fExtrn & CPUMCTX_EXTRN_PSTATE))
         hrc = hv_vcpu_set_reg(pVCpu->nem.s.hVCpu, HV_REG_CPSR, pVCpu->cpum.GstCtx.fPState);
 
-    pVCpu->cpum.GstCtx.fExtrn |= CPUMCTX_EXTRN_ALL | CPUMCTX_EXTRN_KEEPER_NEM;
+    if (hrc == HV_SUCCESS)
+        pVCpu->cpum.GstCtx.fExtrn |= CPUMCTX_EXTRN_ALL | CPUMCTX_EXTRN_KEEPER_NEM;
     return nemR3DarwinHvSts2Rc(hrc);
 }
 
@@ -1347,6 +1360,10 @@ static int nemR3DarwinStatisticsRegister(PVM pVM, VMCPUID idCpu, PNEMCPU pNemCpu
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpDataAbortDirty,"/NEM/CPU%u/Exit/Excp/DataAbort/Dirty", "For dirty region tracking rather than MMIO.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpDataAbortToIem,"/NEM/CPU%u/Exit/Excp/DataAbort/ToIem", "Handled by IEM rather than via ISS info.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpSysInsn,       "/NEM/CPU%u/Exit/Excp/SysInsn",    "Exception - system register read/write.");
+    NEM_REG_COUNTER(&pNemCpu->StatInterruptWritesSkipped, "/NEM/CPU%u/InterruptWritesSkipped", "Redundant IRQ/FIQ clears avoided.");
+    NEM_REG_COUNTER(&pNemCpu->StatBreakOnFFPre,          "/NEM/CPU%u/TimerBeforeEntry",   "Guest entries avoided for pending timers or forced actions.");
+    NEM_REG_COUNTER(&pNemCpu->StatExitIccPartial,         "/NEM/CPU%u/Exit/IccPartial",      "ICC exits using selective register sync.");
+    NEM_REG_COUNTER(&pNemCpu->StatExitIccGprSkipped,      "/NEM/CPU%u/Exit/IccGprSkipped",   "General registers omitted from ICC imports.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpHvcSmcInsn,    "/NEM/CPU%u/Exit/Excp/HvcSmcInsn", "Exception - HVC/SMC instruction encountered.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpWfxInsn,       "/NEM/CPU%u/Exit/Excp/WFxInsn",    "Exception - WFx instruction encountered.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpBrkInsn,       "/NEM/CPU%u/Exit/Excp/BrkInsn",    "Exception - BRK instruction encountered.");
@@ -1758,6 +1775,9 @@ DECLHIDDEN(int) nemR3NativeInitAfterCPUM(PVM pVM)
             return VMSetError(pVM, VERR_NEM_VM_CREATE_FAILED, RT_SRC_POS, "Creating the GIC failed: %Rrc", rc);
     }
 
+    pVM->nem.s.fSoftwareGic = CFGMR3GetChild(CFGMR3GetRoot(pVM), "Devices/gic/0") != NULL
+                              && !CFGMR3GetChild(CFGMR3GetRoot(pVM), "Devices/gic-nem/0");
+
     /*
      * Setup the EMTs.
      */
@@ -1892,7 +1912,7 @@ DECLINLINE(void) nemR3DarwinSetGReg(PVMCPU pVCpu, uint8_t uReg, bool f64BitReg, 
             pVCpu->cpum.GstCtx.fExtrn &= ~CPUMCTX_EXTRN_X3;
             break;
         default:
-            AssertRelease(!(pVCpu->cpum.GstCtx.fExtrn & CPUMCTX_EXTRN_X4_X28));
+            AssertRelease(!(pVCpu->cpum.GstCtx.fExtrn & s_aCpumRegs[uReg].fCpumExtrn));
             /** @todo We need to import all missing registers in order to clear this flag (or just set it in HV from here). */
     }
 }
@@ -1914,7 +1934,7 @@ DECLINLINE(uint64_t) nemR3DarwinGetGReg(PVMCPU pVCpu, uint8_t uReg)
         return 0;
 
     /** @todo Import the register if extern. */
-    AssertRelease(!(pVCpu->cpum.GstCtx.fExtrn & CPUMCTX_EXTRN_GPRS_MASK));
+    AssertRelease(!(pVCpu->cpum.GstCtx.fExtrn & s_aCpumRegs[uReg].fCpumExtrn));
 
     return pVCpu->cpum.GstCtx.aGRegs[uReg].x;
 }
@@ -2157,6 +2177,22 @@ static VBOXSTRICTRC nemR3DarwinHandleExitExceptionDataAbort(PVM pVM, PVMCPU pVCp
 }
 
 
+/** A PMR read has no acknowledge side effect. Overwrite just Rt in HV
+ * when HV owns it, including when Rt belongs to the X4-X28 group. Never
+ * split the group's ownership or retry an IAR read after acknowledging. */
+static int nemDarwinStoreMrsResult(PVMCPU pVCpu, uint16_t idSysReg, uint8_t uReg, uint64_t uValue)
+{
+    if (uReg == ARMV8_A64_REG_XZR)
+        return VINF_SUCCESS;
+    if (   idSysReg == ARMV8_AARCH64_SYSREG_ICC_PMR_EL1
+        && (pVCpu->cpum.GstCtx.fExtrn & s_aCpumRegs[uReg].fCpumExtrn))
+        return nemR3DarwinHvSts2Rc(hv_vcpu_set_reg(pVCpu->nem.s.hVCpu, s_aCpumRegs[uReg].enmHvReg, uValue));
+
+    nemR3DarwinSetGReg(pVCpu, uReg, true /*f64BitReg*/, false /*fSignExtend*/, uValue);
+    return VINF_SUCCESS;
+}
+
+
 /**
  * Works on the trapped MRS, MSR and system instruction exception.
  *
@@ -2185,10 +2221,10 @@ nemR3DarwinHandleExitExceptionTrappedSysInsn(PVM pVM, PVMCPU pVCpu, uint32_t uIs
 
     STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatExitExcpSysInsn);
 
-    EMHistoryAddExit(pVCpu,
-                     fRead
-                     ? EMEXIT_MAKE_FT_EX(EMEXIT_F_KIND_EM, EMEXITTYPE_A64_MRS, idSysReg)
-                     : EMEXIT_MAKE_FT_EX(EMEXIT_F_KIND_EM, EMEXITTYPE_A64_MSR, idSysReg),
+    /* This handler always emulates the instruction itself. Keep the ring
+     * entry but avoid probing and aging an unused optimization record. */
+    EMHistoryAddExit(pVCpu, EMEXIT_F_HISTORY_ONLY
+                          | EMEXIT_MAKE_FT_EX(EMEXIT_F_KIND_EM, fRead ? EMEXITTYPE_A64_MRS : EMEXITTYPE_A64_MSR, idSysReg),
                      pVCpu->cpum.GstCtx.Pc.u64, uTscExit);
 
     VBOXSTRICTRC rcStrict;
@@ -2200,11 +2236,20 @@ nemR3DarwinHandleExitExceptionTrappedSysInsn(PVM pVM, PVMCPU pVCpu, uint32_t uIs
               pVCpu->idCpu, pVCpu->cpum.GstCtx.Pc.u64, uOp0, uOp1, uCRn, uCRm, uOp2, u64Val,
               VBOXSTRICTRC_VAL(rcStrict) ));
         if (rcStrict == VINF_SUCCESS)
-            nemR3DarwinSetGReg(pVCpu, uReg, true /*f64BitReg*/, false /*fSignExtend*/, u64Val);
+            rcStrict = nemDarwinStoreMrsResult(pVCpu, idSysReg, uReg, u64Val);
     }
     else
     {
-        u64Val = nemR3DarwinGetGReg(pVCpu, uReg);
+        /* A selective MSR exit leaves its read-only source in HV. Read
+         * just Rt, without importing and re-exporting the X4-X28 group. */
+        if (uReg != ARMV8_A64_REG_XZR && (pVCpu->cpum.GstCtx.fExtrn & s_aCpumRegs[uReg].fCpumExtrn))
+        {
+            hv_return_t const hrc = hv_vcpu_get_reg(pVCpu->nem.s.hVCpu, s_aCpumRegs[uReg].enmHvReg, &u64Val);
+            if (hrc != HV_SUCCESS)
+                return nemR3DarwinHvSts2Rc(hrc);
+        }
+        else
+            u64Val = nemR3DarwinGetGReg(pVCpu, uReg);
         rcStrict = CPUMSetGuestSysReg(pVCpu, idSysReg, u64Val);
         Log4(("SysInsnExit/%u: %08RX64: WRITE %u:%u:%u:%u:%u %#RX64 -> rcStrict=%Rrc\n",
               pVCpu->idCpu, pVCpu->cpum.GstCtx.Pc.u64, uOp0, uOp1, uCRn, uCRm, uOp2, u64Val,
@@ -2413,11 +2458,21 @@ nemR3DarwinHandleExitExceptionTrappedHvcInsn(PVM pVM, PVMCPU pVCpu, uint32_t uIs
  * @param   pVM             The cross context VM structure.
  * @param   pVCpu           The cross context virtual CPU structure of the
  *                          calling EMT.
+ * @param   uIss            Trapped WFx syndrome, including TI[1:0].
  * @param   fInsn32Bit      Instruction size, set if 32-bit, clear if 16-bit.
  */
-static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(PVM pVM, PVMCPU pVCpu, bool fInsn32Bit)
+static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(PVM pVM, PVMCPU pVCpu, uint32_t uIss, bool fInsn32Bit)
 {
     STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatExitExcpWfxInsn);
+
+    /* Only plain WFI can wait solely for an interrupt. SEV need not
+     * cause a host exit, and WFxT has a separate register deadline.
+     * Complete those hints immediately rather than sleeping past it. */
+    if (uIss & 3)
+    {
+        pVCpu->cpum.GstCtx.Pc.u64 += fInsn32Bit ? sizeof(uint32_t) : sizeof(uint16_t);
+        return VINF_SUCCESS;
+    }
 
     /* No need to halt if there is an interrupt pending already. */
     if (VMCPU_FF_IS_ANY_SET(pVCpu, (VMCPU_FF_INTERRUPT_IRQ | VMCPU_FF_INTERRUPT_FIQ)))
@@ -2431,6 +2486,7 @@ static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(PVM pVM, PVMCPU pVC
     if (   (pVCpu->cpum.GstCtx.CntvCtlEl0 & ARMV8_CNTV_CTL_EL0_AARCH64_ENABLE)
         && !(pVCpu->cpum.GstCtx.CntvCtlEl0 & ARMV8_CNTV_CTL_EL0_AARCH64_IMASK))
     {
+        uint64_t const nsSample = RTTimeNanoTS();
         uint64_t cTicksVTimer = mach_absolute_time() - pVM->nem.s.u64VTimerOff;
 
         /* Check whether it expired and start executing guest code. */
@@ -2446,6 +2502,7 @@ static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(PVM pVM, PVMCPU pVC
         uint64_t cNanoSecsVTimerToExpire = ASMMultU64ByU32DivByU32(cTicksVTimerToExpire, RT_NS_1SEC, (uint32_t)pVM->nem.s.u64CntFrqHz);
         LogFlowFunc(("Set vTimer activation to cNanoSecsVTimerToExpire=%#RX64 (CntvCValEl0=%#RX64, u64VTimerOff=%#RX64 cTicksVTimer=%#RX64 u64CntFrqHz=%#RX64)\n",
                      cNanoSecsVTimerToExpire, pVCpu->cpum.GstCtx.CntvCValEl0, pVM->nem.s.u64VTimerOff, cTicksVTimer, pVM->nem.s.u64CntFrqHz));
+        pVCpu->nsVTimerSample = nsSample;
         TMCpuSetVTimerNextActivation(pVCpu, cNanoSecsVTimerToExpire);
     }
     else
@@ -2487,7 +2544,7 @@ static VBOXSTRICTRC nemR3DarwinHandleExitException(PVM pVM, PVMCPU pVCpu, const 
         case ARMV8_ESR_EL2_EC_AARCH64_SMC_INSN:
             return nemR3DarwinHandleExitExceptionTrappedHvcInsn(pVM, pVCpu, uIss, uTscExit, true);
         case ARMV8_ESR_EL2_EC_TRAPPED_WFX:
-            return nemR3DarwinHandleExitExceptionTrappedWfx(pVM, pVCpu, fInsn32Bit);
+            return nemR3DarwinHandleExitExceptionTrappedWfx(pVM, pVCpu, uIss, fInsn32Bit);
         case ARMV8_ESR_EL2_EC_AARCH64_BRK_INSN:
         {
             STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatExitExcpBrkInsn);
@@ -2514,6 +2571,60 @@ static VBOXSTRICTRC nemR3DarwinHandleExitException(PVM pVM, PVMCPU pVCpu, const 
 }
 
 
+/* Only these ICC operations use Rt and the CPU interface without
+ * interpreting another guest instruction. Keep PC, PSTATE, paging and
+ * timer synchronization. The ICC callbacks do not use SP, ELR or SPSR.
+ * The register table starts with X0..X30 in architectural order. */
+static uint64_t nemDarwinIccImportMask(uint32_t uIss, unsigned *pcSkipped)
+{
+    uint16_t const id = ARMV8_AARCH64_SYSREG_ID_CREATE(
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_OP0_GET(uIss),
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_OP1_GET(uIss),
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_CRN_GET(uIss),
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_CRM_GET(uIss),
+        ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_OP2_GET(uIss));
+    bool const fRead = ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_DIRECTION_IS_READ(uIss);
+    if (   id != ARMV8_AARCH64_SYSREG_ICC_PMR_EL1
+        && id != (fRead ? ARMV8_AARCH64_SYSREG_ICC_IAR1_EL1 : ARMV8_AARCH64_SYSREG_ICC_EOIR1_EL1))
+    {
+        *pcSkipped = 0;
+        return NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM;
+    }
+    unsigned const iReg = ARMV8_EC_ISS_AARCH64_TRAPPED_SYS_INSN_RT_GET(uIss);
+    /* IAR may acknowledge an interrupt. Own the destination before reading
+     * it so a failed HV register write cannot require a second acknowledge. */
+    bool const fIar = id == ARMV8_AARCH64_SYSREG_ICC_IAR1_EL1;
+    uint64_t const fRt = fIar && iReg != ARMV8_A64_REG_XZR ? s_aCpumRegs[iReg].fCpumExtrn : 0;
+    unsigned const cReads = fRt == CPUMCTX_EXTRN_X4_X28 ? 25
+                          : (fRt || (!fRead && iReg != ARMV8_A64_REG_XZR)) ? 1 : 0;
+    *pcSkipped = 31 - cReads;
+    uint64_t const fUnused = CPUMCTX_EXTRN_GPRS_MASK | CPUMCTX_EXTRN_SP | CPUMCTX_EXTRN_ELR | CPUMCTX_EXTRN_SPSR;
+    return (NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM & ~fUnused) | fRt;
+}
+
+
+/** The timer exit only raises a PPI. Leave GPRs external until another
+ * exit requires them or the normal run loop hands control back to EM. */
+static uint64_t nemDarwinExitImportMask(hv_vcpu_exit_t const *pExit, bool fNormal, unsigned *pcSkipped)
+{
+    *pcSkipped = 0;
+#ifdef LOG_ENABLED
+    if (LogIs3Enabled())
+        fNormal = false;
+#endif
+    if (fNormal)
+    {
+        if (pExit->reason == HV_EXIT_REASON_VTIMER_ACTIVATED)
+            return NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM & ~CPUMCTX_EXTRN_GPRS_MASK;
+        if (   pExit->reason == HV_EXIT_REASON_EXCEPTION
+            && ARMV8_ESR_EL2_EC_GET(pExit->exception.syndrome) == ARMV8_ESR_EL2_EC_AARCH64_TRAPPED_SYS_INSN
+            && ARMV8_ESR_EL2_IL_IS_32BIT(pExit->exception.syndrome))
+            return nemDarwinIccImportMask(ARMV8_ESR_EL2_ISS_GET(pExit->exception.syndrome), pcSkipped);
+    }
+    return NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM;
+}
+
+
 /**
  * Handles an exit from hv_vcpu_run().
  *
@@ -2522,20 +2633,28 @@ static VBOXSTRICTRC nemR3DarwinHandleExitException(PVM pVM, PVMCPU pVCpu, const 
  * @param   pVCpu           The cross context virtual CPU structure of the
  *                          calling EMT.
  * @param   uTscExit        The host TSC value at the exit.
+ * @param   fNormal         Whether selective imports are allowed.
  */
-static VBOXSTRICTRC nemR3DarwinHandleExit(PVM pVM, PVMCPU pVCpu, uint64_t uTscExit)
+static VBOXSTRICTRC nemR3DarwinHandleExit(PVM pVM, PVMCPU pVCpu, uint64_t uTscExit, bool fNormal = false)
 {
     STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatExitAll);
 
-    int rc = nemR3DarwinCopyStateFromHv(pVM, pVCpu, NEM_DARWIN_CPUMCTX_EXTRN_MASK_FOR_IEM);
+    hv_vcpu_exit_t *pExit = pVCpu->nem.s.pHvExit;
+    unsigned cSkipped = 0;
+    uint64_t const fImport = nemDarwinExitImportMask(pExit, fNormal && !pVM->nem.s.fEl2Enabled, &cSkipped);
+    int rc = nemR3DarwinCopyStateFromHv(pVM, pVCpu, fImport);
     AssertRCReturn(rc, rc);
+    if (cSkipped)
+    {
+        STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatExitIccPartial);
+        STAM_REL_COUNTER_ADD(&pVCpu->nem.s.StatExitIccGprSkipped, cSkipped);
+    }
 
 #ifdef LOG_ENABLED
     if (LogIs3Enabled())
         nemR3DarwinLogState(pVM, pVCpu);
 #endif
 
-    hv_vcpu_exit_t *pExit = pVCpu->nem.s.pHvExit;
     switch (pExit->reason)
     {
         case HV_EXIT_REASON_CANCELED:
@@ -2585,6 +2704,65 @@ DECLINLINE(hv_return_t) nemR3DarwinRunGuest(PVM pVM, PVMCPU pVCpu, uint64_t *puT
 }
 
 
+/** Local to one uninterrupted normal run loop on one EMT. */
+struct NEMDARWINIRQSTATE
+{
+    bool     fBothClear;
+    uint64_t cSkipped;
+};
+
+
+/** Only the software GIC drives these lines. The guest can consume a
+ * pending interrupt, so always reassert high lines and explicitly clear
+ * them on the next transition. Never reuse state across run loops. */
+static int nemDarwinSyncInterrupts(hv_vcpu_t hVCpu, bool fIrq, bool fFiq, NEMDARWINIRQSTATE *pState)
+{
+    if (pState)
+    {
+        if (pState->fBothClear && !fIrq && !fFiq)
+        {
+            pState->cSkipped += 2;
+            return VINF_SUCCESS;
+        }
+        pState->fBothClear = false;
+    }
+
+    hv_return_t hrc = hv_vcpu_set_pending_interrupt(hVCpu, HV_INTERRUPT_TYPE_IRQ, fIrq);
+    if (hrc == HV_SUCCESS)
+        hrc = hv_vcpu_set_pending_interrupt(hVCpu, HV_INTERRUPT_TYPE_FIQ, fFiq);
+    if (hrc != HV_SUCCESS)
+        return nemR3DarwinHvSts2Rc(hrc);
+    if (pState)
+        pState->fBothClear = !fIrq && !fFiq;
+    return VINF_SUCCESS;
+}
+
+
+/** Keep the timer active until both the PPI and the HV mask have been cleared. */
+static VBOXSTRICTRC nemDarwinRearmVTimer(PVM pVM, PVMCPU pVCpu)
+{
+    uint64_t u64CntvCtl;
+    hv_return_t hrc = hv_vcpu_get_sys_reg(pVCpu->nem.s.hVCpu, HV_SYS_REG_CNTV_CTL_EL0, &u64CntvCtl);
+    if (hrc != HV_SUCCESS)
+        return nemR3DarwinHvSts2Rc(hrc);
+
+    if (   (u64CntvCtl & (ARMV8_CNTV_CTL_EL0_AARCH64_ENABLE | ARMV8_CNTV_CTL_EL0_AARCH64_IMASK | ARMV8_CNTV_CTL_EL0_AARCH64_ISTATUS))
+        != (ARMV8_CNTV_CTL_EL0_AARCH64_ENABLE | ARMV8_CNTV_CTL_EL0_AARCH64_ISTATUS))
+    {
+        /* No guest entry until both operations succeed. Keep the PPI
+         * asserted if the host refuses to unmask the timer. */
+        hrc = hv_vcpu_set_vtimer_mask(pVCpu->nem.s.hVCpu, false /*vtimer_is_masked*/);
+        if (hrc != HV_SUCCESS)
+            return nemR3DarwinHvSts2Rc(hrc);
+        int const rc = PDMGicSetPpi(pVCpu, pVM->nem.s.u32GicPpiVTimer, false /*fAsserted*/);
+        if (rc != VINF_SUCCESS)
+            return rc;
+        pVCpu->nem.s.fVTimerActivated = false;
+    }
+    return VINF_SUCCESS;
+}
+
+
 /**
  * Prepares the VM to run the guest.
  *
@@ -2592,13 +2770,11 @@ DECLINLINE(hv_return_t) nemR3DarwinRunGuest(PVM pVM, PVMCPU pVCpu, uint64_t *puT
  * @param   pVM                 The cross context VM structure.
  * @param   pVCpu               The cross context virtual CPU structure.
  * @param   fSingleStepping     Flag whether we run in single stepping mode.
+ * @param   pIrqState           Optional software GIC state for this run loop.
  */
-static VBOXSTRICTRC nemR3DarwinPreRunGuest(PVM pVM, PVMCPU pVCpu, bool fSingleStepping)
+static VBOXSTRICTRC nemR3DarwinPreRunGuest(PVM pVM, PVMCPU pVCpu, bool fSingleStepping, NEMDARWINIRQSTATE *pIrqState)
 {
 #ifdef LOG_ENABLED
-    bool fIrq = false;
-    bool fFiq = false;
-
     if (LogIs3Enabled())
         nemR3DarwinLogState(pVM, pVCpu);
 #endif
@@ -2630,57 +2806,77 @@ static VBOXSTRICTRC nemR3DarwinPreRunGuest(PVM pVM, PVMCPU pVCpu, bool fSingleSt
     /* Check whether the vTimer interrupt was handled by the guest and we can unmask the vTimer. */
     if (pVCpu->nem.s.fVTimerActivated)
     {
-        /* Read the CNTV_CTL_EL0 register. */
-        uint64_t u64CntvCtl = 0;
-
-        hv_return_t hrc = hv_vcpu_get_sys_reg(pVCpu->nem.s.hVCpu, HV_SYS_REG_CNTV_CTL_EL0, &u64CntvCtl);
-        AssertRCReturn(hrc == HV_SUCCESS, VERR_NEM_IPE_9);
-
-        if (   (u64CntvCtl & (ARMV8_CNTV_CTL_EL0_AARCH64_ENABLE | ARMV8_CNTV_CTL_EL0_AARCH64_IMASK | ARMV8_CNTV_CTL_EL0_AARCH64_ISTATUS))
-            != (ARMV8_CNTV_CTL_EL0_AARCH64_ENABLE | ARMV8_CNTV_CTL_EL0_AARCH64_ISTATUS))
-        {
-            /* Clear the interrupt. */
-            PDMGicSetPpi(pVCpu, pVM->nem.s.u32GicPpiVTimer, false /*fAsserted*/);
-
-            pVCpu->nem.s.fVTimerActivated = false;
-            hrc = hv_vcpu_set_vtimer_mask(pVCpu->nem.s.hVCpu, false /*vtimer_is_masked*/);
-            AssertReturn(hrc == HV_SUCCESS, VERR_NEM_IPE_9);
-        }
+        VBOXSTRICTRC const rcStrict = nemDarwinRearmVTimer(pVM, pVCpu);
+        if (rcStrict != VINF_SUCCESS)
+            return rcStrict;
     }
 
-    /* Set the pending interrupt state. */
-    hv_return_t hrc = HV_SUCCESS;
-    if (VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_INTERRUPT_IRQ))
-    {
-        hrc = hv_vcpu_set_pending_interrupt(pVCpu->nem.s.hVCpu, HV_INTERRUPT_TYPE_IRQ, true);
-        AssertReturn(hrc == HV_SUCCESS, VERR_NEM_IPE_9);
-#ifdef LOG_ENABLED
-        fIrq = true;
-#endif
-    }
-    else
-    {
-        hrc = hv_vcpu_set_pending_interrupt(pVCpu->nem.s.hVCpu, HV_INTERRUPT_TYPE_IRQ, false);
-        AssertReturn(hrc == HV_SUCCESS, VERR_NEM_IPE_9);
-    }
-
-    if (VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_INTERRUPT_FIQ))
-    {
-        hrc = hv_vcpu_set_pending_interrupt(pVCpu->nem.s.hVCpu, HV_INTERRUPT_TYPE_FIQ, true);
-        AssertReturn(hrc == HV_SUCCESS, VERR_NEM_IPE_9);
-#ifdef LOG_ENABLED
-        fFiq = true;
-#endif
-    }
-    else
-    {
-        hrc = hv_vcpu_set_pending_interrupt(pVCpu->nem.s.hVCpu, HV_INTERRUPT_TYPE_FIQ, false);
-        AssertReturn(hrc == HV_SUCCESS, VERR_NEM_IPE_9);
-    }
+    /* Sample both lines from the same local forced-action word. */
+    uint64_t const fLocal = pVCpu->fLocalForcedActions;
+    bool const fIrq = RT_BOOL(fLocal & VMCPU_FF_INTERRUPT_IRQ);
+    bool const fFiq = RT_BOOL(fLocal & VMCPU_FF_INTERRUPT_FIQ);
+    rc = nemDarwinSyncInterrupts(pVCpu->nem.s.hVCpu, fIrq, fFiq, pIrqState);
+    AssertRCReturn(rc, rc);
 
     LogFlowFunc(("Running vCPU [%s,%s]\n", fIrq ? "I" : "nI", fFiq ? "F" : "nF"));
     pVCpu->nem.s.fEventPending = false;
     return VINF_SUCCESS;
+}
+
+
+/** A partial restore must be retried before the next guest entry. */
+static int nemDarwinRestoreVTimer(PVM pVM, PVMCPU pVCpu)
+{
+    hv_return_t hrc = hv_vcpu_set_vtimer_offset(pVCpu->nem.s.hVCpu, pVM->nem.s.u64VTimerOff);
+    if (hrc == HV_SUCCESS)
+        hrc = hv_vcpu_set_sys_reg(pVCpu->nem.s.hVCpu, HV_SYS_REG_CNTV_CTL_EL0, pVCpu->cpum.GstCtx.CntvCtlEl0);
+    if (hrc == HV_SUCCESS)
+        hrc = hv_vcpu_set_sys_reg(pVCpu->nem.s.hVCpu, HV_SYS_REG_CNTV_CVAL_EL0, pVCpu->cpum.GstCtx.CntvCValEl0);
+    if (hrc == HV_SUCCESS)
+        pVCpu->nem.s.fVTimerOffUpdate = false;
+    return nemR3DarwinHvSts2Rc(hrc);
+}
+
+
+/** The EM loop services local timer work on return. A timer may already
+ * be pending, or polling may post it here or to a different EMT. */
+static bool nemDarwinTimerBeforeEntry(PVM pVM, PVMCPU pVCpu)
+{
+    if (!VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER))
+        TMTimerPollVoid(pVM, pVCpu);
+    /* Allow the first expiry through even under a continuous IRQ load.
+     * Once TM has serviced it, inject pending interrupts before a repost
+     * can start another batch. With no IRQ allow one fresh expiry (not a
+     * sticky flag), then give the guest a turn even under a timer storm. */
+    if (   VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER)
+        && !VM_FF_IS_SET(pVM, VM_FF_PGM_NO_MEMORY)
+        && !pVCpu->fTimerHandoffPending
+        && (   !pVCpu->nem.s.cTimerHandoffs
+            || (   pVCpu->nem.s.cTimerHandoffs == 1
+                && !VMCPU_FF_IS_ANY_SET(pVCpu, VMCPU_FF_INTERRUPT_IRQ | VMCPU_FF_INTERRUPT_FIQ))))
+    {
+        pVCpu->fTimerHandoffPending = true;
+        ++pVCpu->nem.s.cTimerHandoffs;
+        return true;
+    }
+    pVCpu->fTimerHandoffPending = false;
+    pVCpu->nem.s.cTimerHandoffs = 0;
+    return false;
+}
+
+/* A poke racing an exception can arrive outside hv_vcpu_run. Recheck in
+ * long chains of handled exits even when no cancel exit was reported.
+ * IRQ/FIQ are injected by PreRunGuest on each iteration. */
+static bool nemDarwinRecheckActions(PVM pVM, PVMCPU pVCpu, unsigned iLoop)
+{
+    /* If we allowed progress with a sticky flag, hand it back after
+     * the first exit rather than waiting for another 256 exits. */
+    if (iLoop == 1 && VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER))
+        return nemDarwinTimerBeforeEntry(pVM, pVCpu);
+    return    iLoop && !(iLoop & 255)
+           && (   VMCPU_FF_IS_ANY_SET(pVCpu, VMCPU_FF_REQUEST | VMCPU_FF_DBGF | VMCPU_FF_VTIMER_ACTIVATED)
+               || VM_FF_IS_ANY_SET(pVM, VM_FF_REQUEST | VM_FF_EMT_RENDEZVOUS | VM_FF_CHECK_VM_STATE)
+               || nemDarwinTimerBeforeEntry(pVM, pVCpu));
 }
 
 
@@ -2693,40 +2889,30 @@ static VBOXSTRICTRC nemR3DarwinPreRunGuest(PVM pVM, PVMCPU pVCpu, bool fSingleSt
  */
 static VBOXSTRICTRC nemR3DarwinRunGuestNormal(PVM pVM, PVMCPU pVCpu)
 {
-    /*
-     * The run loop.
-     *
-     * Current approach to state updating to use the sledgehammer and sync
-     * everything every time.  This will be optimized later.
-     */
-
-    /* Update the vTimer offset after resuming if instructed. */
     if (pVCpu->nem.s.fVTimerOffUpdate)
     {
-        hv_return_t hrc = hv_vcpu_set_vtimer_offset(pVCpu->nem.s.hVCpu, pVM->nem.s.u64VTimerOff);
-        if (hrc != HV_SUCCESS)
-            return nemR3DarwinHvSts2Rc(hrc);
-
-        pVCpu->nem.s.fVTimerOffUpdate = false;
-
-        hrc = hv_vcpu_set_sys_reg(pVCpu->nem.s.hVCpu, HV_SYS_REG_CNTV_CTL_EL0, pVCpu->cpum.GstCtx.CntvCtlEl0);
-        if (hrc == HV_SUCCESS)
-            hrc = hv_vcpu_set_sys_reg(pVCpu->nem.s.hVCpu, HV_SYS_REG_CNTV_CVAL_EL0, pVCpu->cpum.GstCtx.CntvCValEl0);
-        if (hrc != HV_SUCCESS)
-            return nemR3DarwinHvSts2Rc(hrc);
+        int const rc = nemDarwinRestoreVTimer(pVM, pVCpu);
+        if (RT_FAILURE(rc))
+            return rc;
     }
 
-    /*
-     * Poll timers and run for a bit.
-     */
-    /** @todo See if we cannot optimize this TMTimerPollGIP by only redoing
-     *        the whole polling job when timers have changed... */
-    uint64_t       offDeltaIgnored;
-    uint64_t const nsNextTimerEvt = TMTimerPollGIP(pVM, pVCpu, &offDeltaIgnored); NOREF(nsNextTimerEvt);
+    if (nemDarwinTimerBeforeEntry(pVM, pVCpu))
+    {
+        STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatBreakOnFFPre);
+        return VINF_SUCCESS;
+    }
+
     VBOXSTRICTRC   rcStrict       = VINF_SUCCESS;
+    NEMDARWINIRQSTATE IrqState = {};
+    NEMDARWINIRQSTATE * const pIrqState = pVM->nem.s.fSoftwareGic && !pVM->nem.s.fEl2Enabled ? &IrqState : NULL;
     for (unsigned iLoop = 0;; iLoop++)
     {
-        rcStrict = nemR3DarwinPreRunGuest(pVM, pVCpu, false /* fSingleStepping */);
+        if (nemDarwinRecheckActions(pVM, pVCpu, iLoop))
+        {
+            STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatBreakOnFFPre);
+            break;
+        }
+        rcStrict = nemR3DarwinPreRunGuest(pVM, pVCpu, false /* fSingleStepping */, pIrqState);
         if (rcStrict != VINF_SUCCESS)
             break;
 
@@ -2737,7 +2923,7 @@ static VBOXSTRICTRC nemR3DarwinRunGuestNormal(PVM pVM, PVMCPU pVCpu)
             /*
              * Deal with the message.
              */
-            rcStrict = nemR3DarwinHandleExit(pVM, pVCpu, uTscExit);
+            rcStrict = nemR3DarwinHandleExit(pVM, pVCpu, uTscExit, true /*fNormal*/);
             if (rcStrict == VINF_SUCCESS)
             { /* hopefully likely */ }
             else
@@ -2754,6 +2940,8 @@ static VBOXSTRICTRC nemR3DarwinRunGuestNormal(PVM pVM, PVMCPU pVCpu)
         }
     } /* the run loop */
 
+    if (IrqState.cSkipped)
+        STAM_REL_COUNTER_ADD(&pVCpu->nem.s.StatInterruptWritesSkipped, IrqState.cSkipped);
     return rcStrict;
 }
 
@@ -2767,12 +2955,12 @@ static VBOXSTRICTRC nemR3DarwinRunGuestNormal(PVM pVM, PVMCPU pVCpu)
  */
 static VBOXSTRICTRC nemR3DarwinRunGuestDebug(PVM pVM, PVMCPU pVCpu)
 {
-    /*
-     * The run loop.
-     *
-     * Current approach to state updating to use the sledgehammer and sync
-     * everything every time.  This will be optimized later.
-     */
+    if (pVCpu->nem.s.fVTimerOffUpdate)
+    {
+        int const rc = nemDarwinRestoreVTimer(pVM, pVCpu);
+        if (RT_FAILURE(rc))
+            return rc;
+    }
 
     bool const fSavedSingleInstruction = pVCpu->nem.s.fSingleInstruction;
     pVCpu->nem.s.fSingleInstruction    = pVCpu->nem.s.fSingleInstruction || DBGFIsStepping(pVCpu);
@@ -2784,39 +2972,17 @@ static VBOXSTRICTRC nemR3DarwinRunGuestDebug(PVM pVM, PVMCPU pVCpu)
         return VMSetError(pVM, VERR_NEM_SET_REGISTERS_FAILED, RT_SRC_POS,
                           "Trapping debug exceptions on vCPU %u failed: %#x (%Rrc)", pVCpu->idCpu, hrc, nemR3DarwinHvSts2Rc(hrc));
 
-    /* Update the vTimer offset after resuming if instructed. */
-    if (pVCpu->nem.s.fVTimerOffUpdate)
-    {
-        hrc = hv_vcpu_set_vtimer_offset(pVCpu->nem.s.hVCpu, pVM->nem.s.u64VTimerOff);
-        if (hrc != HV_SUCCESS)
-            return nemR3DarwinHvSts2Rc(hrc);
-
-        pVCpu->nem.s.fVTimerOffUpdate = false;
-
-        hrc = hv_vcpu_set_sys_reg(pVCpu->nem.s.hVCpu, HV_SYS_REG_CNTV_CTL_EL0, pVCpu->cpum.GstCtx.CntvCtlEl0);
-        if (hrc == HV_SUCCESS)
-            hrc = hv_vcpu_set_sys_reg(pVCpu->nem.s.hVCpu, HV_SYS_REG_CNTV_CVAL_EL0, pVCpu->cpum.GstCtx.CntvCValEl0);
-        if (hrc != HV_SUCCESS)
-            return nemR3DarwinHvSts2Rc(hrc);
-    }
-
     /* Save the guest MDSCR_EL1 */
     CPUM_ASSERT_NOT_EXTRN(pVCpu, CPUMCTX_EXTRN_SYSREG_DEBUG | CPUMCTX_EXTRN_PSTATE);
     uint64_t u64RegMdscrEl1 = pVCpu->cpum.GstCtx.Mdscr.u64;
 
-    /*
-     * Poll timers and run for a bit.
-     */
-    /** @todo See if we cannot optimize this TMTimerPollGIP by only redoing
-     *        the whole polling job when timers have changed... */
-    uint64_t       offDeltaIgnored;
-    uint64_t const nsNextTimerEvt = TMTimerPollGIP(pVM, pVCpu, &offDeltaIgnored); NOREF(nsNextTimerEvt);
+    TMTimerPollVoid(pVM, pVCpu);
     VBOXSTRICTRC    rcStrict        = VINF_SUCCESS;
     for (unsigned iLoop = 0;; iLoop++)
     {
         bool const fStepping = pVCpu->nem.s.fSingleInstruction;
 
-        rcStrict = nemR3DarwinPreRunGuest(pVM, pVCpu, fStepping);
+        rcStrict = nemR3DarwinPreRunGuest(pVM, pVCpu, fStepping, NULL);
         if (rcStrict != VINF_SUCCESS)
             break;
 
@@ -3430,6 +3596,8 @@ VMM_INT_DECL(int) NEMHCResumeCpuTickOnAll(PVMCC pVM, PVMCPUCC pVCpu, uint64_t uP
     {
         PVMCPUCC pVCpuDst = pVM->apCpusR3[idCpu];
         pVCpuDst->nem.s.fVTimerOffUpdate = true;
+        /* Paused host time does not count toward a guest timer. */
+        pVCpuDst->nsVTimerSample = 0;
     }
 
     return VINF_SUCCESS;

@@ -44,7 +44,7 @@
 #include <iprt/initterm.h>
 //#include <iprt/string.h>
 //#include <iprt/log.h>
-//#include <VBox/version.h>
+#include <VBox/version.h>
 //#include <VBox/VMMDev.h>
 //#include <VBox/Log.h>
 
@@ -85,6 +85,28 @@ wddm_destroy(struct d3dadapter9_context *ctx)
     FREE(ctx);
 }
 
+/* Nine copies this record verbatim.  The WDDM context represents the PCI
+ * adapter bound by VBoxWddm.inf, not a particular GDI display or monitor.
+ * Leave the OS-owned display name, GUID and certification fields unset. */
+static void
+wddm_init_identifier(D3DADAPTER_IDENTIFIER9 *id)
+{
+#ifdef VBOX_WOW64
+    static const char szDriver[] = "VBoxDispD3D-x86.dll";
+#else
+    static const char szDriver[] = "VBoxDispD3D.dll";
+#endif
+    static const char szDescription[] = "VirtualBox Graphics Adapter (WDDM)";
+
+    memset(id, 0, sizeof(*id));
+    memcpy(id->Driver, szDriver, sizeof(szDriver));
+    memcpy(id->Description, szDescription, sizeof(szDescription));
+    id->VendorId = 0x80ee;
+    id->DeviceId = 0xbeef;
+    id->DriverVersion.HighPart = (VBOX_VERSION_MAJOR << 16) | VBOX_VERSION_MINOR;
+    id->DriverVersion.LowPart  = (VBOX_VERSION_BUILD << 16) | (VBOX_SVN_REV % 50000);
+}
+
 static HRESULT
 d3dadapter9_context_wddm_create(struct d3dadapter9_context_wddm **ppCtx, struct pipe_screen *s)
 {
@@ -95,7 +117,7 @@ d3dadapter9_context_wddm_create(struct d3dadapter9_context_wddm **ppCtx, struct 
     ctx->base.hal                        = s;
     /** @todo Need software device here. Currently assigned to hw device to prevent NineDevice9_ctor crash. */
     ctx->base.ref                        = ctx->base.hal;
-    // D3DADAPTER_IDENTIFIER9 identifier;
+    wddm_init_identifier(&ctx->base.identifier);
     ctx->base.linear_framebuffer         = TRUE;
     ctx->base.throttling                 = FALSE;
     ctx->base.throttling_value           = 0;
@@ -109,10 +131,6 @@ d3dadapter9_context_wddm_create(struct d3dadapter9_context_wddm **ppCtx, struct 
     ctx->base.memfd_virtualsizelimit     = -1;
     ctx->base.override_vram_size         = -1;
     ctx->base.destroy                    = wddm_destroy;
-
-
-    /* read out PCI info */
-    /// @todo read_descriptor(&ctx->base, fd);
 
     *ppCtx = ctx;
     return D3D_OK;

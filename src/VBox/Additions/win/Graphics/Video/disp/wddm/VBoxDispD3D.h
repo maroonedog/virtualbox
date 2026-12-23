@@ -186,6 +186,7 @@ typedef struct VBOXWDDMDISP_DEVICE
 typedef struct VBOXWDDMDISP_LOCKINFO
 {
     uint32_t cLocks;
+    bool fNotifyWrite; /* Any writable SYSTEMMEM lock in the current nesting. */
     union {
         D3DDDIRANGE  Range;
         RECT  Area;

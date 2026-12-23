@@ -185,7 +185,18 @@ NineQuery9_Issue( struct NineQuery9 *This,
             This->type != D3DQUERYTYPE_EVENT &&
             This->type != D3DQUERYTYPE_TIMESTAMP)
             nine_context_begin_query(device, &This->counter, This->pq);
-        nine_context_end_query(device, &This->counter, This->pq);
+#if defined(VBOX_WITH_MESA3D_NINE_SVGA) && defined(VBOX_WITH_MESA3D_SVGA_GPU_FINISHED)
+        if (This->type == D3DQUERYTYPE_EVENT) {
+            /* The queued helper discards end_query's return value. Submit
+             * after prior work, without waiting for the GPU to finish. */
+            struct pipe_context *pipe = nine_context_get_pipe_multithread(device);
+            if (!pipe->end_query(pipe, This->pq)) {
+                This->state = NINE_QUERY_STATE_FAILED;
+                return D3DERR_DRIVERINTERNALERROR;
+            }
+        } else
+#endif
+            nine_context_end_query(device, &This->counter, This->pq);
         This->state = NINE_QUERY_STATE_ENDED;
     }
     return D3D_OK;
@@ -221,11 +232,18 @@ NineQuery9_GetData( struct NineQuery9 *This,
     user_assert(dwGetDataFlags == 0 ||
                 dwGetDataFlags == D3DGETDATA_FLUSH, D3DERR_INVALIDCALL);
 
+    /* A new successful Issue replaces the failed event. Until then even
+     * status-only polls must return an error rather than stale completion. */
+    if (This->state == NINE_QUERY_STATE_FAILED)
+        return D3DERR_DRIVERINTERNALERROR;
+
     if (This->state == NINE_QUERY_STATE_FRESH) {
         /* App forgot calling Issue. call it for it.
          * However Wine states that return value should
          * be S_OK, so wait for the result to return S_OK. */
-        NineQuery9_Issue(This, D3DISSUE_END);
+        HRESULT hr = NineQuery9_Issue(This, D3DISSUE_END);
+        if (FAILED(hr))
+            return hr;
         wait_query_result = true;
     }
 

@@ -119,7 +119,8 @@ DECLINLINE(bool) GaContextHwTypeIs(PVBOXWDDM_CONTEXT pContext, VBOXVIDEO_HWTYPE 
     return (pContext && pContext->pDevice->pAdapter->enmHwType == enmHwType);
 }
 
-NTSTATUS GaVidPnSourceReport(PVBOXMP_DEVEXT pDevExt, VBOXWDDM_SOURCE *pSource);
+NTSTATUS GaVidPnSourceReport(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE pSource, VBOXWDDM_ADDR const *pAddr, POINT Pos);
+NTSTATUS GaVidPnReportAll(PVBOXMP_DEVEXT pDevExt, PVBOXWDDM_SOURCE paSources, PVBOXWDDM_TARGET paTargets);
 NTSTATUS GaVidPnSourceCheckPos(PVBOXMP_DEVEXT pDevExt, UINT iSource);
 
 #ifdef VBOX_WITH_VMSVGA3D_DX

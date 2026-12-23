@@ -356,6 +356,21 @@ NineVolume9_LockBox( struct NineVolume9 *This,
         pLockedVolume->SlicePitch = This->transfer->layer_stride;
     }
 
+    /* Keep dirty tracking independent of the actual write. NO_DIRTY_UPDATE
+     * still modifies storage. Preserve full conversion for block formats. */
+    if (This->data_internal) {
+        if (Flags & D3DLOCK_READONLY)
+            This->write_box.width = 0;
+        else if (util_format_get_blockwidth(This->format_internal) != 1 ||
+                 util_format_get_blockheight(This->format_internal) != 1 ||
+                 util_format_get_blockwidth(This->info.format) != 1 ||
+                 util_format_get_blockheight(This->info.format) != 1)
+            u_box_3d(0, 0, 0, This->desc.Width, This->desc.Height, This->desc.Depth,
+                     &This->write_box);
+        else
+            This->write_box = box;
+    }
+
     if (!(Flags & (D3DLOCK_NO_DIRTY_UPDATE | D3DLOCK_READONLY))) {
         NineVolume9_MarkContainerDirty(This);
         NineVolume9_AddDirtyRegion(This, &box);
@@ -380,25 +395,19 @@ NineVolume9_UnlockBox( struct NineVolume9 *This )
     }
     --This->lock_count;
 
-    if (This->data_internal) {
-        struct pipe_box box;
-
-        u_box_3d(0, 0, 0, This->desc.Width, This->desc.Height, This->desc.Depth,
-                 &box);
-
-
+    if (This->data_internal && This->write_box.width) {
+        struct pipe_box box = This->write_box;
         if (This->data) {
             (void) util_format_translate_3d(This->info.format,
                                             This->data, This->stride,
                                             This->layer_stride,
-                                            0, 0, 0,
+                                            box.x, box.y, box.z,
                                             This->format_internal,
                                             This->data_internal,
                                             This->stride_internal,
                                             This->layer_stride_internal,
-                                            0, 0, 0,
-                                            This->desc.Width, This->desc.Height,
-                                            This->desc.Depth);
+                                            box.x, box.y, box.z,
+                                            box.width, box.height, box.depth);
         } else {
             nine_context_box_upload(This->base.device,
                                     &This->pending_uploads_counter,
@@ -419,7 +428,7 @@ NineVolume9_UnlockBox( struct NineVolume9 *This )
 
 /* When this function is called, we have already checked
  * The copy regions fit the volumes */
-void
+HRESULT
 NineVolume9_CopyMemToDefault( struct NineVolume9 *This,
                               struct NineVolume9 *From,
                               unsigned dstx, unsigned dsty, unsigned dstz,
@@ -454,7 +463,7 @@ NineVolume9_CopyMemToDefault( struct NineVolume9 *This,
     dst_box.height = src_box.height;
     dst_box.depth = src_box.depth;
 
-    nine_context_box_upload(This->base.device,
+    if (!nine_context_managed_upload(This->base.device,
                             &From->pending_uploads_counter,
                             (struct NineUnknown *)From,
                             r_dst,
@@ -463,10 +472,11 @@ NineVolume9_CopyMemToDefault( struct NineVolume9 *This,
                             From->info.format,
                             From->data, From->stride,
                             From->layer_stride,
-                            &src_box);
+                            &src_box))
+        return D3DERR_DRIVERINTERNALERROR;
 
-    if (This->data_internal)
-        (void) util_format_translate_3d(This->format_internal,
+    if (This->data_internal &&
+        !util_format_translate_3d(This->format_internal,
                                         This->data_internal,
                                         This->stride_internal,
                                         This->layer_stride_internal,
@@ -478,11 +488,12 @@ NineVolume9_CopyMemToDefault( struct NineVolume9 *This,
                                         src_box.z,
                                         src_box.width,
                                         src_box.height,
-                                        src_box.depth);
+                                        src_box.depth))
+        return D3DERR_DRIVERINTERNALERROR;
 
     NineVolume9_MarkContainerDirty(This);
 
-    return;
+    return D3D_OK;
 }
 
 HRESULT
@@ -509,17 +520,13 @@ NineVolume9_UploadSelf( struct NineVolume9 *This,
         box.depth = This->desc.Depth;
     }
 
-    nine_context_box_upload(This->base.device,
-                            &This->pending_uploads_counter,
-                            (struct NineUnknown *)This,
-                            res,
-                            This->level,
-                            &box,
-                            res->format,
-                            This->data, This->stride,
-                            This->layer_stride,
-                            &box);
-
+    if (!res || !nine_context_managed_upload(This->base.device,
+                                              &This->pending_uploads_counter,
+                                              (struct NineUnknown *)This, res,
+                                              This->level, &box, res->format,
+                                              This->data, This->stride,
+                                              This->layer_stride, &box))
+        return D3DERR_DRIVERINTERNALERROR;
     return D3D_OK;
 }
 

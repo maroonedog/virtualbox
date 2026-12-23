@@ -777,6 +777,15 @@ void UIMachineView::sltHandleNotifyUpdate(int iX, int iY, int iWidth, int iHeigh
     /* Take the scaling into account: */
     const double dScaleFactor = frameBuffer()->scaleFactor();
     const QSize scaledSize = frameBuffer()->scaledSize();
+#ifdef VBOX_WS_MAC
+    /* A filtered texel affects its neighbours. Expand in source coordinates
+     * before projection, including DPR-only scaling with no scaledSize. */
+    if (   iWidth > 0 && iHeight > 0
+        && (visualStateType() == UIVisualStateType_Scale || dScaleFactor != floor(dScaleFactor))
+        && frameBuffer()->scalingOptimizationType() != ScalingOptimizationType_Performance
+        && (scaledSize.isValid() || (!frameBuffer()->useUnscaledHiDPIOutput() && frameBuffer()->devicePixelRatio() > 1.0)))
+        rect.adjust(-1, -1, 1, 1);
+#endif
     if (scaledSize.isValid())
     {
         /* Calculate corresponding scale-factors: */
@@ -1990,7 +1999,7 @@ void UIMachineView::paintEvent(QPaintEvent *pPaintEvent)
 #ifdef VBOX_WS_MAC
     /* Update the dock icon if we are in the running state: */
     if (uimachine()->isRunning())
-        updateDockIcon();
+        machineLogic()->requestDockPreview(this);
 #endif /* VBOX_WS_MAC */
 }
 

@@ -84,6 +84,7 @@ typedef struct GAFENCEOBJECT
 #define GAFENCE_STATE_IDLE      0
 #define GAFENCE_STATE_SUBMITTED 1
 #define GAFENCE_STATE_SIGNALED  2
+#define GAFENCE_STATE_FAILED    3
 
 #define GAFENCE_F_WAITED        0x1 /* KEVENT is initialized and there is(are) waiter(s). */
 #define GAFENCE_F_DELETED       0x2 /* The user mode driver deleted this fence. */

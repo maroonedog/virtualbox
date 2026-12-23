@@ -120,8 +120,7 @@ NineVertexShader9_UpdateKey( struct NineVertexShader9 *vs,
     }
 
     res = vs->last_key != key;
-    if (res)
-        vs->next_key = key;
+    vs->next_key = key;
     return res;
 }
 

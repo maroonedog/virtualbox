@@ -249,8 +249,16 @@ struct {
 typedef struct
 {
     PSSMHANDLE      pSSM;
+    int             rc; /**< Save result from the FIFO thread. */
+} VMSVGA_STATE_SAVE;
+typedef VMSVGA_STATE_SAVE *PVMSVGA_STATE_SAVE;
+
+typedef struct
+{
+    PSSMHANDLE      pSSM;
     uint32_t        uVersion;
     uint32_t        uPass;
+    int             rc; /**< Restore result from the FIFO thread. */
 } VMSVGA_STATE_LOAD;
 typedef VMSVGA_STATE_LOAD *PVMSVGA_STATE_LOAD;
 
@@ -710,6 +718,9 @@ void vmsvgaR3ReleaseOutputTarget(PVGASTATE pThis, PVGASTATECC pThisCC, uint64_t 
 
 #ifdef IN_RING3
 VMSVGASCREENOBJECT *vmsvgaR3GetScreenObject(PVGASTATECC pThisCC, uint32_t idScreen);
+#ifdef VBOX_WITH_VMSVGA3D
+void vmsvgaR3RecoverScreenOutputTarget(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen);
+#endif
 int vmsvgaR3UpdateScreen(PVGASTATECC pThisCC, VMSVGASCREENOBJECT *pScreen, int x, int y, int w, int h);
 #endif
 

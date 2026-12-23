@@ -37,8 +37,13 @@ struct NineSurface9
 
     /* G3D state */
     struct pipe_transfer *transfer;
+    /* Conversion storage: width zero means a read-only lock. */
+    struct pipe_box write_box;
     struct pipe_surface *surface[2]; /* created on-demand (linear, sRGB) */
     int lock_count;
+    unsigned poll_usage;
+    struct pipe_box poll_box;
+    int64_t poll_started, poll_last;
     uint8_t texture; /* rtype of container BaseTex or 0 */
 
     /* resource description */
@@ -124,13 +129,13 @@ HRESULT
 NineSurface9_UploadSelf( struct NineSurface9 *This,
                          const struct pipe_box *damaged );
 
-void
+HRESULT
 NineSurface9_CopyMemToDefault( struct NineSurface9 *This,
                                struct NineSurface9 *From,
                                const POINT *pDestPoint,
                                const RECT *pSourceRect );
 
-void
+HRESULT
 NineSurface9_CopyDefaultToMem( struct NineSurface9 *This,
                                struct NineSurface9 *From );
 

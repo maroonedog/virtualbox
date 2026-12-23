@@ -174,9 +174,12 @@ get_query_result_vgpu9(struct svga_context *svga, struct svga_query *sq,
    if (state == SVGA3D_QUERYSTATE_PENDING) {
       if (!wait)
          return false;
-      sws->fence_finish(sws, sq->fence, OS_TIMEOUT_INFINITE,
-                        SVGA_FENCE_FLAG_QUERY);
+      if (sws->fence_finish(sws, sq->fence, OS_TIMEOUT_INFINITE,
+                            SVGA_FENCE_FLAG_QUERY) != 0)
+         return false;
       state = sq->queryResult->state;
+      if (state == SVGA3D_QUERYSTATE_PENDING)
+         return false;
    }
 
    assert(state == SVGA3D_QUERYSTATE_SUCCEEDED ||
@@ -607,9 +610,12 @@ get_query_result_vgpu10(struct svga_context *svga, struct svga_query *sq,
        queryState == SVGA3D_QUERYSTATE_NEW) {
       if (!wait)
          return false;
-      sws->fence_finish(sws, sq->fence, OS_TIMEOUT_INFINITE,
-                        SVGA_FENCE_FLAG_QUERY);
+      if (sws->fence_finish(sws, sq->fence, OS_TIMEOUT_INFINITE,
+                            SVGA_FENCE_FLAG_QUERY) != 0)
+         return false;
       sws->query_get_result(sws, sq->gb_query, sq->offset, &queryState, result, resultLen);
+      if (queryState == SVGA3D_QUERYSTATE_PENDING || queryState == SVGA3D_QUERYSTATE_NEW)
+         return false;
    }
 
    assert(queryState == SVGA3D_QUERYSTATE_SUCCEEDED ||
@@ -994,7 +1000,12 @@ svga_end_query(struct pipe_context *pipe, struct pipe_query *q)
 
    svga_hwtnl_flush_retry(svga);
 
+#ifdef VBOX_WITH_MESA3D_SVGA_GPU_FINISHED
+   /* D3D9 events are issued with END alone. */
+   assert(sq->active || sq->type == PIPE_QUERY_GPU_FINISHED);
+#else
    assert(sq->active);
+#endif
 
    switch (sq->type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
@@ -1021,7 +1032,10 @@ svga_end_query(struct pipe_context *pipe, struct pipe_query *q)
    case PIPE_QUERY_GPU_FINISHED:
       /* Flush pending commands. */
       svga_context_flush(svga, &sq->fence);
-      assert(sq->fence);
+      if (!sq->fence) {
+         sq->active = false;
+         return false;
+      }
       break;
 #endif
    case SVGA_QUERY_NUM_DRAW_CALLS:
@@ -1123,7 +1137,8 @@ svga_get_query_result(struct pipe_context *pipe,
          SVGADXOcclusionQueryResult occResult;
          ret = get_query_result_vgpu10(svga, sq, wait,
                                        (void *)&occResult, sizeof(occResult));
-         *result = (uint64_t)occResult.samplesRendered;
+         if (ret)
+            *result = (uint64_t)occResult.samplesRendered;
       } else {
          ret = get_query_result_vgpu9(svga, sq, wait, result);
       }
@@ -1134,11 +1149,13 @@ svga_get_query_result(struct pipe_context *pipe,
          SVGADXOcclusionPredicateQueryResult occResult;
          ret = get_query_result_vgpu10(svga, sq, wait,
                                        (void *)&occResult, sizeof(occResult));
-         vresult->b = occResult.anySamplesRendered != 0;
+         if (ret)
+            vresult->b = occResult.anySamplesRendered != 0;
       } else {
          uint64_t count = 0;
          ret = get_query_result_vgpu9(svga, sq, wait, &count);
-         vresult->b = count != 0;
+         if (ret)
+            vresult->b = count != 0;
       }
       break;
    }
@@ -1150,6 +1167,8 @@ svga_get_query_result(struct pipe_context *pipe,
       assert(svga_have_vgpu10(svga));
       ret = get_query_result_vgpu10(svga, sq, wait,
                                     (void *)&sResult, sizeof(sResult));
+      if (!ret)
+         return false;
       pResult->num_primitives_written = sResult.numPrimitivesWritten;
       pResult->primitives_storage_needed = sResult.numPrimitivesRequired;
       break;
@@ -1160,6 +1179,8 @@ svga_get_query_result(struct pipe_context *pipe,
       assert(svga_have_vgpu10(svga));
       ret = get_query_result_vgpu10(svga, sq, wait,
                                     (void *)&sResult, sizeof(sResult));
+      if (!ret)
+         return false;
       *result = (uint64_t)sResult.timestamp;
       break;
    }
@@ -1169,6 +1190,8 @@ svga_get_query_result(struct pipe_context *pipe,
       assert(svga_have_vgpu10(svga));
       ret = get_query_result_vgpu10(svga, sq, wait,
                                     (void *)&sResult, sizeof sResult);
+      if (!ret)
+         return false;
       *result = (uint64_t)sResult.numPrimitivesRequired;
       break;
    }
@@ -1178,13 +1201,25 @@ svga_get_query_result(struct pipe_context *pipe,
       assert(svga_have_vgpu10(svga));
       ret = get_query_result_vgpu10(svga, sq, wait,
                                     (void *)&sResult, sizeof sResult);
+      if (!ret)
+         return false;
       *result = (uint64_t)sResult.numPrimitivesWritten;
       break;
    }
 #ifdef VBOX_WITH_MESA3D_SVGA_GPU_FINISHED
    case PIPE_QUERY_GPU_FINISHED: {
       struct svga_winsys_screen *sws = svga_screen(svga->pipe.screen)->sws;
-      sws->fence_finish(sws, sq->fence, OS_TIMEOUT_INFINITE, SVGA_FENCE_FLAG_QUERY);
+      /* The winsys treats NULL as already signalled. A failed end_query
+       * has no event to poll, even when the caller ignores its return. */
+      if (!sq->fence)
+         return false;
+      /* Nine polls D3DQUERYTYPE_EVENT from GetData. Only a caller asking
+       * to wait may block here. Never publish a failed wait as completion. */
+      int status = wait
+         ? sws->fence_finish(sws, sq->fence, OS_TIMEOUT_INFINITE, SVGA_FENCE_FLAG_QUERY)
+         : sws->fence_signalled(sws, sq->fence, SVGA_FENCE_FLAG_QUERY);
+      if (status != 0)
+         return false;
       vresult->u64 = 1;
    } break;
 #endif
@@ -1248,7 +1283,7 @@ svga_get_query_result(struct pipe_context *pipe,
       assert(!"unexpected query type in svga_get_query_result");
    }
 
-   SVGA_DBG(DEBUG_QUERY, "%s result %d\n", __func__, *((uint64_t *)vresult));
+   SVGA_DBG(DEBUG_QUERY, "%s ready %d\n", __func__, ret);
 
    return ret;
 }

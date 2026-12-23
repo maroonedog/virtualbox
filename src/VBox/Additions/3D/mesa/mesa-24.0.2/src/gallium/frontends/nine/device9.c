@@ -370,7 +370,7 @@ NineDevice9_ctor( struct NineDevice9 *This,
      * specify all the inputs needed by vertex shader, on win default behavior
      * is to pass 0,0,0,0 to the shader */
     {
-        struct pipe_transfer *transfer;
+        struct pipe_transfer *transfer = NULL;
         struct pipe_resource tmpl;
         struct pipe_box box;
         unsigned char *data;
@@ -397,8 +397,8 @@ NineDevice9_ctor( struct NineDevice9 *This,
                                         PIPE_MAP_WRITE |
                                         PIPE_MAP_DISCARD_WHOLE_RESOURCE,
                                         &box, &transfer);
-        assert(data);
-        assert(transfer);
+        if (!data || !transfer)
+            return D3DERR_OUTOFVIDEOMEMORY;
         memset(data, 0, 16);
         This->context.pipe->buffer_unmap(This->context.pipe, transfer);
 
@@ -410,12 +410,13 @@ NineDevice9_ctor( struct NineDevice9 *This,
                 return D3DERR_OUTOFVIDEOMEMORY;
 
             u_box_1d(0, 16, &box);
+            transfer = NULL;
             data = This->pipe_sw->buffer_map(This->pipe_sw, This->dummy_vbo_sw, 0,
                                        PIPE_MAP_WRITE |
                                        PIPE_MAP_DISCARD_WHOLE_RESOURCE,
                                        &box, &transfer);
-            assert(data);
-            assert(transfer);
+            if (!data || !transfer)
+                return D3DERR_OUTOFVIDEOMEMORY;
             memset(data, 0, 16);
             This->pipe_sw->buffer_unmap(This->pipe_sw, transfer);
         } else {
@@ -605,7 +606,11 @@ NineDevice9_ctor( struct NineDevice9 *This,
      * handle the conversion of integer constants */
     This->context.inline_constants &= This->driver_caps.vs_integer && This->driver_caps.ps_integer;
 
-    nine_ff_init(This); /* initialize fixed function code */
+    if (!nine_ff_init(This)) {
+        if (This->params.BehaviorFlags & D3DCREATE_FPU_PRESERVE)
+            nine_setup_set_fpu(fpu_cw);
+        return E_OUTOFMEMORY;
+    }
 
     NineDevice9_SetDefaultState(This, false);
 
@@ -623,13 +628,14 @@ NineDevice9_ctor( struct NineDevice9 *This,
                       pD3D9 parameter is treated, so, assume this is wrong and pD3D9 is right. */
     ID3DPresentGroup_Release(This->present);
 #endif
-    nine_context_update_state(This); /* Some drivers needs states to be initialized */
+    /* Some drivers require valid bound shaders during initialization. */
+    hr = nine_context_update_state(This) ? D3D_OK : D3DERR_DRIVERINTERNALERROR;
     nine_csmt_process(This);
 
     if (This->params.BehaviorFlags & D3DCREATE_FPU_PRESERVE)
         nine_setup_set_fpu(fpu_cw);
 
-    return D3D_OK;
+    return hr;
 }
 #undef GET_PCAP
 
@@ -1059,12 +1065,17 @@ NineDevice9_Reset( struct NineDevice9 *This,
     nine_device_state_clear(This);
     nine_context_clear(This);
 
+    /* Resize can leave an incomplete set of surfaces until the next reset. */
+    if (hr != D3D_OK) {
+        This->device_needs_reset = true;
+        return hr;
+    }
     NineDevice9_SetDefaultState(This, true);
     NineDevice9_SetRenderTarget(
         This, 0, (IDirect3DSurface9 *)This->swapchains[0]->buffers[0]);
     /* XXX: better use GetBackBuffer here ? */
 
-    This->device_needs_reset = (hr != D3D_OK);
+    This->device_needs_reset = false;
     return hr;
 }
 
@@ -1521,9 +1532,7 @@ NineDevice9_UpdateSurface( struct NineDevice9 *This,
         }
     }
 
-    NineSurface9_CopyMemToDefault(dst, src, pDestPoint, pSourceRect);
-
-    return D3D_OK;
+    return NineSurface9_CopyMemToDefault(dst, src, pDestPoint, pSourceRect);
 }
 
 HRESULT NINE_WINAPI
@@ -1606,10 +1615,11 @@ NineDevice9_UpdateTexture( struct NineDevice9 *This,
                                       &rect,
                                       dst->surfaces[l]->desc.Width,
                                       dst->surfaces[l]->desc.Height);
-            NineSurface9_CopyMemToDefault(dst->surfaces[l],
+            if (FAILED(NineSurface9_CopyMemToDefault(dst->surfaces[l],
                                           src->surfaces[m],
                                           (POINT *)&rect,
-                                          &rect);
+                                          &rect)))
+                return D3DERR_DRIVERINTERNALERROR;
             rect_minify_inclusive(&rect);
         }
         u_box_origin_2d(0, 0, &src->dirty_rect);
@@ -1633,10 +1643,11 @@ NineDevice9_UpdateTexture( struct NineDevice9 *This,
                                           &rect,
                                           dst->surfaces[l * 6 + z]->desc.Width,
                                           dst->surfaces[l * 6 + z]->desc.Height);
-                NineSurface9_CopyMemToDefault(dst->surfaces[l * 6 + z],
+                if (FAILED(NineSurface9_CopyMemToDefault(dst->surfaces[l * 6 + z],
                                               src->surfaces[m * 6 + z],
                                               (POINT *)&rect,
-                                              &rect);
+                                              &rect)))
+                    return D3DERR_DRIVERINTERNALERROR;
                 rect_minify_inclusive(&rect);
             }
             u_box_origin_2d(0, 0, &src->dirty_rect[z]);
@@ -1650,8 +1661,9 @@ NineDevice9_UpdateTexture( struct NineDevice9 *This,
         if (src->dirty_box.width == 0)
             return D3D_OK;
         for (l = 0; l <= last_dst_level; ++l, ++m)
-            NineVolume9_CopyMemToDefault(dst->volumes[l],
-                                         src->volumes[m], 0, 0, 0, NULL);
+            if (FAILED(NineVolume9_CopyMemToDefault(dst->volumes[l],
+                                         src->volumes[m], 0, 0, 0, NULL)))
+                return D3DERR_DRIVERINTERNALERROR;
         u_box_3d(0, 0, 0, 0, 0, 0, &src->dirty_box);
     } else{
         assert(!"invalid texture type");
@@ -1689,9 +1701,7 @@ NineDevice9_GetRenderTargetData( struct NineDevice9 *This,
 
     user_assert(src->desc.Format != D3DFMT_NULL, D3DERR_INVALIDCALL);
 
-    NineSurface9_CopyDefaultToMem(dst, src);
-
-    return D3D_OK;
+    return NineSurface9_CopyDefaultToMem(dst, src);
 }
 
 HRESULT NINE_WINAPI
@@ -1850,6 +1860,29 @@ NineDevice9_StretchRect( struct NineDevice9 *This,
         blit.dst.box.width != blit.src.box.width ||
         blit.dst.box.height != blit.src.box.height;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* GaDdiBlt: no CPU staging round trip for a same-format RT -> texture copy.
+     * Restrict the exception to distinct, unscaled, non-MSAA color resources. */
+    if (!scaled && dst_res != src_res && !dst->data_internal &&
+        dst->texture == D3DRTYPE_TEXTURE && !(dst->desc.Usage & D3DUSAGE_RENDERTARGET) &&
+        (src->desc.Usage & D3DUSAGE_RENDERTARGET) &&
+        src->desc.MultiSampleType == D3DMULTISAMPLE_NONE && dst->desc.MultiSampleType == D3DMULTISAMPLE_NONE &&
+        src->desc.Format == dst->desc.Format && blit.src.format == blit.dst.format &&
+        (src->desc.Format == D3DFMT_A8R8G8B8 || src->desc.Format == D3DFMT_X8R8G8B8) &&
+        blit.src.box.width > 0 && blit.src.box.height > 0 &&
+        blit.src.box.x >= 0 && blit.src.box.y >= 0 && blit.dst.box.x >= 0 && blit.dst.box.y >= 0 &&
+        (uint64_t)blit.src.box.x + blit.src.box.width <= src->desc.Width &&
+        (uint64_t)blit.src.box.y + blit.src.box.height <= src->desc.Height &&
+        (uint64_t)blit.dst.box.x + blit.dst.box.width <= dst->desc.Width &&
+        (uint64_t)blit.dst.box.y + blit.dst.box.height <= dst->desc.Height) {
+        nine_context_resource_copy_region(This, (struct NineUnknown *)dst,
+                                          (struct NineUnknown *)src,
+                                          dst_res, dst->level, &blit.dst.box,
+                                          src_res, src->level, &blit.src.box);
+        NineSurface9_MarkContainerDirty(dst);
+        return D3D_OK;
+    }
+#endif
     user_assert(!scaled || dst != src, D3DERR_INVALIDCALL);
     user_assert(!scaled ||
                 !NineSurface9_IsOffscreenPlain(dst), D3DERR_INVALIDCALL);
@@ -2743,7 +2776,7 @@ NineDevice9_GetTextureStageState( struct NineDevice9 *This,
     user_assert(!This->pure, D3DERR_INVALIDCALL);
     user_assert(pValue != NULL, D3DERR_INVALIDCALL);
     user_assert(Stage < ARRAY_SIZE(state->ff.tex_stage), D3DERR_INVALIDCALL);
-    user_assert(Type < ARRAY_SIZE(state->ff.tex_stage[0]), D3DERR_INVALIDCALL);
+    user_assert((unsigned)Type < ARRAY_SIZE(state->ff.tex_stage[0]) && Type != 0, D3DERR_INVALIDCALL);
 
     *pValue = state->ff.tex_stage[Stage][Type];
 
@@ -2762,13 +2795,17 @@ NineDevice9_SetTextureStageState( struct NineDevice9 *This,
     nine_dump_D3DTSS_value(DBG_FF, Type, Value);
 
     user_assert(Stage < ARRAY_SIZE(state->ff.tex_stage), D3DERR_INVALIDCALL);
-    user_assert(Type < ARRAY_SIZE(state->ff.tex_stage[0]), D3DERR_INVALIDCALL);
+    user_assert((unsigned)Type < ARRAY_SIZE(state->ff.tex_stage[0]) && Type != 0, D3DERR_INVALIDCALL);
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    if (!This->is_recording && state->ff.tex_stage[Stage][Type] == Value)
+        return D3D_OK;
+#endif
     state->ff.tex_stage[Stage][Type] = Value;
 
     if (unlikely(This->is_recording)) {
         state->changed.group |= NINE_STATE_FF_PS_CONSTS;
-        state->ff.changed.tex_stage[Stage][Type / 32] |= 1 << (Type % 32);
+        state->ff.changed.tex_stage[Stage][Type / 32] |= 1u << (Type % 32);
     } else
         nine_context_set_texture_stage_state(This, Stage, Type, Value);
 
@@ -2788,6 +2825,7 @@ NineDevice9_GetSamplerState( struct NineDevice9 *This,
                 (Sampler >= D3DVERTEXTEXTURESAMPLER0 &&
                  Sampler <= D3DVERTEXTEXTURESAMPLER3), D3DERR_INVALIDCALL);
 
+    user_assert((unsigned)Type < D3DSAMP_COUNT && Type != 0, D3DERR_INVALIDCALL);
     if (Sampler >= D3DDMAPSAMPLER)
         Sampler = Sampler - D3DDMAPSAMPLER + NINE_MAX_SAMPLERS_PS;
 
@@ -2811,6 +2849,7 @@ NineDevice9_SetSamplerState( struct NineDevice9 *This,
                 (Sampler >= D3DVERTEXTEXTURESAMPLER0 &&
                  Sampler <= D3DVERTEXTEXTURESAMPLER3), D3DERR_INVALIDCALL);
 
+    user_assert((unsigned)Type < D3DSAMP_COUNT && Type != 0, D3DERR_INVALIDCALL);
     if (Sampler >= D3DDMAPSAMPLER)
         Sampler = Sampler - D3DDMAPSAMPLER + NINE_MAX_SAMPLERS_PS;
 
@@ -2970,14 +3009,20 @@ NineDevice9_GetNPatchMode( struct NineDevice9 *This )
 }
 
 /* TODO: only go through dirty textures */
-static void
+static HRESULT
 validate_textures(struct NineDevice9 *device)
 {
     struct NineBaseTexture9 *tex, *ptr;
     LIST_FOR_EACH_ENTRY_SAFE(tex, ptr, &device->update_textures, list) {
         list_delinit(&tex->list);
-        NineBaseTexture9_Validate(tex);
+        HRESULT hr = NineBaseTexture9_Validate(tex);
+        if (FAILED(hr)) {
+            if (list_is_empty(&tex->list))
+                list_add(&tex->list, &device->update_textures);
+            return hr;
+        }
     }
+    return D3D_OK;
 }
 
 static void
@@ -2990,12 +3035,15 @@ update_managed_buffers(struct NineDevice9 *device)
     }
 }
 
-static void
+static HRESULT
 NineBeforeDraw( struct NineDevice9 *This )
 {
     /* Upload Managed dirty content */
-    validate_textures(This); /* may clobber state */
+    HRESULT hr = validate_textures(This); /* may clobber state */
+    if (FAILED(hr))
+        return hr;
     update_managed_buffers(This);
+    return D3D_OK;
 }
 
 static void
@@ -3064,7 +3112,9 @@ NineDevice9_DrawPrimitive( struct NineDevice9 *This,
         }
     }
 
-    NineBeforeDraw(This);
+    HRESULT upload_hr = NineBeforeDraw(This);
+    if (FAILED(upload_hr))
+        return upload_hr;
     nine_context_draw_primitive(This, PrimitiveType, StartVertex, PrimitiveCount);
     NineAfterDraw(This);
 
@@ -3111,7 +3161,9 @@ NineDevice9_DrawIndexedPrimitive( struct NineDevice9 *This,
         }
     }
 
-    NineBeforeDraw(This);
+    HRESULT upload_hr = NineBeforeDraw(This);
+    if (FAILED(upload_hr))
+        return upload_hr;
     nine_context_draw_indexed_primitive(This, PrimitiveType, BaseVertexIndex,
                                         MinVertexIndex, NumVertices, StartIndex,
                                         PrimitiveCount);
@@ -3142,14 +3194,27 @@ NineDevice9_DrawPrimitiveUP( struct NineDevice9 *This,
                 D3DERR_INVALIDCALL);
     user_assert(PrimitiveCount, D3D_OK);
 
+    if (PrimitiveCount > This->caps.MaxPrimitiveCount)
+        return D3DERR_INVALIDCALL;
+    const unsigned count = prim_count_to_vertex_count(PrimitiveType, PrimitiveCount);
+    const uint64_t bytes = (uint64_t)count * VertexStreamZeroStride;
+    if (!bytes || bytes > INT32_MAX)
+        return D3DERR_INVALIDCALL;
+
+    HRESULT upload_hr = NineBeforeDraw(This);
+    if (FAILED(upload_hr))
+        return upload_hr;
+
     u_upload_data(This->vertex_uploader,
                   0,
-                  (prim_count_to_vertex_count(PrimitiveType, PrimitiveCount)) * VertexStreamZeroStride,
+                  (unsigned)bytes,
                   1,
                   pVertexStreamZeroData,
                   &buffer_offset,
                   &resource);
     u_upload_unmap(This->vertex_uploader);
+    if (!resource)
+        return D3DERR_OUTOFVIDEOMEMORY;
 
     /* Optimization to skip changing the bound vertex buffer data
      * for consecutive DrawPrimitiveUp with identical VertexStreamZeroStride */
@@ -3162,7 +3227,6 @@ NineDevice9_DrawPrimitiveUP( struct NineDevice9 *This,
                                          buffer_offset, VertexStreamZeroStride);
     pipe_resource_reference(&resource, NULL);
 
-    NineBeforeDraw(This);
     nine_context_draw_primitive(This, PrimitiveType, StartVertex, PrimitiveCount);
     NineAfterDraw(This);
 
@@ -3202,31 +3266,64 @@ NineDevice9_DrawIndexedPrimitiveUP( struct NineDevice9 *This,
                 IndexDataFormat == D3DFMT_INDEX32, D3DERR_INVALIDCALL);
     user_assert(PrimitiveCount, D3D_OK);
 
-    base = MinVertexIndex * VertexStreamZeroStride;
-    vbuf.is_user_buffer = false;
-    vbuf.buffer.resource = NULL;
-    u_upload_data(This->vertex_uploader,
-                  base,
-                  NumVertices * VertexStreamZeroStride, /* XXX */
-                  64,
-                  (const uint8_t *)pVertexStreamZeroData + base,
-                  &vbuf.buffer_offset,
-                  &vbuf.buffer.resource);
-    u_upload_unmap(This->vertex_uploader);
-    /* Won't be used: */
-    vbuf.buffer_offset -= base;
+    if (PrimitiveCount > This->caps.MaxPrimitiveCount)
+        return D3DERR_INVALIDCALL;
+    const unsigned index_count = prim_count_to_vertex_count(PrimitiveType, PrimitiveCount);
+    const uint64_t vertex_bytes = (uint64_t)NumVertices * VertexStreamZeroStride;
+    const uint64_t index_bytes = (uint64_t)index_count * index_size;
+    const uint64_t first_byte = (uint64_t)MinVertexIndex * VertexStreamZeroStride;
+    /* pipe_box uses signed coordinates. Check before narrowing or aligning. */
+    if (!vertex_bytes || !index_bytes || first_byte > INT32_MAX ||
+        vertex_bytes > INT32_MAX - first_byte || index_bytes > INT32_MAX)
+        return D3DERR_INVALIDCALL;
+
+    HRESULT upload_hr = NineBeforeDraw(This);
+    if (FAILED(upload_hr))
+        return upload_hr;
 
     unsigned index_offset = 0;
-    u_upload_data(This->pipe_secondary->stream_uploader,
-                  0,
-                  (prim_count_to_vertex_count(PrimitiveType, PrimitiveCount)) * index_size,
-                  64,
-                  pIndexData,
-                  &index_offset,
-                  &ibuf);
-    u_upload_unmap(This->pipe_secondary->stream_uploader);
+    base = (unsigned)first_byte;
+    vbuf.is_user_buffer = false;
+    vbuf.buffer.resource = NULL;
 
-    NineBeforeDraw(This);
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* SVGA creates a 1 MiB stream uploader with both VERTEX and INDEX
+     * bindings. Pack small UP draws into one mapped range. Keep the
+     * index start aligned and the vertex offset relative to vertex zero. */
+    const unsigned index_start = align((unsigned)vertex_bytes, 64);
+    if ((uint64_t)align(base, 64) + index_start + index_bytes <= 1024 * 1024) {
+        void *map = NULL;
+        u_upload_alloc(This->vertex_uploader, base, index_start + (unsigned)index_bytes,
+                       64, &vbuf.buffer_offset, &vbuf.buffer.resource, &map);
+        if (!map)
+            return D3DERR_OUTOFVIDEOMEMORY;
+
+        memcpy(map, (const uint8_t *)pVertexStreamZeroData + base, (size_t)vertex_bytes);
+        memset((uint8_t *)map + (size_t)vertex_bytes, 0, index_start - (size_t)vertex_bytes);
+        memcpy((uint8_t *)map + index_start, pIndexData, (size_t)index_bytes);
+        u_upload_unmap(This->vertex_uploader);
+        index_offset = vbuf.buffer_offset + index_start;
+        pipe_resource_reference(&ibuf, vbuf.buffer.resource);
+    } else
+#endif
+    {
+        u_upload_data(This->vertex_uploader, base, (unsigned)vertex_bytes,
+                      64, (const uint8_t *)pVertexStreamZeroData + base,
+                      &vbuf.buffer_offset, &vbuf.buffer.resource);
+        u_upload_unmap(This->vertex_uploader);
+        if (!vbuf.buffer.resource)
+            return D3DERR_OUTOFVIDEOMEMORY;
+
+        u_upload_data(This->pipe_secondary->stream_uploader, 0, (unsigned)index_bytes,
+                      64, pIndexData, &index_offset, &ibuf);
+        u_upload_unmap(This->pipe_secondary->stream_uploader);
+        if (!ibuf) {
+            pipe_vertex_buffer_unreference(&vbuf);
+            return D3DERR_OUTOFVIDEOMEMORY;
+        }
+    }
+    vbuf.buffer_offset -= base;
+
     nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf(This, PrimitiveType,
                                                            MinVertexIndex,
                                                            NumVertices,

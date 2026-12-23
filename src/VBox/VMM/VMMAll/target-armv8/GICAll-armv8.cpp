@@ -63,6 +63,7 @@
 *********************************************************************************************************************************/
 #define LOG_GROUP LOG_GROUP_DEV_GIC
 #include "GICInternal.h"
+#include <iprt/asm.h>
 #include <VBox/vmm/vmcc.h>
 #include <VBox/vmm/vmcpuset.h>
 #include <VBox/vmm/pdmapi.h>        /* PDMR3HasLoadedState */
@@ -673,22 +674,19 @@ static uint16_t gicReDistGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t
                 bmIntr &= ~pGicCpu->bmIntrGroup[i];
 
             /* Among the collected interrupts, pick the one with the highest, non-idle priority. */
-            uint16_t idxIntrInElement = 0;
+            /* Visit set bits in the same order, preserving priority ties. */
             while (bmIntr)
             {
-                if (bmIntr & RT_BIT_32(0))
+                unsigned const idxIntrInElement = ASMBitFirstSetU32(bmIntr) - 1;
+                bmIntr &= bmIntr - 1;
+                uint16_t const cIntrsPerElement = sizeof(bmIntr) * 8;
+                uint16_t const idxPending       = i * cIntrsPerElement + idxIntrInElement;
+                Assert(idxPending < RT_ELEMENTS(pGicCpu->abIntrPriority));
+                if (pGicCpu->abIntrPriority[idxPending] < bPriority)
                 {
-                    uint16_t const cIntrsPerElement = sizeof(bmIntr) * 8;
-                    uint16_t const idxPending       = i * cIntrsPerElement + idxIntrInElement;
-                    Assert(idxPending < RT_ELEMENTS(pGicCpu->abIntrPriority));
-                    if (pGicCpu->abIntrPriority[idxPending] < bPriority)
-                    {
-                        idxHighest = idxPending;
-                        bPriority  = pGicCpu->abIntrPriority[idxPending];
-                    }
+                    idxHighest = idxPending;
+                    bPriority  = pGicCpu->abIntrPriority[idxPending];
                 }
-                bmIntr >>= 1;
-                ++idxIntrInElement;
             }
         }
         if (idxHighest != UINT16_MAX)
@@ -709,7 +707,7 @@ static uint16_t gicReDistGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t
     {
         PPDMDEVINS pDevIns = VMCPU_TO_DEVINS(pVCpu);
         PCGICDEV   pGicDev = PDMDEVINS_2_DATA(pDevIns, PCGICDEV);
-        if (pGicDev->fEnableLpis)
+        if (pGicDev->fEnableLpis && (fIntrGroupMask & GIC_INTR_GROUP_1NS))
         {
             uint16_t idxHighest = UINT16_MAX;
             for (uint16_t i = 0; i < RT_ELEMENTS(pGicCpu->LpiPending.au64); i++)
@@ -767,6 +765,28 @@ static uint16_t gicReDistGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t
 }
 
 
+/** One-of-N delivery ignores the affinity fields. Use the INTID as a
+ * stable starting point so unrelated SPIs need not all wake CPU 0. The GIC
+ * lock protects both selection and IAR. Do not cache a masked CPU. */
+static bool gicDistIrmTargetsCpu(PCGICDEV pGicDev, PCVMCPUCC pVCpu, uint16_t idxIntr)
+{
+    PCVMCC const pVM = pVCpu->CTX_SUFF(pVM);
+    bool const fGroup0 = !gicBitmapGetBit(&pGicDev->IntrGroup.au32[0], idxIntr);
+    uint32_t const fGroup = fGroup0 ? GIC_INTR_GROUP_0 : (GIC_INTR_GROUP_1NS | GIC_INTR_GROUP_1S);
+    uint32_t idCpu = gicDistGetIntIdFromIndex(idxIntr) % pVM->cCpus;
+    for (uint32_t i = 0; i < pVM->cCpus; ++i)
+    {
+        PCGICCPU const pCandidate = VMCPU_TO_GICCPU(pVM->CTX_SUFF(apCpus)[idCpu]);
+        if (   (pCandidate->fIntrGroupMask & pGicDev->fIntrGroupMask & fGroup)
+            && gicReDistIsSufficientPriority(pCandidate, pGicDev->abIntrPriority[idxIntr], fGroup0))
+            return idCpu == pVCpu->idCpu;
+        if (++idCpu == pVM->cCpus)
+            idCpu = 0;
+    }
+    return false;
+}
+
+
 /**
  * Get the highest priority pending interrupt from the distributor that could be
  * routed to the given VCPU.
@@ -791,6 +811,8 @@ static uint16_t gicDistGetHighestPriorityPendingIntr(PCGICDEV pGicDev, PCVMCPUCC
     for (uint16_t i = 0; i < RT_ELEMENTS(pGicDev->IntrPending.au64); i++)
     {
         /* Collect interrupts that are pending, enabled and inactive. */
+        if (!pGicDev->IntrEnabled.au64[i])
+            continue;
         uint64_t const bmIntrPending = gicDistGetPendingIntrAt64(pGicDev, i);
         uint64_t       bmIntr        = (bmIntrPending & pGicDev->IntrEnabled.au64[i]) & ~pGicDev->IntrActive.au64[i];
 
@@ -801,23 +823,22 @@ static uint16_t gicDistGetHighestPriorityPendingIntr(PCGICDEV pGicDev, PCVMCPUCC
             bmIntr &= ~pGicDev->IntrGroup.au64[i];
 
         /* Among the collected interrupts, pick the highest priority pending interrupt that can be routed to the target VCPU. */
-        uint16_t idxIntrInElement = 0;
+        /* Visit set bits in the same order, preserving priority ties. */
         while (bmIntr)
         {
-            if (bmIntr & RT_BIT_64(0))
+            unsigned const idxIntrInElement = ASMBitFirstSetU64(bmIntr) - 1;
+            bmIntr &= bmIntr - 1;
+            uint16_t const cIntrsPerElement = sizeof(bmIntr) * 8;
+            uint16_t const idxPending       = i * cIntrsPerElement + idxIntrInElement;
+            Assert(idxPending < RT_ELEMENTS(pGicDev->abIntrPriority));
+            if (   pGicDev->abIntrPriority[idxPending] < bPriority
+                && (gicBitmapGetBit(&pGicDev->IntrRoutingMode.au32[0], idxPending)
+                    ? gicDistIrmTargetsCpu(pGicDev, pVCpu, idxPending)
+                    : pGicDev->au32IntrRouting[idxPending] == pVCpu->idCpu))
             {
-                uint16_t const cIntrsPerElement = sizeof(bmIntr) * 8;
-                uint16_t const idxPending       = i * cIntrsPerElement + idxIntrInElement;
-                Assert(idxPending < RT_ELEMENTS(pGicDev->abIntrPriority));
-                if (   pGicDev->abIntrPriority[idxPending] < bPriority
-                    && pGicDev->au32IntrRouting[idxPending] == pVCpu->idCpu)
-                {
-                    idxIntr   = idxPending;
-                    bPriority = pGicDev->abIntrPriority[idxPending];
-                }
+                idxIntr   = idxPending;
+                bPriority = pGicDev->abIntrPriority[idxPending];
             }
-            bmIntr >>= 1;
-            ++idxIntrInElement;
         }
     }
     if (idxIntr != UINT16_MAX)
@@ -852,6 +873,13 @@ static uint16_t gicDistGetHighestPriorityPendingIntr(PCGICDEV pGicDev, PCVMCPUCC
 }
 
 
+/* ICC_IGRPEN writes change just one independent enable bit. */
+static uint32_t gicSetGroupEnable(uint32_t fOld, uint32_t fGroup, bool fEnabled)
+{
+    return (fOld & ~fGroup) | (fEnabled ? fGroup : 0);
+}
+
+
 /**
  * Updates the internal IRQ state of the redistributor and sets or clears the
  * appropriate force action flags.
@@ -866,47 +894,33 @@ static VBOXSTRICTRC gicReDistUpdateIrqState(PVMCPUCC pVCpu)
     PPDMDEVINS pDevIns = VMCPU_TO_DEVINS(pVCpu);
     PCGICDEV   pGicDev = PDMDEVINS_2_DATA(pDevIns, PCGICDEV);
 
-    /* Redistributor. */
     bool fIrq = false;
     bool fFiq = false;
+    if (pGicCpu->bIntrPriorityMask && pGicCpu->abRunningPriorities[pGicCpu->idxRunningPriority])
     {
-        uint32_t const fIntrGroupMask = pGicCpu->fIntrGroupMask;
-        if (   fIntrGroupMask
-            && pGicCpu->bIntrPriorityMask
-            && pGicCpu->abRunningPriorities[pGicCpu->idxRunningPriority])
+        /* Group 0 and group 1 use different binary points. A masked or
+         * non-preempting FIQ must not hide a deliverable timer IRQ. */
+        uint32_t fGroups = pGicCpu->fIntrGroupMask & pGicDev->fIntrGroupMask;
+        while (fGroups)
         {
-            GICINTR Intr;
-            gicReDistGetHighestPriorityPendingIntr(pVCpu, fIntrGroupMask, &Intr);
-            if (Intr.uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT)
-            {
-                bool const fGroup0 = RT_BOOL(fIntrGroupMask & GIC_INTR_GROUP_0);
-                bool const fSufficientPriority = gicReDistIsSufficientPriority(pGicCpu, Intr.bPriority, fGroup0);
-                if (fSufficientPriority)
-                {
-                    fFiq |= RT_BOOL(fIntrGroupMask & Intr.fIntrGroupMask & GIC_INTR_GROUP_0);
-                    fIrq |= RT_BOOL(fIntrGroupMask & Intr.fIntrGroupMask & (GIC_INTR_GROUP_1S | GIC_INTR_GROUP_1NS));
-                }
-            }
-        }
-    }
+            bool const fGroup0 = RT_BOOL(fGroups & GIC_INTR_GROUP_0);
+            uint32_t const fGroup = fGroup0 ? GIC_INTR_GROUP_0 : fGroups;
+            fGroups &= ~fGroup;
 
-    /* Distributor. */
-    {
-        uint32_t const fIntrGroupMask = pGicDev->fIntrGroupMask;
-        if (fIntrGroupMask)
-        {
             GICINTR Intr;
-            gicDistGetHighestPriorityPendingIntr(pGicDev, pVCpu, fIntrGroupMask, &Intr);
-            if (Intr.uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT)
+            gicReDistGetHighestPriorityPendingIntr(pVCpu, fGroup, &Intr);
+            bool fPending =    Intr.uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT
+                            && gicReDistIsSufficientPriority(pGicCpu, Intr.bPriority, fGroup0);
+            if (!fPending)
             {
-                bool const fGroup0 = RT_BOOL(fIntrGroupMask & GIC_INTR_GROUP_0);
-                bool const fSufficientPriority = gicReDistIsSufficientPriority(pGicCpu, Intr.bPriority, fGroup0);
-                if (fSufficientPriority)
-                {
-                    fFiq |= RT_BOOL(fIntrGroupMask & Intr.fIntrGroupMask & GIC_INTR_GROUP_0);
-                    fIrq |= RT_BOOL(fIntrGroupMask & Intr.fIntrGroupMask & (GIC_INTR_GROUP_1S | GIC_INTR_GROUP_1NS));
-                }
+                gicDistGetHighestPriorityPendingIntr(pGicDev, pVCpu, fGroup, &Intr);
+                fPending =    Intr.uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT
+                           && gicReDistIsSufficientPriority(pGicCpu, Intr.bPriority, fGroup0);
             }
+            if (fGroup0)
+                fFiq = fPending;
+            else
+                fIrq = fPending;
         }
     }
 
@@ -929,6 +943,41 @@ static VBOXSTRICTRC gicDistUpdateIrqState(PCVMCC pVM)
         gicReDistUpdateIrqState(pVCpu);
     VMCC_FOR_EACH_VMCPU_END(pVM);
     return VINF_SUCCESS;
+}
+
+
+/** Priority, group or preemption changes on one CPU can move a pending
+ * one-of-N SPI to or from another CPU. Re-evaluate all lines only when such
+ * a move is possible. Fixed routes retain their local update path. */
+static VBOXSTRICTRC gicUpdateCpuEligibility(PVMCPUCC pVCpu, PCGICDEV pGicDev)
+{
+    PCVMCC const pVM = pVCpu->CTX_SUFF(pVM);
+    if (pVM->cCpus > 1)
+        for (uint16_t i = 0; i < RT_ELEMENTS(pGicDev->IntrRoutingMode.au64); ++i)
+        {
+            uint64_t const bmIrm = pGicDev->IntrRoutingMode.au64[i];
+            if (   bmIrm
+                && (bmIrm & pGicDev->IntrEnabled.au64[i] & ~pGicDev->IntrActive.au64[i] & gicDistGetPendingIntrAt64(pGicDev, i)))
+                return gicDistUpdateIrqState(pVM);
+        }
+    return gicReDistUpdateIrqState(pVCpu);
+}
+
+
+/** Called under the GIC lock. Only a fixed SPI's target can observe the level
+ * change. For ACK/EOI the issuing CPU's running priority also changed. If the
+ * route changed while active, or isn't a single valid CPU, refresh everyone. */
+static VBOXSTRICTRC gicDistUpdateSpiState(PCVMCC pVM, PCGICDEV pGicDev, uint16_t idxIntr, PVMCPUCC pIssuer)
+{
+    AssertReturn(idxIntr < RT_ELEMENTS(pGicDev->au32IntrRouting), VERR_BUFFER_OVERFLOW);
+    uint32_t const idTarget = pGicDev->au32IntrRouting[idxIntr];
+    if (   pGicDev->fAffRouting
+        && idTarget < pVM->cCpus
+        && (!pIssuer || pIssuer->idCpu == idTarget)
+        && !gicBitmapGetBit(&pGicDev->IntrRoutingMode.au32[0], idxIntr))
+        return pIssuer ? gicUpdateCpuEligibility(pIssuer, pGicDev)
+                       : gicReDistUpdateIrqState(pVM->CTX_SUFF(apCpus)[idTarget]);
+    return gicDistUpdateIrqState(pVM);
 }
 
 
@@ -1004,74 +1053,55 @@ static void gicReDistReadLpiPendingTableFromMem(PPDMDEVINS pDevIns, PVMCPU pVCpu
 }
 
 
-/**
- * Reads the distributor's interrupt routing register (GICD_IROUTER).
- *
- * @returns Strict VBox status code.
- * @param   pGicDev     The GIC distributor state.
- * @param   idxReg      The index of the register in the GICD_IROUTER range.
- * @param   puValue     Where to store the register's value.
- */
-static VBOXSTRICTRC gicDistReadIntrRoutingReg(PCGICDEV pGicDev, uint16_t idxReg, uint32_t *puValue)
+/** IOM splits 64-bit accesses into DWORDs. Both halves have the same
+ * interrupt index. The standard range starts at INTID 32, the extended
+ * range at index 1024. */
+static uint16_t gicDistRoutingIndex(uint16_t offReg)
 {
-    /* When affinity routing is disabled, reads return 0. */
-    Assert(pGicDev->fAffRouting);
+    if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERn_OFF_START, GIC_DIST_REG_IROUTERn_RANGE_SIZE))
+        return GIC_INTID_RANGE_SPI_START + (offReg - GIC_DIST_REG_IROUTERn_OFF_START) / sizeof(uint64_t);
+    if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERnE_OFF_START, GIC_DIST_REG_IROUTERnE_RANGE_SIZE))
+        return gicDistGetIndexFromIntId(GIC_INTID_RANGE_EXT_SPI_START) + (offReg - GIC_DIST_REG_IROUTERnE_OFF_START) / sizeof(uint64_t);
+    return UINT16_MAX;
+}
 
-    /* Hardware does not map the first 32 registers (corresponding to SGIs and PPIs). */
-    idxReg += GIC_INTID_RANGE_SPI_START;
+
+/** Reads one DWORD of GICD_IROUTER. */
+static VBOXSTRICTRC gicDistReadIntrRoutingReg(PCGICDEV pGicDev, uint16_t idxReg, bool fHigh, uint32_t *puValue)
+{
+    Assert(pGicDev->fAffRouting);
     AssertReturn(idxReg < RT_ELEMENTS(pGicDev->au32IntrRouting), VERR_BUFFER_OVERFLOW);
-    Assert(idxReg < sizeof(pGicDev->IntrRoutingMode.au32) * 8);
-    if (!(idxReg % 2))
-    {
-        /* Lower 32-bits. */
-        uint8_t const fIrm = gicBitmapGetBit(&pGicDev->IntrRoutingMode.au32[0], idxReg);
-        *puValue = GIC_DIST_REG_IROUTERn_SET(fIrm, pGicDev->au32IntrRouting[idxReg]);
-    }
+    if (fHigh)
+        *puValue = pGicDev->au32IntrRouting[idxReg] >> 24;
     else
     {
-        /* Upper 32-bits. */
-        *puValue = pGicDev->au32IntrRouting[idxReg] >> 24;
+        uint32_t const fIrm = gicBitmapGetBit(&pGicDev->IntrRoutingMode.au32[0], idxReg);
+        *puValue = GIC_DIST_REG_IROUTERn_SET(fIrm, pGicDev->au32IntrRouting[idxReg] & 0x00ffffff);
     }
-
     LogFlowFunc(("idxReg=%#x read %#x\n", idxReg, *puValue));
     return VINF_SUCCESS;
 }
 
 
-/**
- * Writes the distributor's interrupt routing register (GICD_IROUTER).
- *
- * @returns Strict VBox status code.
- * @param   pGicDev     The GIC distributor state.
- * @param   idxReg      The index of the register in the GICD_IROUTER range.
- * @param   uValue      The value to write to the register.
- */
-static VBOXSTRICTRC gicDistWriteIntrRoutingReg(PGICDEV pGicDev, uint16_t idxReg, uint32_t uValue)
+/** Writes one DWORD of GICD_IROUTER. Withdraw a pending interrupt from the
+ * old target and reconsider it at the new one before releasing the lock. */
+static VBOXSTRICTRC gicDistWriteIntrRoutingReg(PCVMCC pVM, PGICDEV pGicDev, uint16_t idxReg, bool fHigh, uint32_t uValue)
 {
-    /* When affinity routing is disabled, writes are ignored. */
     Assert(pGicDev->fAffRouting);
-
-    AssertMsgReturn(idxReg < RT_ELEMENTS(pGicDev->au32IntrRouting), ("idxReg=%u\n", idxReg), VERR_BUFFER_OVERFLOW);
-    Assert(idxReg < sizeof(pGicDev->IntrRoutingMode) * 8);
-    if (!(idxReg % 2))
-    {
-        /* Lower 32-bits. */
-        bool const fIrm = GIC_DIST_REG_IROUTERn_IRM_GET(uValue);
-        if (fIrm)
-            gicBitmapPutBit(&pGicDev->IntrRoutingMode.au32[0], idxReg, true /* fSet */);
-        else
-            gicBitmapPutBit(&pGicDev->IntrRoutingMode.au32[0], idxReg, false /* fSet */);
-        uint32_t const fAff3 = pGicDev->au32IntrRouting[idxReg] & 0xff000000;
-        pGicDev->au32IntrRouting[idxReg] = fAff3 | (uValue & 0x00ffffff);
-    }
+    AssertReturn(idxReg < RT_ELEMENTS(pGicDev->au32IntrRouting), VERR_BUFFER_OVERFLOW);
+    uint32_t const uOld = pGicDev->au32IntrRouting[idxReg];
+    bool fModeChanged = false;
+    if (fHigh)
+        pGicDev->au32IntrRouting[idxReg] = (uValue << 24) | (uOld & 0x00ffffff);
     else
     {
-        /* Upper 32-bits. */
-        uint32_t const fAffOthers = pGicDev->au32IntrRouting[idxReg] & 0x00ffffff;
-        pGicDev->au32IntrRouting[idxReg] = (uValue << 24) | fAffOthers;
+        fModeChanged = gicBitmapPutBit(&pGicDev->IntrRoutingMode.au32[0], idxReg, GIC_DIST_REG_IROUTERn_IRM_GET(uValue));
+        pGicDev->au32IntrRouting[idxReg] = (uOld & 0xff000000) | (uValue & 0x00ffffff);
     }
-
     LogFlowFunc(("idxReg=%#x written %#x\n", idxReg, pGicDev->au32IntrRouting[idxReg]));
+    if (   (fModeChanged || uOld != pGicDev->au32IntrRouting[idxReg])
+        && gicBitmapGetBit(&pGicDev->IntrEnabled.au32[0], idxReg))
+        return gicDistUpdateIrqState(pVM);
     return VINF_SUCCESS;
 }
 
@@ -1944,7 +1974,8 @@ static uint16_t gicGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t fIntr
     PGICDEV    pGicDev = PDMDEVINS_2_DATA(pDevIns, PGICDEV);
 
     uint16_t uIntId;
-    if (   pGicCpu->bIntrPriorityMask
+    if (   (pGicCpu->fIntrGroupMask & pGicDev->fIntrGroupMask & fIntrGroupMask)
+        && pGicCpu->bIntrPriorityMask
         && pGicCpu->abRunningPriorities[pGicCpu->idxRunningPriority])
     {
         GICINTR IntrRedist;
@@ -1953,7 +1984,6 @@ static uint16_t gicGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t fIntr
         GICINTR IntrDist;
         gicDistGetHighestPriorityPendingIntr(pGicDev, pVCpu, fIntrGroupMask, &IntrDist);
 
-        /* Get the interrupt ID of the highest priority pending interrupt if any. */
         PGICINTR pHighestIntr = IntrRedist.bPriority < IntrDist.bPriority ? &IntrRedist : &IntrDist;
         uIntId = pHighestIntr->uIntId;
 
@@ -1990,10 +2020,10 @@ static uint16_t gicGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t fIntr
     }
 
     /* Ensure that if no interrupt is pending, the idle priority is returned. */
-    Assert(uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT || pIntr->bPriority == GIC_IDLE_PRIORITY);
+    Assert(uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT || !pIntr || pIntr->bPriority == GIC_IDLE_PRIORITY);
 
     /* Ensure that if no interrupt is pending, the index is invalid. */
-    Assert(uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT || pIntr->idxIntr == UINT16_MAX);
+    Assert(uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT || !pIntr || pIntr->idxIntr == UINT16_MAX);
 
     LogFlowFunc(("uIntId=%u fIntrGroupMask=%#RX32\n", uIntId, fIntrGroupMask));
     return uIntId;
@@ -2099,7 +2129,7 @@ static uint16_t gicAckHighestPriorityPendingIntr(PVMCPUCC pVCpu, uint32_t fIntrG
         Assert(!GIC_IS_INTR_SGI(uIntId) || fEdgeTriggered);
 
         gicReDistSetActiveIntrPriority(pGicCpu, uIntId, bIntrPriority, fIntrGroupMask);
-        gicReDistUpdateIrqState(pVCpu);
+        gicUpdateCpuEligibility(pVCpu, pGicDev);
         STAM_COUNTER_INC(&pVCpu->gic.s.StatIntrAck);
     }
     else if (uIntId < GIC_INTID_RANGE_LPI_START)
@@ -2116,7 +2146,7 @@ static uint16_t gicAckHighestPriorityPendingIntr(PVMCPUCC pVCpu, uint32_t fIntrG
             gicBitmapPutBit(&pGicDev->IntrPending.au32[0], idxIntr, false /* fSet */);
 
         gicReDistSetActiveIntrPriority(pGicCpu, uIntId, bIntrPriority, fIntrGroupMask);
-        gicDistUpdateIrqState(pVCpu->CTX_SUFF(pVM));
+        gicDistUpdateSpiState(pVCpu->CTX_SUFF(pVM), pGicDev, idxIntr, pVCpu);
         STAM_COUNTER_INC(&pVCpu->gic.s.StatIntrAck);
     }
     else if (GIC_IS_INTR_LPI(uIntId))
@@ -2124,7 +2154,7 @@ static uint16_t gicAckHighestPriorityPendingIntr(PVMCPUCC pVCpu, uint32_t fIntrG
         /* LPIs are always edge-triggered, mark the interrupt as no longer pending. */
         gicReDistUpdateLpiPending(pVCpu, uIntId, false /* fAsserted */);
         gicReDistSetActiveIntrPriority(pGicCpu, uIntId, bIntrPriority, fIntrGroupMask);
-        gicReDistUpdateIrqState(pVCpu);
+        gicUpdateCpuEligibility(pVCpu, pGicDev);
         STAM_COUNTER_INC(&pVCpu->gic.s.StatIntrAck);
     }
     else
@@ -2150,28 +2180,9 @@ DECLINLINE(VBOXSTRICTRC) gicDistReadRegister(PPDMDEVINS pDevIns, PVMCPUCC pVCpu,
     VMCPU_ASSERT_EMT(pVCpu); RT_NOREF(pVCpu);
     PGICDEV pGicDev = PDMDEVINS_2_DATA(pDevIns, PGICDEV);
 
-    /*
-     * 64-bit registers.
-     */
-    {
-        /*
-         * GICD_IROUTER<n> and GICD_IROUTER<n>E.
-         */
-        uint16_t const cbReg = sizeof(uint64_t);
-        if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERn_OFF_START, GIC_DIST_REG_IROUTERn_RANGE_SIZE))
-        {
-            /* Hardware does not map the first 32 registers (corresponding to SGIs and PPIs). */
-            uint16_t const idxExt = GIC_INTID_RANGE_SPI_START;
-            uint16_t const idxReg = idxExt + (offReg - GIC_DIST_REG_IROUTERn_OFF_START) / cbReg;
-            return gicDistReadIntrRoutingReg(pGicDev, idxReg, puValue);
-        }
-        if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERnE_OFF_START, GIC_DIST_REG_IROUTERnE_RANGE_SIZE))
-        {
-            uint16_t const idxExt = RT_ELEMENTS(pGicDev->au32IntrRouting) / 2;
-            uint16_t const idxReg = idxExt + (offReg - GIC_DIST_REG_IROUTERnE_OFF_START) / cbReg;
-            return gicDistReadIntrRoutingReg(pGicDev, idxReg, puValue);
-        }
-    }
+    uint16_t const idxRoute = gicDistRoutingIndex(offReg);
+    if (idxRoute != UINT16_MAX)
+        return gicDistReadIntrRoutingReg(pGicDev, idxRoute, RT_BOOL(offReg & 4), puValue);
 
     /*
      * 32-bit registers.
@@ -2379,29 +2390,9 @@ DECLINLINE(VBOXSTRICTRC) gicDistWriteRegister(PPDMDEVINS pDevIns, PVMCPUCC pVCpu
     PGICDEV pGicDev = PDMDEVINS_2_DATA(pDevIns, PGICDEV);
     PVMCC   pVM     = PDMDevHlpGetVM(pDevIns);
 
-    /*
-     * 64-bit registers.
-     */
-    {
-        /*
-         * GICD_IROUTER<n> and GICD_IROUTER<n>E.
-         */
-        uint16_t const cbReg = sizeof(uint64_t);
-        if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERn_OFF_START, GIC_DIST_REG_IROUTERn_RANGE_SIZE))
-        {
-            /* Hardware does not map the first 32 registers (corresponding to SGIs and PPIs). */
-            uint16_t const idxExt = GIC_INTID_RANGE_SPI_START;
-            uint16_t const idxReg = idxExt + (offReg - GIC_DIST_REG_IROUTERn_OFF_START) / cbReg;
-            return gicDistWriteIntrRoutingReg(pGicDev, idxReg, uValue);
-        }
-        if (GIC_IS_REG_IN_RANGE(offReg, GIC_DIST_REG_IROUTERnE_OFF_START, GIC_DIST_REG_IROUTERnE_RANGE_SIZE))
-        {
-            uint16_t const idxExt = RT_ELEMENTS(pGicDev->au32IntrRouting) / 2;
-            uint16_t const idxReg = idxExt + (offReg - GIC_DIST_REG_IROUTERnE_OFF_START) / cbReg;
-            return gicDistWriteIntrRoutingReg(pGicDev, idxReg, uValue);
-        }
-
-    }
+    uint16_t const idxRoute = gicDistRoutingIndex(offReg);
+    if (idxRoute != UINT16_MAX)
+        return gicDistWriteIntrRoutingReg(pVM, pGicDev, idxRoute, RT_BOOL(offReg & 4), uValue);
 
     /*
      * 32-bit registers.
@@ -2945,7 +2936,7 @@ static DECLCALLBACK(int) gicSetSpi(PVMCC pVM, uint32_t uSpiIntId, bool fAsserted
 #endif
     bool const fUpdated = gicBitmapPutBit(&pGicDev->IntrLevel.au32[0], idxIntr, fAsserted);
     int const  rc = fUpdated
-                  ? VBOXSTRICTRC_VAL(gicDistUpdateIrqState(pVM))
+                  ? VBOXSTRICTRC_VAL(gicDistUpdateSpiState(pVM, pGicDev, idxIntr, NULL))
                   : VINF_SUCCESS;
 
     GIC_CRIT_SECT_LEAVE(pDevIns);
@@ -3077,7 +3068,8 @@ static VBOXSTRICTRC gicSetSgi(PVMCPUCC pVCpu, PCVMCPUSET pDestCpuSet, uint8_t uI
             gicReDistUpdateIrqState(pVCpuTarget);
         }
     }
-    return gicDistUpdateIrqState(pVM);
+    /* Each destination already reconsidered both private and shared interrupts. */
+    return VINF_SUCCESS;
 }
 
 
@@ -3288,11 +3280,12 @@ static DECLCALLBACK(VBOXSTRICTRC) gicWriteSysReg(PVMCPUCC pVCpu, uint32_t u32Reg
     {
         case ARMV8_AARCH64_SYSREG_ICC_PMR_EL1:
             pGicCpu->bIntrPriorityMask = (uint8_t)u64Value;
-            rcStrict = gicReDistUpdateIrqState(pVCpu);
+            rcStrict = gicUpdateCpuEligibility(pVCpu, pGicDev);
             break;
 
         case ARMV8_AARCH64_SYSREG_ICC_BPR0_EL1:
             pGicCpu->bBinaryPtGroup0 = (uint8_t)ARMV8_ICC_BPR0_EL1_AARCH64_BINARYPOINT_GET(u64Value);
+            rcStrict = gicUpdateCpuEligibility(pVCpu, pGicDev);
             break;
 
         case ARMV8_AARCH64_SYSREG_ICC_AP0R0_EL1:
@@ -3402,13 +3395,10 @@ static DECLCALLBACK(VBOXSTRICTRC) gicWriteSysReg(PVMCPUCC pVCpu, uint32_t u32Reg
             else
                 AssertReleaseMsgFailed(("Index of running-priority interrupt out-of-bounds %u\n", pGicCpu->idxRunningPriority));
 
-            /*
-             * Always update the full state here as there might not have been anything
-             * pending in the distributor but now might be. Just because a redistributor
-             * interrupt was EOI'd doesn't mean we might not be in a situation that
-             * requires flagging of a distributor interrupt.
-             */
-            rcStrict = gicDistUpdateIrqState(pVCpu->CTX_SUFF(pVM));
+            /* Dropping priority may also move a pending one-of-N SPI. */
+            rcStrict = fIsRedistIntId
+                     ? gicUpdateCpuEligibility(pVCpu, pGicDev)
+                     : gicDistUpdateSpiState(pVCpu->CTX_SUFF(pVM), pGicDev, gicDistGetIndexFromIntId(uIntId), pVCpu);
             break;
         }
 
@@ -3417,33 +3407,35 @@ static DECLCALLBACK(VBOXSTRICTRC) gicWriteSysReg(PVMCPUCC pVCpu, uint32_t u32Reg
             /* We don't support dual security states, hence the minimum value is 1. */
             if (!pGicCpu->bBinaryPtGroup1)
                 pGicCpu->bBinaryPtGroup1 = 1;
+            rcStrict = gicUpdateCpuEligibility(pVCpu, pGicDev);
             break;
 
         case ARMV8_AARCH64_SYSREG_ICC_CTLR_EL1:
             /* We don't support dual security states, so we use the "DS_RW" read/write mask. */
             GIC_SET_REG_U64_FULL(pGicCpu->uIccCtlr, u64Value, ARMV8_ICC_CTLR_EL1_DS_RW);
+            rcStrict = gicUpdateCpuEligibility(pVCpu, pGicDev);
             break;
 
         case ARMV8_AARCH64_SYSREG_ICC_IGRPEN0_EL1:
         {
-            uint32_t const fIntrGroupMask = (pGicCpu->fIntrGroupMask & ~GIC_INTR_GROUP_0)
-                                          | (u64Value & ARMV8_ICC_IGRPEN0_EL1_AARCH64_ENABLE) ? GIC_INTR_GROUP_0 : 0;
+            uint32_t const fIntrGroupMask = gicSetGroupEnable(pGicCpu->fIntrGroupMask, GIC_INTR_GROUP_0,
+                                                             RT_BOOL(u64Value & ARMV8_ICC_IGRPEN0_EL1_AARCH64_ENABLE));
             if (pGicCpu->fIntrGroupMask != fIntrGroupMask)
             {
                 pGicCpu->fIntrGroupMask = fIntrGroupMask;
-                rcStrict = gicReDistUpdateIrqState(pVCpu);
+                rcStrict = gicUpdateCpuEligibility(pVCpu, pGicDev);
             }
             break;
         }
 
         case ARMV8_AARCH64_SYSREG_ICC_IGRPEN1_EL1:
         {
-            uint32_t const fIntrGroupMask = (pGicCpu->fIntrGroupMask & ~GIC_INTR_GROUP_1NS)
-                                          | (u64Value & ARMV8_ICC_IGRPEN0_EL1_AARCH64_ENABLE) ? GIC_INTR_GROUP_1NS : 0;
+            uint32_t const fIntrGroupMask = gicSetGroupEnable(pGicCpu->fIntrGroupMask, GIC_INTR_GROUP_1NS,
+                                                             RT_BOOL(u64Value & ARMV8_ICC_IGRPEN1_EL1_AARCH64_ENABLE));
             if (pGicCpu->fIntrGroupMask != fIntrGroupMask)
             {
                 pGicCpu->fIntrGroupMask = fIntrGroupMask;
-                rcStrict = gicReDistUpdateIrqState(pVCpu);
+                rcStrict = gicUpdateCpuEligibility(pVCpu, pGicDev);
             }
             break;
         }

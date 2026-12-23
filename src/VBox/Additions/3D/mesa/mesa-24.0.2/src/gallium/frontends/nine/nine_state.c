@@ -469,7 +469,7 @@ prepare_vs_constants_userbuf_swvp(struct NineDevice9 *device)
     context->commit |= NINE_STATE_COMMIT_CONST_VS;
 }
 
-static void
+static bool
 prepare_vs_constants_userbuf(struct NineDevice9 *device)
 {
     struct nine_context *context = &device->context;
@@ -482,7 +482,7 @@ prepare_vs_constants_userbuf(struct NineDevice9 *device)
 
     if (context->swvp) {
         prepare_vs_constants_userbuf_swvp(device);
-        return;
+        return true;
     }
 
     if (device->driver_caps.emulate_ucp) {
@@ -510,7 +510,7 @@ prepare_vs_constants_userbuf(struct NineDevice9 *device)
     }
 
     if (!cb.buffer_size)
-        return;
+        return true;
 
     if (context->vs->lconstf.ranges) {
         /* TODO: Can we make it so that we don't have to copy everything ? */
@@ -544,7 +544,10 @@ prepare_vs_constants_userbuf(struct NineDevice9 *device)
                   &(cb.buffer),
                   (void**)&upload_ptr);
 
-    assert(cb.buffer && upload_ptr);
+    if (unlikely(!cb.buffer || !upload_ptr)) {
+        pipe_resource_reference(&cb.buffer, NULL);
+        return false;
+    }
 
     if (!context->cso_shader.vs_const_ranges) {
         memcpy(upload_ptr, cb.user_buffer, cb.buffer_size);
@@ -571,9 +574,10 @@ prepare_vs_constants_userbuf(struct NineDevice9 *device)
 
     context->changed.group &= ~NINE_STATE_VS_CONST;
     context->commit |= NINE_STATE_COMMIT_CONST_VS;
+    return true;
 }
 
-static void
+static bool
 prepare_ps_constants_userbuf(struct NineDevice9 *device)
 {
     struct nine_context *context = &device->context;
@@ -616,7 +620,7 @@ prepare_ps_constants_userbuf(struct NineDevice9 *device)
     context->ps_const_f[4 * (NINE_MAX_CONST_PS_SPE_OFFSET + 14)] = context->rs[D3DRS_ALPHAREF] / 255.f;
 
     if (!cb.buffer_size)
-        return;
+        return true;
 
     u_upload_alloc(context->pipe->const_uploader,
                   0,
@@ -626,7 +630,10 @@ prepare_ps_constants_userbuf(struct NineDevice9 *device)
                   &(cb.buffer),
                   (void**)&upload_ptr);
 
-    assert(cb.buffer && upload_ptr);
+    if (unlikely(!cb.buffer || !upload_ptr)) {
+        pipe_resource_reference(&cb.buffer, NULL);
+        return false;
+    }
 
     if (!context->cso_shader.ps_const_ranges) {
         memcpy(upload_ptr, cb.user_buffer, cb.buffer_size);
@@ -653,6 +660,7 @@ prepare_ps_constants_userbuf(struct NineDevice9 *device)
 
     context->changed.group &= ~NINE_STATE_PS_CONST;
     context->commit |= NINE_STATE_COMMIT_CONST_PS;
+    return true;
 }
 
 static inline uint32_t
@@ -694,6 +702,9 @@ prepare_vs(struct NineDevice9 *device, uint8_t shader_changed)
         /* Bound dummy sampler. */
         changed_group |= NINE_STATE_SAMPLER;
 
+    /* A new variant may use a different packed constant layout. */
+    if (has_key_changed)
+        changed_group |= NINE_STATE_VS_CONST;
     context->commit |= NINE_STATE_COMMIT_VS;
     return changed_group;
 }
@@ -725,6 +736,9 @@ prepare_ps(struct NineDevice9 *device, uint8_t shader_changed)
         /* Bound dummy sampler. */
         changed_group |= NINE_STATE_SAMPLER;
 
+    /* A new variant may use a different packed constant layout. */
+    if (has_key_changed)
+        changed_group |= NINE_STATE_PS_CONST;
     context->commit |= NINE_STATE_COMMIT_PS;
     return changed_group;
 }
@@ -883,6 +897,8 @@ update_vertex_elements(struct NineDevice9 *device)
 
             for (i = 0; i < vdecl->nelems; i++) {
                 if (vdecl->usage_map[i] == vs->input_map[n].ndecl) {
+                    if (!(context->vtxbuf_mask & BITFIELD_BIT(vdecl->elems[i].vertex_buffer_index)))
+                        break; /* Missing stream: use the dummy input below. */
                     vdecl_index_map[n] = i;
                     used_streams |= BITFIELD_BIT(vdecl->elems[i].vertex_buffer_index);
                     break;
@@ -918,9 +934,10 @@ update_vertex_elements(struct NineDevice9 *device)
         index = vdecl_index_map[n];
         if (index >= 0) {
             ve.velems[n] = vdecl->elems[index];
-            ve.velems[n].vertex_buffer_index =
-                vtxbuf_holes_map[ve.velems[n].vertex_buffer_index];
+            /* Only Gallium's slot is packed. Stride and frequency are
+             * indexed by the original D3D stream number. */
             b = ve.velems[n].vertex_buffer_index;
+            ve.velems[n].vertex_buffer_index = vtxbuf_holes_map[b];
             ve.velems[n].src_stride = context->vtxstride[b];
             context->stream_usage_mask |= 1 << b;
             /* XXX wine just uses 1 here: */
@@ -1245,7 +1262,7 @@ commit_ps(struct NineDevice9 *device)
     NINE_STATE_STENCIL_REF | \
     NINE_STATE_SAMPLE_MASK)
 
-static void
+static bool
 nine_update_state(struct NineDevice9 *device)
 {
     struct nine_context *context = &device->context;
@@ -1262,15 +1279,25 @@ nine_update_state(struct NineDevice9 *device)
      */
 
     /* ff_update may change VS/PS dirty bits */
-    if (unlikely(!context->programmable_vs || !context->ps))
-        nine_ff_update(device);
+    /* Keep dirty bits for retry. Never draw with a stale fixed-function
+     * shader when creating the requested variant failed. */
+    if (unlikely(!context->programmable_vs || !context->ps) && !nine_ff_update(device))
+        return false;
     group = context->changed.group;
+    /* Only PS 1.1-1.3 derive projected coordinates from the declaration. */
+    if ((group & (NINE_STATE_VDECL | NINE_STATE_VS)) &&
+        context->ps && context->ps->byte_code.version < 0x14)
+        group |= NINE_STATE_PS_PARAMS_MISC;
 
     if (group & (NINE_STATE_SHADER_CHANGE_VS | NINE_STATE_SHADER_CHANGE_PS)) {
         if (group & NINE_STATE_SHADER_CHANGE_VS)
-            group |= prepare_vs(device, (group & NINE_STATE_VS) != 0); /* may set NINE_STATE_RASTERIZER and NINE_STATE_SAMPLER*/
+            group |= prepare_vs(device, (group & NINE_STATE_VS) != 0);
+        if (unlikely(!context->cso_shader.vs))
+            goto retry_draw;
         if (group & NINE_STATE_SHADER_CHANGE_PS)
             group |= prepare_ps(device, (group & NINE_STATE_PS) != 0);
+        if (unlikely(!context->cso_shader.ps))
+            goto retry_draw;
     }
 
     if (group & (NINE_STATE_COMMON | NINE_STATE_VS)) {
@@ -1293,10 +1320,12 @@ nine_update_state(struct NineDevice9 *device)
             prepare_rasterizer(device);
         if (group & (NINE_STATE_TEXTURE | NINE_STATE_SAMPLER))
             update_textures_and_samplers(device);
-        if ((group & (NINE_STATE_VS_CONST | NINE_STATE_VS | NINE_STATE_SWVP)) && context->programmable_vs)
-            prepare_vs_constants_userbuf(device);
-        if ((group & (NINE_STATE_PS_CONST | NINE_STATE_PS)) && context->ps)
-            prepare_ps_constants_userbuf(device);
+        if ((group & (NINE_STATE_VS_CONST | NINE_STATE_VS | NINE_STATE_SWVP)) && context->programmable_vs &&
+            !prepare_vs_constants_userbuf(device))
+            goto retry_draw;
+        if ((group & (NINE_STATE_PS_CONST | NINE_STATE_PS)) && context->ps &&
+            !prepare_ps_constants_userbuf(device))
+            goto retry_draw;
     }
 
     if (context->changed.vtxbuf)
@@ -1351,6 +1380,13 @@ nine_update_state(struct NineDevice9 *device)
         (NINE_STATE_FF | NINE_STATE_VS_CONST | NINE_STATE_PS_CONST);
 
     DBG("finished\n");
+    return true;
+
+retry_draw:
+    /* Keep derived state as well as explicit changes. A later draw may
+     * restore the previous shader key after a failed variant switch. */
+    context->changed.group |= group | NINE_STATE_VS | NINE_STATE_PS;
+    return false;
 }
 
 #define RESZ_CODE 0x7fa05000
@@ -1477,6 +1513,7 @@ CSMT_ITEM_NO_WAIT(nine_context_set_render_state,
     if (unlikely(State == D3DRS_ALPHATESTENABLE && (context->rs[NINED3DRS_ALPHACOVERAGE] & 2))) {
         context->rs[NINED3DRS_ALPHACOVERAGE] &= 6;
         context->rs[NINED3DRS_ALPHACOVERAGE] |= (Value ? 1 : 0);
+        context->changed.group |= NINE_STATE_BLEND;
     }
 
     context->rs[State] = nine_fix_render_state_value(State, Value);
@@ -1603,13 +1640,11 @@ CSMT_ITEM_NO_WAIT(nine_context_set_sampler_state,
     context->changed.sampler[Sampler] |= 1 << Type;
 }
 
-CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_apply,
-                  ARG_VAL(UINT, StreamNumber),
-                  ARG_BIND_RES(struct pipe_resource, res),
-                  ARG_VAL(UINT, OffsetInBytes),
-                  ARG_VAL(UINT, Stride))
+/* Called inside the current command, including indexed UP draws. */
+static inline void
+nine_bind_stream_source(struct nine_context *context, UINT StreamNumber,
+                        struct pipe_resource *res, UINT OffsetInBytes, UINT Stride)
 {
-    struct nine_context *context = &device->context;
     const unsigned i = StreamNumber;
 
     /* For normal draws, these tests are useless,
@@ -1619,7 +1654,10 @@ CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_apply,
         context->vtxstride[i] == Stride)
         return;
 
-    if (context->vtxstride[i] != Stride) {
+    /* A slot appearing or disappearing also changes the packed indices
+     * used by update_vertex_elements, even if its stride stays the same. */
+    if (context->vtxstride[i] != Stride ||
+        !!context->vtxbuf[i].buffer.resource != !!res) {
         context->vtxstride[i] = Stride;
         context->changed.group |= NINE_STATE_VDECL;
     }
@@ -1631,6 +1669,16 @@ CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_apply,
         context->vtxbuf_mask |= 1 << StreamNumber;
     else
         context->vtxbuf_mask &= ~(1 << StreamNumber);
+}
+
+CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_apply,
+                  ARG_VAL(UINT, StreamNumber),
+                  ARG_BIND_RES(struct pipe_resource, res),
+                  ARG_VAL(UINT, OffsetInBytes),
+                  ARG_VAL(UINT, Stride))
+{
+    struct nine_context *context = &device->context;
+    nine_bind_stream_source(context, StreamNumber, res, OffsetInBytes, Stride);
 }
 
 void
@@ -2036,6 +2084,12 @@ CSMT_ITEM_NO_WAIT(nine_context_set_texture_stage_state,
     struct nine_context *context = &device->context;
     int bumpmap_index = -1;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* State blocks are recorded at the device layer. At playback only
+     * an actual change needs to invalidate the fixed-function constants. */
+    if (context->ff.tex_stage[Stage][Type] == Value)
+        return;
+#endif
     context->ff.tex_stage[Stage][Type] = Value;
     switch (Type) {
     case D3DTSS_BUMPENVMAT00:
@@ -2056,6 +2110,7 @@ CSMT_ITEM_NO_WAIT(nine_context_set_texture_stage_state,
     case D3DTSS_BUMPENVLOFFSET:
         bumpmap_index = 4 * 8 + 2 * Stage + 1;
         break;
+    case D3DTSS_TEXCOORDINDEX:
     case D3DTSS_TEXTURETRANSFORMFLAGS:
         context->changed.group |= NINE_STATE_PS_PARAMS_MISC;
         break;
@@ -2068,8 +2123,12 @@ CSMT_ITEM_NO_WAIT(nine_context_set_texture_stage_state,
         context->changed.group |= NINE_STATE_PS_CONST;
     }
 
-    context->changed.group |= NINE_STATE_FF_PS_CONSTS;
-    context->ff.changed.tex_stage[Stage][Type / 32] |= 1 << (Type % 32);
+    /* Operators and selectors affect the shader key, not the constant data. */
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    if (bumpmap_index >= 0 || Type == D3DTSS_CONSTANT)
+#endif
+        context->changed.group |= NINE_STATE_FF_PS_CONSTS;
+    context->ff.changed.tex_stage[Stage][Type / 32] |= 1u << (Type % 32);
 }
 
 CSMT_ITEM_NO_WAIT(nine_context_set_clip_plane,
@@ -2461,7 +2520,8 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_primitive,
     if (context->vs && context->vs->swvp_only && !context->swvp)
         return;
 
-    nine_update_state(device);
+    if (!nine_update_state(device))
+        return;
 
     init_draw_info(&info, &draw, device, PrimitiveType, PrimitiveCount);
     info.index_size = 0;
@@ -2489,7 +2549,10 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive,
     if (context->vs && context->vs->swvp_only && !context->swvp)
         return;
 
-    nine_update_state(device);
+    if (!context->idxbuf || (context->index_size != 2 && context->index_size != 4))
+        return;
+    if (!nine_update_state(device))
+        return;
 
     init_draw_info(&info, &draw, device, PrimitiveType, PrimitiveCount);
     info.index_size = context->index_size;
@@ -2522,7 +2585,16 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf,
 
     if (context->vs && context->vs->swvp_only && !context->swvp)
         return;
+    if ((index_size != 2 && index_size != 4) || (!ibuf && !user_ibuf))
+        return;
 
+#ifdef VBOX_WITH_MESA3D_NINE_SVGA
+    /* Install stream zero before building the vertex element map. Rebinding
+     * the previous streams first and overriding slot zero afterwards also
+     * loses the dummy input when slot zero was previously unbound. */
+    nine_bind_stream_source(context, 0, vbuf->buffer.resource,
+                            vbuf->buffer_offset, vbuf_stride);
+#else
     if (context->vtxstride[0] != vbuf_stride) {
         context->vtxstride[0] = vbuf_stride;
         /* force elements update for stride.
@@ -2530,8 +2602,10 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf,
          * as the caller set its to 0 after the call */
         context->changed.group |= NINE_STATE_VDECL;
     }
+#endif
 
-    nine_update_state(device);
+    if (!nine_update_state(device))
+        return;
 
     init_draw_info(&info, &draw, device, PrimitiveType, PrimitiveCount);
     info.index_size = index_size;
@@ -2546,8 +2620,10 @@ CSMT_ITEM_NO_WAIT(nine_context_draw_indexed_primitive_from_vtxbuf_idxbuf,
     else
         info.index.user = user_ibuf;
 
+#ifndef VBOX_WITH_MESA3D_NINE_SVGA
     context->pipe->set_vertex_buffers(context->pipe, 1, 0, false, vbuf);
     context->changed.vtxbuf |= 1;
+#endif
 
     context->pipe->draw_vbo(context->pipe, &info, 0, NULL, &draw, 1);
 }
@@ -2638,24 +2714,20 @@ CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_range_upload,
     context->pipe->buffer_subdata(context->pipe, res, usage, offset, size, data);
 }
 
-CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
-                               ARG_BIND_REF(struct NineUnknown, src_ref),
-                               ARG_BIND_RES(struct pipe_resource, res),
-                               ARG_VAL(unsigned, level),
-                               ARG_COPY_REF(struct pipe_box, dst_box),
-                               ARG_VAL(enum pipe_format, src_format),
-                               ARG_VAL(const void *, src),
-                               ARG_VAL(unsigned, src_stride),
-                               ARG_VAL(unsigned, src_layer_stride),
-                               ARG_COPY_REF(struct pipe_box, src_box))
+static bool
+upload_box(struct NineDevice9 *device, struct pipe_resource *res,
+           unsigned level, const struct pipe_box *dst_box,
+           enum pipe_format src_format, const void *src,
+           unsigned src_stride, unsigned src_layer_stride,
+           const struct pipe_box *src_box)
 {
     struct nine_context *context = &device->context;
     struct pipe_context *pipe = context->pipe;
     struct pipe_transfer *transfer = NULL;
     uint8_t *map;
 
-    /* Binding src_ref avoids release before upload */
-    (void)src_ref;
+    if (!res || !src)
+        return false;
 
     if (is_ATI1_ATI2(src_format)) {
         const unsigned bw = util_format_get_blockwidth(src_format);
@@ -2666,7 +2738,7 @@ CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
          * but we should avoid crashing.
          * Calling util_format_translate_3d would read out of bounds. */
         if (dst_box->width < bw || dst_box->height < bh)
-            return;
+            return true;
     }
 
     map = pipe->texture_map(pipe,
@@ -2674,12 +2746,12 @@ CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
                              level,
                              PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
                              dst_box, &transfer);
-    if (!map)
-        return;
+    if (!map || !transfer)
+        return false;
 
     /* Note: if formats are the sames, it will revert
      * to normal memcpy */
-    (void) util_format_translate_3d(res->format,
+    bool ok = util_format_translate_3d(res->format,
                                     map, transfer->stride,
                                     transfer->layer_stride,
                                     0, 0, 0,
@@ -2691,6 +2763,46 @@ CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
                                     dst_box->depth);
 
     pipe_texture_unmap(pipe, transfer);
+    return ok;
+}
+
+CSMT_ITEM_NO_WAIT_WITH_COUNTER(nine_context_box_upload,
+                               ARG_BIND_REF(struct NineUnknown, src_ref),
+                               ARG_BIND_RES(struct pipe_resource, res),
+                               ARG_VAL(unsigned, level),
+                               ARG_COPY_REF(struct pipe_box, dst_box),
+                               ARG_VAL(enum pipe_format, src_format),
+                               ARG_VAL(const void *, src),
+                               ARG_VAL(unsigned, src_stride),
+                               ARG_VAL(unsigned, src_layer_stride),
+                               ARG_COPY_REF(struct pipe_box, src_box))
+{
+    (void)src_ref;
+    (void)upload_box(device, res, level, dst_box, src_format, src,
+                     src_stride, src_layer_stride, src_box);
+}
+
+bool
+nine_context_managed_upload(struct NineDevice9 *device,
+                        unsigned *counter,
+                        struct NineUnknown *src_ref,
+                        struct pipe_resource *res,
+                        unsigned level,
+                        const struct pipe_box *dst_box,
+                        enum pipe_format src_format,
+                        const void *src, unsigned src_stride,
+                        unsigned src_layer_stride,
+                        const struct pipe_box *src_box)
+{
+    /* VBoxNine runs without CSMT. Report a failed upload before the
+     * frontend retires the dirty rectangle or issues a dependent draw. */
+    if (!device->csmt_active)
+        return upload_box(device, res, level, dst_box, src_format, src,
+                          src_stride, src_layer_stride, src_box);
+
+    nine_context_box_upload(device, counter, src_ref, res, level, dst_box,
+                            src_format, src, src_stride, src_layer_stride, src_box);
+    return true;
 }
 
 struct pipe_query *
@@ -3096,10 +3208,10 @@ nine_context_clear(struct NineDevice9 *device)
     }
 }
 
-void
+bool
 nine_context_update_state(struct NineDevice9 *device)
 {
-    nine_update_state(device);
+    return nine_update_state(device);
 }
 
 void

@@ -52,6 +52,8 @@ struct NineVolume9
     unsigned layer_stride_internal;
 
     struct pipe_transfer *transfer;
+    /* Conversion storage: width zero means a read-only lock. */
+    struct pipe_box write_box;
     unsigned lock_count;
 
     unsigned pending_uploads_counter; /* pending uploads */
@@ -84,7 +86,7 @@ void
 NineVolume9_AddDirtyRegion( struct NineVolume9 *This,
                             const struct pipe_box *box );
 
-void
+HRESULT
 NineVolume9_CopyMemToDefault( struct NineVolume9 *This,
                               struct NineVolume9 *From,
                               unsigned dstx, unsigned dsty, unsigned dstz,

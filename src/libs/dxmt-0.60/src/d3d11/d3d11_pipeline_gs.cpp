@@ -27,10 +27,10 @@ public:
     }
     VertexShader =
         pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
-            (uint64_t)pDesc->InputLayout, (uint64_t)pDesc->GeometryShader->handle(),
+            (uint64_t)pDesc->InputLayout, pDesc->GeometryShader,
             pDesc->IndexBufferFormat, pDesc->GSStripTopology});
     GeometryShader = pDesc->GeometryShader->get_shader(
-      ShaderVariantGeometry{(uint64_t)pDesc->VertexShader->handle(), pDesc->GSStripTopology});
+      ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology});
    
     if (pDesc->PixelShader) {
       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
@@ -131,7 +131,7 @@ public:
 
     info.raster_sample_count = SampleCount;
 
-    state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    state_mesh_ = device_->NewMeshState(info, err);
 
     if (state_mesh_ == nullptr) {
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
@@ -141,6 +141,9 @@ public:
   }
 
   bool GetIsDone() { return ready_; }
+  bool CompilationFailed() const override {
+    return ready_.load(std::memory_order_acquire) && !state_mesh_;
+  }
 
   void SetIsDone(bool state) {
     ready_.store(state);

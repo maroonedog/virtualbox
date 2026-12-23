@@ -85,6 +85,10 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
     last.info.memory.set(wsi::aligned_malloc(length, DXMT_PAGE_SIZE));
 #endif
     last.allocation = device_.newBuffer(last.info);
+    if (!last.allocation || !last.info.memory.get()) {
+      buffer_pool.pop_back();
+      return InvalidName;
+    }
     ret = buffer_pool.size() - 1;
   }
   return ret;

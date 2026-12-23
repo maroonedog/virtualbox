@@ -845,32 +845,23 @@ void slirp_cleanup(Slirp *slirp)
 #define CONN_CANFRCV(so) \
     (((so)->so_state & (SS_FCANTRCVMORE | SS_ISFCONNECTED)) == SS_ISFCONNECTED)
 
-#ifdef VBOX
-/* Update the poll timeout according to pending slirp timers. */
-static void slirp_update_timeout(Slirp *slirp, int *timeout)
+/* A wakeup does not restart the TCP timer. Unsigned subtraction also
+ * covers a wrap of the 32-bit millisecond clock. */
+static uint32_t slirp_timer_remaining(uint32_t now, uint32_t start, uint32_t period)
 {
-    int t;
-#else
+    uint32_t elapsed = now - start;
+    return elapsed < period ? period - elapsed : 0;
+}
+
 static void slirp_update_timeout(Slirp *slirp, uint32_t *timeout)
 {
-    uint32_t t;
-#endif
-
-    if (*timeout <= TIMEOUT_FAST) {
-        return;
-    }
-
-    t = MIN(1000, *timeout);
-
-    /* If we have tcp timeout with slirp, then we will fill @timeout with
-     * more precise value.
-     */
-    if (slirp->time_fasttimo) {
-        *timeout = TIMEOUT_FAST;
-        return;
-    }
-    if (slirp->do_slowtimo) {
-        t = MIN(TIMEOUT_SLOW, t);
+    uint32_t t = MIN(1000U, *timeout);
+    if (t && (slirp->time_fasttimo || slirp->do_slowtimo)) {
+        uint32_t now = (uint32_t)(slirp->cb->clock_get_ns(slirp->opaque) / SCALE_MS);
+        if (slirp->time_fasttimo)
+            t = MIN(t, slirp_timer_remaining(now, slirp->time_fasttimo, TIMEOUT_FAST));
+        if (slirp->do_slowtimo)
+            t = MIN(t, slirp_timer_remaining(now, slirp->last_slowtimo, TIMEOUT_SLOW));
     }
     *timeout = t;
 }
@@ -935,6 +926,22 @@ void slirp_pollfds_fill_socket(Slirp *slirp, uint32_t *timeout,
          * Set for writing if we are connected, can send more, and
          * we have something to send
          */
+#ifdef VBOX
+        /* poll may return HUP even with only OUT requested. If the guest
+         * cannot accept another byte, wait for its ACK or a bounded retry.
+         * Do not delay a write forever if the peer is half-closed. */
+        if (so->poll_hup_wait) {
+            if (so->poll_hup_paused || so->so_snd.sb_cc == so->so_snd.sb_datalen) {
+                uint32_t now = (uint32_t)(slirp->cb->clock_get_ns(slirp->opaque) / SCALE_MS);
+                uint32_t left = slirp_timer_remaining(now, so->poll_hup_since, 8);
+                if (left) {
+                    *timeout = MIN(*timeout, left);
+                    continue;
+                }
+            }
+            so->poll_hup_wait = false;
+        }
+#endif
         if (CONN_CANFSEND(so) && so->so_rcv.sb_cc) {
             events |= SLIRP_POLL_OUT | SLIRP_POLL_ERR;
         }
@@ -1088,6 +1095,45 @@ void slirp_unregister_poll_socket(struct socket *so)
     }
 }
 
+#ifdef VBOX
+/* Called on the NAT thread. Keep normal EOFs from exhausting the error
+ * budget. Do not record addresses, packet data or host descriptors. */
+void slirp_tcp_event(struct socket *so, const char *reason, int error, bool orderly)
+{
+    unsigned *count = orderly ? &so->slirp->tcp_eof_logs : &so->slirp->tcp_error_logs;
+    if (*count < (orderly ? 16U : 64U)) {
+        ++*count;
+        LogRel(("NAT: TCP %s ports=%u->%u error=%d\n", reason,
+                (unsigned)ntohs(so->so_lport), (unsigned)ntohs(so->so_fport), error));
+    }
+}
+#endif
+
+/* Only leave the connecting state on a definitive result. A transient
+ * error must keep POLLOUT armed for the next pass. */
+static bool slirp_connect_complete(struct socket *so)
+{
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(so->s, SOL_SOCKET, SO_ERROR, (void *)&err, &len) < 0) {
+        err = errno;
+        if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK ||
+            err == EINPROGRESS || err == EALREADY || err == ENOTCONN)
+            return false;
+        if (!err)
+            err = EIO;
+    }
+    /* Reading SO_ERROR clears it. Never retry a reported socket error as
+     * though it were a transient failure of the query itself. */
+    so->so_state &= ~SS_ISFCONNECTING;
+    if (err) {
+        slirp_tcp_event(so, "connect-completion", err, false);
+        so->so_state &= SS_PERSISTENT_MASK;
+        so->so_state |= SS_NOFDREF;
+    }
+    return true;
+}
+
 void slirp_pollfds_poll(Slirp *slirp, int select_error,
                         SlirpGetREventsCb get_revents, void *opaque)
 {
@@ -1115,17 +1161,63 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
      * Check sockets
      */
     if (!select_error) {
-        /*
-         * Check TCP sockets
-         */
-        for (so = slirp->tcb.so_next; so != &slirp->tcb; so = so_next) {
+        /* Walk all three lists once, starting with the first read that
+         * missed the previous budget. No list relinking: callbacks may
+         * close the current socket or insert a new one at the head. */
+        struct socket *heads[] = { &slirp->tcb, &slirp->udb, &slirp->icmp };
+        unsigned group = 0, remaining = 3;
+        so = heads[0]->so_next;
+#ifdef VBOX
+        bool deferred = false;
+        if (slirp->poll_resume) {
+            group = slirp->poll_resume_group;
+            so = slirp->poll_resume;
+            if (so != heads[group]->so_next)
+                ++remaining; /* wrap back for the prefix of this list */
+        }
+#endif
+        for (;; so = so_next) {
             int revents;
-
+            while (so == heads[group]) {
+                if (!--remaining)
+                    goto poll_done;
+                group = (group + 1) % 3;
+                so = heads[group]->so_next;
+            }
             so_next = so->so_next;
-
-            revents = 0;
-            if (so->pollfds_idx != -1) {
-                revents = get_revents(so->pollfds_idx, opaque);
+            /* Mark the initial suffix until the next fill. Stop on the
+             * first surviving member, even if the original start closed. */
+            int idx = so->pollfds_idx;
+            if (idx == -2)
+                goto poll_done;
+            if (remaining == 4)
+                so->pollfds_idx = -2;
+            if (idx < 0)
+                continue;
+            revents = get_revents(idx, opaque);
+#ifdef VBOX
+            if (!deferred && (revents & SLIRP_POLL_DEFERRED) &&
+                !(so->so_state & SS_ISFCONNECTING)) {
+                slirp->poll_resume = so;
+                slirp->poll_resume_group = group;
+                deferred = true;
+            } else if (slirp->poll_resume == so && !(revents & SLIRP_POLL_RX_PAUSED) &&
+                       (revents & (SLIRP_POLL_IN | SLIRP_POLL_PRI |
+                                   SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
+                slirp->poll_resume = NULL;
+            }
+#endif
+            if (group != 0) {
+                if (have_valid_socket(so->s) &&
+                    (revents & (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
+                    if (group == 1)
+                        sorecvfrom(so);
+                    else if (so->so_type == IPPROTO_IPV6 || so->so_type == IPPROTO_ICMPV6)
+                        icmp6_receive(so);
+                    else
+                        icmp_receive(so);
+                }
+                continue;
             }
 
             if (so->so_state & SS_NOFDREF || not_valid_socket(so->s)) {
@@ -1143,7 +1235,7 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
              * connection. We would then report it out of band, which the guest
              * would most probably not be ready for.
              */
-            if (revents & SLIRP_POLL_PRI) {
+            if (!(so->so_state & SS_ISFCONNECTING) && (revents & SLIRP_POLL_PRI)) {
                 ret = sorecvoob(so);
                 if (ret < 0) {
                     /* Socket error might have resulted in the socket being
@@ -1156,8 +1248,8 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
              */
             else
 #endif
-                if (revents &
-                     (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR | SLIRP_POLL_PRI)) {
+            if (!(so->so_state & SS_ISFCONNECTING) &&
+                (revents & (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR | SLIRP_POLL_PRI))) {
                 /*
                  * Check for incoming connections
                  */
@@ -1165,7 +1257,17 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
                     tcp_connect(so);
                     continue;
                 } /* else */
-                ret = soread(so);
+#ifdef VBOX
+                if (((revents & (SLIRP_POLL_DEFERRED | SLIRP_POLL_RX_PAUSED)) ||
+                     so->so_snd.sb_cc == so->so_snd.sb_datalen) &&
+                    (revents & (SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
+                    so->poll_hup_since = curtime;
+                    so->poll_hup_wait = true;
+                    so->poll_hup_paused = (revents & (SLIRP_POLL_DEFERRED | SLIRP_POLL_RX_PAUSED)) != 0;
+                    ret = 0;
+                } else
+#endif
+                    ret = soread(so);
 
                 /* Output it if we read something */
                 if (ret > 0) {
@@ -1182,27 +1284,14 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
              * Check sockets for writing
              */
             if (!(so->so_state & SS_NOFDREF) &&
-                (revents & (SLIRP_POLL_OUT | SLIRP_POLL_ERR))) {
+                ((revents & (SLIRP_POLL_OUT | SLIRP_POLL_ERR)) ||
+                 ((so->so_state & SS_ISFCONNECTING) && (revents & SLIRP_POLL_HUP)))) {
                 /*
                  * Check for non-blocking, still-connecting sockets
                  */
                 if (so->so_state & SS_ISFCONNECTING) {
-                    /* Connected */
-                    so->so_state &= ~SS_ISFCONNECTING;
-
-                    ret = send(so->s, (const void *)&ret, 0, 0);
-                    if (ret < 0) {
-                        /* XXXXX Must fix, zero bytes is a NOP */
-                        if (errno == EAGAIN || errno == EWOULDBLOCK ||
-                            errno == EINPROGRESS || errno == ENOTCONN) {
-                            continue;
-                        }
-
-                        /* else failed */
-                        so->so_state &= SS_PERSISTENT_MASK;
-                        so->so_state |= SS_NOFDREF;
-                    }
-                    /* else so->so_state &= ~SS_ISFCONNECTING; */
+                    if (!slirp_connect_complete(so))
+                        continue;
 
                     /*
                      * Continue tcp_input
@@ -1221,51 +1310,9 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
                 }
             }
         }
-
-        /*
-         * Now UDP sockets.
-         * Incoming packets are sent straight away, they're not buffered.
-         * Incoming UDP data isn't buffered either.
-         */
-        for (so = slirp->udb.so_next; so != &slirp->udb; so = so_next) {
-            int revents;
-
-            so_next = so->so_next;
-
-            revents = 0;
-            if (so->pollfds_idx != -1) {
-                revents = get_revents(so->pollfds_idx, opaque);
-            }
-
-            if (have_valid_socket(so->s) &&
-                (revents & (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
-                sorecvfrom(so);
-            }
-        }
-
-        /*
-         * Check incoming ICMP relies.
-         */
-        for (so = slirp->icmp.so_next; so != &slirp->icmp; so = so_next) {
-            int revents;
-
-            so_next = so->so_next;
-
-            revents = 0;
-            if (so->pollfds_idx != -1) {
-                revents = get_revents(so->pollfds_idx, opaque);
-            }
-
-            if (have_valid_socket(so->s) &&
-                (revents & (SLIRP_POLL_IN | SLIRP_POLL_HUP | SLIRP_POLL_ERR))) {
-                if (so->so_type == IPPROTO_IPV6 || so->so_type == IPPROTO_ICMPV6)
-                    icmp6_receive(so);
-                else
-                    icmp_receive(so);
-            }
-        }
     }
 
+poll_done:
     if_start(slirp);
 }
 

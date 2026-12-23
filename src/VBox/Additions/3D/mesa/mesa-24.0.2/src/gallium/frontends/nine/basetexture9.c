@@ -170,6 +170,50 @@ NineBaseTexture9_GetAutoGenFilterType( struct NineBaseTexture9 *This )
     return This->mipfilter;
 }
 
+/* Project both ends of the dirty region, not just its size. Locks of
+ * different mip levels can produce an unaligned union in level 0 space.
+ * Keep compressed blocks whole, except at the actual edge of a mip. */
+static bool
+nine_managed_mip_box(struct pipe_box *box, const struct pipe_box *dirty,
+                     const struct pipe_resource *info, unsigned level)
+{
+    const unsigned bw = util_format_get_blockwidth(info->format);
+    const unsigned bh = util_format_get_blockheight(info->format);
+    const unsigned width = u_minify(info->width0, level);
+    const unsigned height = u_minify(info->height0, level);
+    unsigned x, y, z, right, bottom, back;
+
+    if (dirty->width <= 0 || dirty->height <= 0 || dirty->depth <= 0 ||
+        (unsigned)dirty->x >= info->width0 ||
+        (unsigned)dirty->y >= info->height0 ||
+        (unsigned)dirty->z >= info->depth0)
+        return false;
+
+    x = (unsigned)dirty->x >> level;
+    y = (unsigned)dirty->y >> level;
+    z = (unsigned)dirty->z >> level;
+    right = (((unsigned)dirty->x + dirty->width - 1) >> level) + 1;
+    bottom = (((unsigned)dirty->y + dirty->height - 1) >> level) + 1;
+    back = (((unsigned)dirty->z + dirty->depth - 1) >> level) + 1;
+
+    right = MIN2(right, width);
+    bottom = MIN2(bottom, height);
+    back = MIN2(back, u_minify(info->depth0, level));
+    if (x >= right || y >= bottom || z >= back)
+        return false;
+
+    if (bw > 1) {
+        x -= x % bw;
+        right = MIN2(DIV_ROUND_UP(right, bw) * bw, width);
+    }
+    if (bh > 1) {
+        y -= y % bh;
+        bottom = MIN2(DIV_ROUND_UP(bottom, bh) * bh, height);
+    }
+    u_box_3d(x, y, z, right - x, bottom - y, back - z, box);
+    return true;
+}
+
 HRESULT
 NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
 {
@@ -250,8 +294,6 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
         if (This->base.type == D3DRTYPE_TEXTURE) {
             struct NineTexture9 *tex = NineTexture9(This);
             struct pipe_box box;
-            box.z = 0;
-            box.depth = 1;
 
             DBG("TEXTURE: dirty rect=(%u,%u) (%ux%u)\n",
                 tex->dirty_rect.x, tex->dirty_rect.y,
@@ -262,8 +304,11 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
              * if the lod changes) or going to have a full upload */
             if (tex->dirty_rect.width) {
                 for (l = min_level_dirty; l < This->level_count; ++l) {
-                    u_box_minify_2d(&box, &tex->dirty_rect, l);
-                    NineSurface9_UploadSelf(tex->surfaces[l], &box);
+                    if (!nine_managed_mip_box(&box, &tex->dirty_rect, &This->base.info, l))
+                        continue;
+                    hr = NineSurface9_UploadSelf(tex->surfaces[l], &box);
+                    if (FAILED(hr))
+                        goto upload_failed;
                 }
                 memset(&tex->dirty_rect, 0, sizeof(tex->dirty_rect));
                 tex->dirty_rect.depth = 1;
@@ -273,8 +318,6 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
             struct NineCubeTexture9 *tex = NineCubeTexture9(This);
             unsigned z;
             struct pipe_box box;
-            box.z = 0;
-            box.depth = 1;
 
             for (z = 0; z < 6; ++z) {
                 DBG("FACE[%u]: dirty rect=(%u,%u) (%ux%u)\n", z,
@@ -283,8 +326,11 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
 
                 if (tex->dirty_rect[z].width) {
                     for (l = min_level_dirty; l < This->level_count; ++l) {
-                        u_box_minify_2d(&box, &tex->dirty_rect[z], l);
-                        NineSurface9_UploadSelf(tex->surfaces[l * 6 + z], &box);
+                        if (!nine_managed_mip_box(&box, &tex->dirty_rect[z], &This->base.info, l))
+                            continue;
+                        hr = NineSurface9_UploadSelf(tex->surfaces[l * 6 + z], &box);
+                        if (FAILED(hr))
+                            goto upload_failed;
                     }
                     memset(&tex->dirty_rect[z], 0, sizeof(tex->dirty_rect[z]));
                     tex->dirty_rect[z].depth = 1;
@@ -301,8 +347,11 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
 
             if (tex->dirty_box.width) {
                 for (l = min_level_dirty; l < This->level_count; ++l) {
-                    u_box_minify_3d(&box, &tex->dirty_box, l);
-                    NineVolume9_UploadSelf(tex->volumes[l], &box);
+                    if (!nine_managed_mip_box(&box, &tex->dirty_box, &This->base.info, l))
+                        continue;
+                    hr = NineVolume9_UploadSelf(tex->volumes[l], &box);
+                    if (FAILED(hr))
+                        goto upload_failed;
                 }
                 memset(&tex->dirty_box, 0, sizeof(tex->dirty_box));
             }
@@ -323,7 +372,9 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
             for (l = This->managed.lod; l < This->managed.lod_resident; ++l) {
                 box.width = u_minify(This->base.info.width0, l);
                 box.height = u_minify(This->base.info.height0, l);
-                NineSurface9_UploadSelf(tex->surfaces[l], &box);
+                hr = NineSurface9_UploadSelf(tex->surfaces[l], &box);
+                if (FAILED(hr))
+                    goto upload_failed;
             }
         } else
         if (This->base.type == D3DRTYPE_CUBETEXTURE) {
@@ -336,8 +387,11 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
             for (l = This->managed.lod; l < This->managed.lod_resident; ++l) {
                 box.width = u_minify(This->base.info.width0, l);
                 box.height = u_minify(This->base.info.height0, l);
-                for (z = 0; z < 6; ++z)
-                    NineSurface9_UploadSelf(tex->surfaces[l * 6 + z], &box);
+                for (z = 0; z < 6; ++z) {
+                    hr = NineSurface9_UploadSelf(tex->surfaces[l * 6 + z], &box);
+                    if (FAILED(hr))
+                        goto upload_failed;
+                }
             }
         } else
         if (This->base.type == D3DRTYPE_VOLUMETEXTURE) {
@@ -349,7 +403,9 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
                 box.width = u_minify(This->base.info.width0, l);
                 box.height = u_minify(This->base.info.height0, l);
                 box.depth = u_minify(This->base.info.depth0, l);
-                NineVolume9_UploadSelf(tex->volumes[l], &box);
+                hr = NineVolume9_UploadSelf(tex->volumes[l], &box);
+                if (FAILED(hr))
+                    goto upload_failed;
             }
         } else {
             assert(!"invalid texture type");
@@ -373,6 +429,15 @@ NineBaseTexture9_UploadSelf( struct NineBaseTexture9 *This )
 
     DBG("DONE, generate mip maps = %i\n", This->dirty_mip);
     return D3D_OK;
+
+upload_failed:
+    /* A partial LOD change may already have replaced the old resource.
+     * Retry every level in that case, even if an earlier face succeeded. */
+    if (update_lod)
+        This->managed.lod_resident = -1;
+    This->managed.dirty = true;
+    BASETEX_REGISTER_UPDATE(This);
+    return hr;
 }
 
 void NINE_WINAPI
@@ -386,8 +451,8 @@ NineBaseTexture9_GenerateMipSubLevels( struct NineBaseTexture9 *This )
                                                        : PIPE_TEX_FILTER_LINEAR;
     DBG("This=%p\n", This);
 
-    if (This->base.pool == D3DPOOL_MANAGED)
-        NineBaseTexture9_UploadSelf(This);
+    if (This->base.pool == D3DPOOL_MANAGED && FAILED(NineBaseTexture9_UploadSelf(This)))
+        return;
     if (!This->dirty_mip)
         return;
     if (This->managed.lod) {
@@ -395,10 +460,10 @@ NineBaseTexture9_GenerateMipSubLevels( struct NineBaseTexture9 *This )
         return;
     }
 
-    if (!This->view[0])
-        NineBaseTexture9_UpdateSamplerView(This, 0);
-
-    last_layer = util_max_layer(This->view[0]->texture, base_level);
+    /* Generation only needs the resource, even if sampler allocation failed. */
+    if (!This->base.resource)
+        return;
+    last_layer = util_max_layer(This->base.resource, base_level);
 
     nine_context_gen_mipmap(This->base.base.device, (struct NineUnknown *)This,
                             This->base.resource,
@@ -450,7 +515,6 @@ NineBaseTexture9_CreatePipeResource( struct NineBaseTexture9 *This,
         struct pipe_box box;
         box.x = 0;
         box.y = 0;
-        box.z = 0;
 
         l = (This->managed.lod < This->managed.lod_resident) ? This->managed.lod_resident - This->managed.lod : 0;
         m = (This->managed.lod < This->managed.lod_resident) ? 0 : This->managed.lod - This->managed.lod_resident;
@@ -462,9 +526,11 @@ NineBaseTexture9_CreatePipeResource( struct NineBaseTexture9 *This,
         pipe = nine_context_get_pipe_acquire(This->base.base.device);
 
         for (; l <= templ.last_level; ++l, ++m) {
-            pipe->resource_copy_region(pipe,
-                                       res, l, 0, 0, 0,
-                                       old, m, &box);
+            /* Cube faces are array layers. Volume slices use box.depth. */
+            for (unsigned layer = 0; layer < templ.array_size; ++layer) {
+                box.z = layer;
+                pipe->resource_copy_region(pipe, res, l, 0, 0, layer, old, m, &box);
+            }
             box.width = u_minify(box.width, 1);
             box.height = u_minify(box.height, 1);
             box.depth = u_minify(box.depth, 1);

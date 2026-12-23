@@ -393,7 +393,7 @@ GaDrvEnvWddm::gaEnvWddmFenceWait(void *pvEnv,
     GaDrvEnvWddm *pThis = (GaDrvEnvWddm *)pvEnv;
 
     if (!pThis->mWddmCallbacks.hDevice)
-        return 0;
+        return -1;
 
     HRESULT hr = vboxDdiFenceWait(&pThis->mWddmCallbacks, u32FenceHandle, u32TimeoutUS);
     return SUCCEEDED(hr) ? 0 : -1;
@@ -465,6 +465,8 @@ vboxCalcCommandLength(const uint8_t *pu8Commands, uint32_t cbCommands, uint32_t 
             AssertBreakStmt(cbSrcLeft >= sizeof(SVGA3dCmdHeader), hr = E_INVALIDARG);
 
             const SVGA3dCmdHeader *pHeader = (SVGA3dCmdHeader *)pu8Src;
+            if (pHeader->size > cbSrcLeft - sizeof(SVGA3dCmdHeader))
+                return E_INVALIDARG;
             cbCmd = sizeof(SVGA3dCmdHeader) + pHeader->size;
             AssertBreakStmt(cbCmd % sizeof(uint32_t) == 0, hr = E_INVALIDARG);
             AssertBreakStmt(cbSrcLeft >= cbCmd, hr = E_INVALIDARG);
@@ -497,57 +499,44 @@ vboxCalcCommandLength(const uint8_t *pu8Commands, uint32_t cbCommands, uint32_t 
 
 static HRESULT
 vboxDdiRender(GaWddmCallbacks *pWddmCallbacks,
-              GAWDDMCONTEXTINFO *pContextInfo, uint32_t u32FenceHandle, void *pvCommands, uint32_t cbCommands)
+              GAWDDMCONTEXTINFO *pContextInfo, uint32_t *pu32LastFence, void *pvCommands, uint32_t cbCommands)
 {
     HRESULT hr = S_OK;
     D3DDDICB_RENDER ddiRender;
-    uint32_t cbLeft;
-    const uint8_t *pu8Src;
-
-    LogRel(("vboxDdiRender: cbCommands = %d, u32FenceHandle = %d\n", cbCommands, u32FenceHandle));
-
-    cbLeft = cbCommands;
-    pu8Src = (uint8_t *)pvCommands;
-    /* Even when cbCommands is 0, submit the fence. The following code deals with this. */
+    uint32_t cbLeft = cbCommands;
+    const uint8_t *pu8Src = (const uint8_t *)pvCommands;
+    /* Also submit an explicitly requested empty fence. */
     do
     {
-        /* Actually available space. */
+        uint32_t u32FenceHandle = 0;
         const uint32_t cbAvail = pContextInfo->CommandBufferSize;
-        AssertBreakStmt(cbAvail > sizeof(u32FenceHandle), hr = E_FAIL);
+        if (!pContextInfo->pCommandBuffer || cbAvail < sizeof(u32FenceHandle))
+            return E_FAIL;
 
-        /* How many bytes of command data still to copy. */
         uint32_t cbCommandChunk = cbLeft;
-
-        /* How many bytes still to copy. */
-        uint32_t cbToCopy = sizeof(u32FenceHandle) + cbCommandChunk;
-
-        /* Copy the buffer identifier. */
-        if (cbToCopy <= cbAvail)
+        if (cbCommandChunk > cbAvail - sizeof(u32FenceHandle))
         {
-            /* Command buffer is big enough. */
-            *(uint32_t *)pContextInfo->pCommandBuffer = u32FenceHandle;
-        }
-        else
-        {
-            /* Split. Write zero as buffer identifier. */
-            *(uint32_t *)pContextInfo->pCommandBuffer = 0;
-
-            /* Get how much commands data will fit in the buffer. */
             hr = vboxCalcCommandLength(pu8Src, cbCommandChunk, cbAvail - sizeof(u32FenceHandle), &cbCommandChunk);
-            AssertBreak(SUCCEEDED(hr));
-
-            cbToCopy = sizeof(u32FenceHandle) + cbCommandChunk;
+            if (FAILED(hr))
+                return hr;
         }
 
+        /* Keep the last accepted chunk protected until the next submission
+         * succeeds. A failed split must still return a usable prefix fence. */
+        if (pu32LastFence)
+        {
+            hr = vboxDdiFenceCreate(pWddmCallbacks, pContextInfo, &u32FenceHandle);
+            if (FAILED(hr) || !u32FenceHandle)
+                return FAILED(hr) ? hr : E_FAIL;
+        }
+        const uint32_t cbToCopy = sizeof(u32FenceHandle) + cbCommandChunk;
+        *(uint32_t *)pContextInfo->pCommandBuffer = u32FenceHandle;
         if (cbCommandChunk)
         {
-            /* Copy the command data. */
             memcpy((uint8_t *)pContextInfo->pCommandBuffer + sizeof(u32FenceHandle), pu8Src, cbCommandChunk);
+            pu8Src += cbCommandChunk;
+            cbLeft -= cbCommandChunk;
         }
-
-        /* Advance the command position. */
-        pu8Src += cbCommandChunk;
-        cbLeft -= cbCommandChunk;
 
         memset(&ddiRender, 0, sizeof(ddiRender));
         ddiRender.CommandLength = cbToCopy;
@@ -557,7 +546,19 @@ vboxDdiRender(GaWddmCallbacks *pWddmCallbacks,
         ddiRender.hContext = pContextInfo->hContext;
 
         hr = pWddmCallbacks->DeviceCallbacks.pfnRenderCb(pWddmCallbacks->hDevice, &ddiRender);
-        AssertBreak(SUCCEEDED(hr));
+        if (FAILED(hr))
+        {
+            if (u32FenceHandle)
+                vboxDdiFenceUnref(pWddmCallbacks, u32FenceHandle);
+            return hr;
+        }
+
+        if (pu32LastFence)
+        {
+            if (*pu32LastFence)
+                vboxDdiFenceUnref(pWddmCallbacks, *pu32LastFence);
+            *pu32LastFence = u32FenceHandle;
+        }
 
         pContextInfo->pCommandBuffer = ddiRender.pNewCommandBuffer;
         pContextInfo->CommandBufferSize = ddiRender.NewCommandBufferSize;
@@ -580,27 +581,16 @@ GaDrvEnvWddm::gaEnvWddmRender(void *pvEnv,
         return -1;
 
     u32FenceHandle = 0;
-    if (pFenceQuery)
+    hr = vboxDdiRender(&pThis->mWddmCallbacks, pContextInfo, pFenceQuery ? &u32FenceHandle : NULL,
+                       pvCommands, cbCommands);
+    if (pFenceQuery && u32FenceHandle)
     {
-        hr = vboxDdiFenceCreate(&pThis->mWddmCallbacks, pContextInfo, &u32FenceHandle);
+        if (vboxDdiFenceQuery(&pThis->mWddmCallbacks, u32FenceHandle, pFenceQuery) != S_OK)
+            pFenceQuery->u32FenceStatus = GA_FENCE_STATUS_NULL;
+        /* Transfer ownership even on query failure or partial submission. */
+        pFenceQuery->u32FenceHandle = u32FenceHandle;
     }
-
-    if (SUCCEEDED(hr))
-    {
-        hr = vboxDdiRender(&pThis->mWddmCallbacks, pContextInfo, u32FenceHandle, pvCommands, cbCommands);
-        if (SUCCEEDED(hr))
-        {
-            if (pFenceQuery)
-            {
-                HRESULT hr2 = vboxDdiFenceQuery(&pThis->mWddmCallbacks, u32FenceHandle, pFenceQuery);
-                if (hr2 != S_OK)
-                {
-                    pFenceQuery->u32FenceStatus = GA_FENCE_STATUS_NULL;
-                }
-            }
-        }
-    }
-    return SUCCEEDED(hr)? 0: 1;
+    return SUCCEEDED(hr) ? 0 : 1;
 }
 
 static HRESULT

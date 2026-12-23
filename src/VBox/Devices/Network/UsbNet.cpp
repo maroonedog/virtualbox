@@ -41,6 +41,7 @@
 #include <iprt/mem.h>
 #include <iprt/semaphore.h>
 #include <iprt/string.h>
+#include <iprt/time.h>
 #include <iprt/uuid.h>
 #include "VBoxDD.h"
 
@@ -338,6 +339,14 @@ typedef USBNETURBQUEUE *PUSBNETURBQUEUE;
 typedef USBNETURBQUEUE const *PCUSBNETURBQUEUE;
 
 
+typedef struct USBNETTX
+{
+    uint8_t  *pb;
+    uint16_t  cb;
+    uint64_t  msQueued;
+} USBNETTX;
+
+
 /**
  * The USB Ethernet instance data.
  */
@@ -356,8 +365,8 @@ typedef struct USBNET
     /** NTH sequence number. */
     uint16_t                            idSequence;
 
-    /** Endpoint 0 is the default control pipe, 1 is the host->dev bulk pipe and 2
-     * is the dev->host one, and 3 is the interrupt dev -> host one. */
+    /** Endpoint 0 is the default control pipe, 1 is the dev->host bulk pipe and 2
+     * is the host->dev one, and 3 is the interrupt dev -> host one. */
     USBNETEP                            aEps[4];
 
     /** The "hardware" MAC address. */
@@ -378,6 +387,13 @@ typedef struct USBNET
     bool                                fLinkTempDown;
     /** Link Up(/Restore) Timer. */
     TMTIMERHANDLE                       hTimerLinkUp;
+    /** Bounded transmit FIFO, protected by CritSect. */
+    TMTIMERHANDLE                       hTimerTx;
+    USBNETTX                            aTx[32];
+    unsigned                            iTx;
+    unsigned                            cTx;
+    bool                                fTxNotified;
+    bool                                fTxTimerCreated;
 
     bool                                fInitialLinkStatusSent;
     bool                                fInitialSpeedChangeSent;
@@ -419,6 +435,9 @@ typedef struct USBNET
     PVUSBURB                            pResetUrb;
 
     STAMCOUNTER                         StatReceiveBytes;
+    STAMCOUNTER                         StatTxDropped;
+    STAMCOUNTER                         StatRxDropped;
+    STAMCOUNTER                         StatRxWaitNs;
     STAMCOUNTER                         StatTransmitBytes;
 
     uint32_t                            u32PktNo;
@@ -1182,6 +1201,22 @@ static void usbNetCompleteNotificationOk(PUSBNET pThis, PVUSBURB pUrb, const voi
 }
 
 
+static void usbNetTxPop(PUSBNET pThis)
+{
+    RTMemFree(pThis->aTx[pThis->iTx].pb);
+    pThis->iTx = (pThis->iTx + 1) % RT_ELEMENTS(pThis->aTx);
+    pThis->cTx--;
+}
+
+static void usbNetTxPurge(PUSBNET pThis)
+{
+    STAM_REL_COUNTER_ADD(&pThis->StatTxDropped, pThis->cTx);
+    while (pThis->cTx)
+        usbNetTxPop(pThis);
+    pThis->fTxNotified = false;
+}
+
+
 /**
  * Reset worker for usbNetUsbReset, usbNetUsbSetConfiguration and
  * usbNetUrbHandleDefaultPipe.
@@ -1201,6 +1236,7 @@ static int usbNetResetWorker(PUSBNET pThis, PVUSBURB pUrb, bool fSetConfig)
     if (!pUrb && !fSetConfig) /* (only device reset) */
         pThis->bConfigurationValue = 0; /* default */
 
+    usbNetTxPurge(pThis);
     pThis->idSequence = 0;
 
     /*
@@ -1253,23 +1289,46 @@ static DECLCALLBACK(int) usbNetNetworkDown_WaitReceiveAvail(PPDMINETWORKDOWN pIn
     LogFlowFunc(("/#%u/ pInterface=%p cMillies=%u\n", pThis->pUsbIns->iInstance, pInterface, cMillies));
 
     RTCritSectEnter(&pThis->CritSect);
-    pThis->fHaveToHostQueueWaiter = usbNetQueueIsEmpty(&pThis->ToHostQueue) && !pThis->fSuspended;
-    RTCritSectLeave(&pThis->CritSect);
-    /*
-    * It is ok to read fHaveToHostQueueWaiter outside of the critical section because:
-    * 1) There is only one receive thread that calls this function;
-    * 2) This is the only function that modifies fHaveToHostQueueWaiter.
-    */
-    while (ASMAtomicReadBool(&pThis->fHaveToHostQueueWaiter))
+    if (!pThis->fSuspended && usbNetQueueIsEmpty(&pThis->ToHostQueue))
     {
-        rc = RTSemEventWait(pThis->hEvtToHostQueue, cMillies);
-
-        RTCritSectEnter(&pThis->CritSect);
-        pThis->fHaveToHostQueueWaiter = usbNetQueueIsEmpty(&pThis->ToHostQueue) && !pThis->fSuspended;
-        RTCritSectLeave(&pThis->CritSect);
-        Log6Func(("/#%u/ pInterface=%p received hEvtToHostQueue, %s need to wait\n",
-                  pThis->pUsbIns->iInstance, pInterface, pThis->fHaveToHostQueueWaiter ? "still" : "no"));
+        if (!cMillies)
+            rc = VERR_NET_NO_BUFFER_SPACE;
+        else
+        {
+            /* Only one receiver.  A stale event must not restart the timeout. */
+            uint64_t const nsStart = RTTimeNanoTS();
+            RTMSINTERVAL cLeft = cMillies;
+            pThis->fHaveToHostQueueWaiter = true;
+            for (;;)
+            {
+                RTCritSectLeave(&pThis->CritSect);
+                rc = RTSemEventWait(pThis->hEvtToHostQueue, cLeft);
+                RTCritSectEnter(&pThis->CritSect);
+                if (pThis->fSuspended || !usbNetQueueIsEmpty(&pThis->ToHostQueue))
+                {
+                    rc = VINF_SUCCESS;
+                    break;
+                }
+                if (RT_FAILURE(rc))
+                    break;
+                if (cMillies != RT_INDEFINITE_WAIT)
+                {
+                    uint64_t const cElapsed = (RTTimeNanoTS() - nsStart) / RT_NS_1MS;
+                    if (cElapsed >= cMillies)
+                    {
+                        rc = VERR_TIMEOUT;
+                        break;
+                    }
+                    cLeft = cMillies - (RTMSINTERVAL)cElapsed;
+                }
+            }
+            pThis->fHaveToHostQueueWaiter = false;
+            STAM_REL_COUNTER_ADD(&pThis->StatRxWaitNs, RTTimeNanoTS() - nsStart);
+        }
     }
+    if (pThis->fSuspended)
+        rc = VERR_INTERRUPTED;
+    RTCritSectLeave(&pThis->CritSect);
     LogFlowFunc(("/#%u/ pInterface=%p returned %u\n", pThis->pUsbIns->iInstance, pInterface, rc));
     return rc;
 }
@@ -1381,17 +1440,19 @@ static DECLCALLBACK(int) usbNetNetworkDown_Receive(PPDMINETWORKDOWN pInterface, 
 
     if (usbNetQueueIsEmpty(&pThis->ToHostQueue) || pThis->fSuspended)
     {
+        STAM_REL_COUNTER_INC(&pThis->StatRxDropped);
         RTCritSectLeave(&pThis->CritSect);
         LogFlowFunc(("/#%u/ return %Rrc due to %s\n", pThis->pUsbIns->iInstance, VINF_SUCCESS, pThis->fSuspended ? "being suspended" : "empty host queue"));
         return VINF_SUCCESS;
     }
 
     PVUSBURB pUrb = usbNetQueueRemoveHead(&pThis->ToHostQueue);
-    PUSBNETEP pEp = &pThis->aEps[2];
+    PUSBNETEP pEp = &pThis->aEps[1];
 
     if (RT_UNLIKELY(pEp->fHalted))
     {
-        usbNetCompleteStall(pThis, NULL, pUrb, "Halted pipe");
+        usbNetCompleteStall(pThis, pEp, pUrb, "Halted pipe");
+        STAM_REL_COUNTER_INC(&pThis->StatRxDropped);
         RTCritSectLeave(&pThis->CritSect);
         return VINF_SUCCESS;
     }
@@ -1402,6 +1463,7 @@ static DECLCALLBACK(int) usbNetNetworkDown_Receive(PPDMINETWORKDOWN pInterface, 
              sizeof(USBNCMNTH16) + sizeof(USBNCMNDP16) + cb));
         pUrb->enmStatus = VUSBSTATUS_DATA_OVERRUN;
         usbNetLinkDone(pThis, pUrb);
+        STAM_REL_COUNTER_INC(&pThis->StatRxDropped);
         RTCritSectLeave(&pThis->CritSect);
         return VINF_SUCCESS;
     }
@@ -1439,16 +1501,113 @@ static DECLCALLBACK(int) usbNetNetworkDown_Receive(PPDMINETWORKDOWN pInterface, 
     return VINF_SUCCESS;
 }
 
+/* Only frames which the backend has not accepted may be retried.  The
+ * USB request belongs to the guest again once completed, so keep copies. */
+static bool usbNetTxTry(PUSBNET pThis, const uint8_t *pb, uint16_t cb, bool fWorker)
+{
+    PPDMINETWORKUP pNet = pThis->Lun0.pINetwork;
+    bool fSubmitted = false;
+    int rc = pNet->pfnBeginXmit(pNet, fWorker);
+    if (RT_SUCCESS(rc))
+    {
+        PPDMSCATTERGATHER pBuf = NULL;
+        rc = pNet->pfnAllocBuf(pNet, cb, NULL, &pBuf);
+        if (RT_SUCCESS(rc))
+        {
+            if (pBuf)
+            {
+                memcpy(pBuf->aSegs[0].pvSeg, pb, cb);
+                pBuf->cbUsed = cb;
+                usbNetPacketDump(pThis, pb, cb, "--> Tx");
+                /* SendBuf consumes pBuf even on error. */
+                fSubmitted = true;
+                rc = pNet->pfnSendBuf(pNet, pBuf, fWorker);
+            }
+            else
+                rc = VERR_NO_MEMORY;
+        }
+        pNet->pfnEndXmit(pNet);
+    }
+    /* After SendBuf, TRY_AGAIN is ambiguous: IntNet can commit the
+     * frame before asking the switch to process it. Do not replay it. */
+    if ((!fSubmitted && rc == VERR_TRY_AGAIN) || rc == VERR_NET_NO_BUFFER_SPACE)
+        return false;
+    if (RT_SUCCESS(rc))
+        STAM_REL_COUNTER_ADD(&pThis->StatTransmitBytes, cb);
+    else
+        STAM_REL_COUNTER_INC(&pThis->StatTxDropped);
+    return true;
+}
+
+static void usbNetTxArm(PUSBNET pThis, unsigned cMs)
+{
+    int const rc = PDMUsbHlpTimerSetMillies(pThis->pUsbIns, pThis->hTimerTx, cMs);
+    if (RT_FAILURE(rc))
+        usbNetTxPurge(pThis);
+}
+
+/* Called under CritSect. Never let a newer datagram overtake a deferred one. */
+static void usbNetTxSubmit(PUSBNET pThis, const uint8_t *pb, uint16_t cb)
+{
+    if (!pThis->fSuspended && pThis->Lun0.pINetwork)
+    {
+        if (!pThis->cTx && usbNetTxTry(pThis, pb, cb, true))
+            return;
+        if (pThis->cTx < RT_ELEMENTS(pThis->aTx))
+        {
+            USBNETTX &Tx = pThis->aTx[(pThis->iTx + pThis->cTx) % RT_ELEMENTS(pThis->aTx)];
+            Tx.pb = (uint8_t *)RTMemDup(pb, cb);
+            if (Tx.pb)
+            {
+                Tx.cb = cb;
+                Tx.msQueued = RTTimeMilliTS();
+                if (++pThis->cTx == 1)
+                    usbNetTxArm(pThis, 2);
+                return;
+            }
+        }
+    }
+    STAM_REL_COUNTER_INC(&pThis->StatTxDropped);
+}
+
+/* The timer also services backends which never signal XmitPending. */
+static DECLCALLBACK(void) usbNetTxTimer(PPDMUSBINS pUsbIns, TMTIMERHANDLE hTimer, void *pvUser)
+{
+    RT_NOREF(pUsbIns, hTimer);
+    PUSBNET pThis = (PUSBNET)pvUser;
+    RTCritSectEnter(&pThis->CritSect);
+    pThis->fTxNotified = false;
+    while (pThis->cTx)
+    {
+        USBNETTX const &Tx = pThis->aTx[pThis->iTx];
+        if (pThis->fSuspended || !pThis->Lun0.pINetwork || RTTimeMilliTS() - Tx.msQueued >= 50)
+            STAM_REL_COUNTER_INC(&pThis->StatTxDropped);
+        else if (!usbNetTxTry(pThis, Tx.pb, Tx.cb, false))
+        {
+            usbNetTxArm(pThis, 2);
+            break;
+        }
+        usbNetTxPop(pThis);
+    }
+    RTCritSectLeave(&pThis->CritSect);
+}
+
 /**
  * @interface_method_impl{PDMINETWORKDOWN,pfnXmitPending}
  */
 static DECLCALLBACK(void) usbNetNetworkDown_XmitPending(PPDMINETWORKDOWN pInterface)
 {
-    RT_NOREF(pInterface);
-#ifdef LOG_ENABLED
     PUSBNET pThis = RT_FROM_MEMBER(pInterface, USBNET, Lun0.INetworkDown);
-    LogFlowFunc(("/#%u/ pInterface=%p\n", pThis->pUsbIns->iInstance, pInterface));
-#endif
+    /* Never wait on the device lock while called from the backend. */
+    if (RT_SUCCESS(RTCritSectTryEnter(&pThis->CritSect)))
+    {
+        if (pThis->cTx && !pThis->fTxNotified)
+        {
+            pThis->fTxNotified = true;
+            usbNetTxArm(pThis, 1);
+        }
+        RTCritSectLeave(&pThis->CritSect);
+    }
 }
 
 
@@ -1615,7 +1774,7 @@ static int usbNetHandleBulkHostToDev(PUSBNET pThis, PUSBNETEP pEp, PVUSBURB pUrb
      * Stall the request if the pipe is halted.
      */
     if (RT_UNLIKELY(pEp->fHalted))
-        return usbNetCompleteStall(pThis, NULL, pUrb, "Halted pipe");
+        return usbNetCompleteStall(pThis, pEp, pUrb, "Halted pipe");
 
     /*
      * Process the transfer.
@@ -1624,126 +1783,67 @@ static int usbNetHandleBulkHostToDev(PUSBNET pThis, PUSBNETEP pEp, PVUSBURB pUrb
     if (pUrb->cbData < sizeof(*pNth16))
     {
         LogFunc(("/#%u/ Bad NTH16: cbData=%#x < min=%#x\n", pThis->pUsbIns->iInstance, pUrb->cbData, sizeof(*pNth16) ));
-        return usbNetCompleteStall(pThis, NULL, pUrb, "BAD NTH16");
+        return usbNetCompleteStall(pThis, pEp, pUrb, "BAD NTH16");
     }
     if (pNth16->dwSignature != USBNCMNTH16_SIGNATURE)
     {
         LogFunc(("/#%u/ NTH16: Invalid dwSignature value: %#x\n", pThis->pUsbIns->iInstance, pNth16->dwSignature));
-        return usbNetCompleteStall(pThis, NULL, pUrb, "Bad NTH16");
+        return usbNetCompleteStall(pThis, pEp, pUrb, "Bad NTH16");
     }
     Log2Func(("/#%u/ NTH16: wHeaderLength=%#x wSequence=%#x wBlockLength=%#x wNdpIndex=%#x cbData=%#x fShortNotOk=%RTbool\n", pThis->pUsbIns->iInstance,
               pNth16->wHeaderLength, pNth16->wSequence, pNth16->wBlockLength, pNth16->wNdpIndex, pUrb->cbData, pUrb->fShortNotOk));
     if (pNth16->wHeaderLength != sizeof(*pNth16))
     {
         LogFunc(("/#%u/ NTH16: Bad wHeaderLength value: %#x\n", pThis->pUsbIns->iInstance, pNth16->wHeaderLength));
-        return usbNetCompleteStall(pThis, NULL, pUrb, "Bad NTH16");
+        return usbNetCompleteStall(pThis, pEp, pUrb, "Bad NTH16");
 
     }
-    if (pNth16->wBlockLength > pUrb->cbData)
+    size_t const cbBlock = pNth16->wBlockLength;
+    if (cbBlock > pUrb->cbData || !pNth16->wNdpIndex)
+        return usbNetCompleteStall(pThis, pEp, pUrb, "Bad block");
+
+    /* Validate the complete chain before submitting any frame. NDP16
+     * offsets are four-byte aligned. A bit per possible offset allows
+     * non-monotonic chains without processing a table twice. */
+    uint8_t abSeen[65536 / 4 / 8] = {0};
+    for (unsigned iPass = 0; iPass < 2; ++iPass)
     {
-        LogFunc(("/#%u/ NTH16: Bad wBlockLength value: %#x\n", pThis->pUsbIns->iInstance, pNth16->wBlockLength));
-        return usbNetCompleteStall(pThis, NULL, pUrb, "Bad NTH16");
-    }
-
-    if (pNth16->wNdpIndex < sizeof(*pNth16))
-    {
-        LogFunc(("/#%u/ NTH16: wNdpIndex is too small: %#x (%u), at least required %#x\n", pThis->pUsbIns->iInstance,
-             pNth16->wNdpIndex, pNth16->wNdpIndex, sizeof(*pNth16) ));
-        return usbNetCompleteStall(pThis, NULL, pUrb, "Bad NTH16");
-    }
-
-    /* Walk the NDPs and process the datagrams. */
-    uint16_t offNdp16Next = pNth16->wNdpIndex;
-    while (offNdp16Next)
-    {
-        if (offNdp16Next >= pUrb->cbData)
+        uint16_t off = pNth16->wNdpIndex;
+        while (off)
         {
-            LogFunc(("/#%u/ Bad NDP16: offNdp16Next=%#x >= cbData=%#x\n", pThis->pUsbIns->iInstance, offNdp16Next, pUrb->cbData));
-            return usbNetCompleteStall(pThis, NULL, pUrb, "BAD NDP16");
-        }
-
-        size_t cbNdpMax = pUrb->cbData - offNdp16Next;
-        PCUSBNCMNDP16 pNdp16 = (PCUSBNCMNDP16)&pUrb->pbData[pNth16->wNdpIndex];
-        if (cbNdpMax < sizeof(*pNdp16))
-        {
-            LogFunc(("/#%u/ Bad NDP16: cbNdpMax=%#x < min=%#x\n", pThis->pUsbIns->iInstance, cbNdpMax, sizeof(*pNdp16) ));
-            return usbNetCompleteStall(pThis, NULL, pUrb, "BAD NDP16");
-        }
-
-        if (   pNdp16->dwSignature != USBNCMNDP16_SIGNATURE_NCM0
-            && pNdp16->dwSignature != USBNCMNDP16_SIGNATURE_NCM1)
-        {
-            LogFunc(("/#%u/ NDP16: Invalid dwSignature value: %#x\n", pThis->pUsbIns->iInstance, pNdp16->dwSignature));
-            return usbNetCompleteStall(pThis, NULL, pUrb, "Bad NDP16");
-        }
-
-        if (   pNdp16->wLength < sizeof(*pNdp16)
-            || (pNdp16->wLength & 0x3)
-            || pNdp16->wLength > cbNdpMax)
-        {
-            LogFunc(("/#%u/ NDP16: Invalid size value: %#x, req. (min %#x max %#x)\n", pThis->pUsbIns->iInstance,
-                 pNdp16->wLength, sizeof(*pNdp16), cbNdpMax));
-            return usbNetCompleteStall(pThis, NULL, pUrb, "Bad NDP16");
-        }
-
-        if (pNdp16->dwSignature == USBNCMNDP16_SIGNATURE_NCM0)
-        {
-            PCUSBNCMNDP16DGRAM pDGram = &pNdp16->DataGram0;
-            size_t cEntries = 2 + (pNdp16->wLength - (sizeof(*pNdp16))) / sizeof(*pDGram);
-
-            int rc = pThis->Lun0.pINetwork->pfnBeginXmit(pThis->Lun0.pINetwork, true /* fOnWorkerThread */);
-            if (RT_FAILURE(rc))
-                return usbNetCompleteStall(pThis, NULL, pUrb, "BeginXmit failed");
-
-            for (uint32_t i = 0; i < cEntries; i++)
+            if (off < sizeof(*pNth16) || (off & 3) || off + sizeof(USBNCMNDP16) > cbBlock)
+                return usbNetCompleteStall(pThis, pEp, pUrb, "Bad NDP16 offset");
+            if (!iPass)
             {
-                /* Either 0 element marks end of list. */
-                if (   pDGram->wDatagramIndex == 0
-                    || pDGram->wDatagramLength == 0)
-                    break;
-
-                if (   pDGram->wDatagramIndex < sizeof(*pNth16)
-                    || pDGram->wDatagramIndex >= pUrb->cbData)
-                {
-                    LogFunc(("/#%u/ DGRAM16: Invalid wDatagramIndex value: %#x\n", pThis->pUsbIns->iInstance, pDGram->wDatagramIndex));
-                    return usbNetCompleteStall(pThis, NULL, pUrb, "Bad DGRAM16");
-                }
-
-                if (pUrb->cbData - pDGram->wDatagramIndex < pDGram->wDatagramLength)
-                {
-                    LogFunc(("/#%u/ DGRAM16: Invalid wDatagramLength value: %#x (max %#x)\n", pThis->pUsbIns->iInstance,
-                         pDGram->wDatagramLength, pUrb->cbData - pDGram->wDatagramIndex));
-                    return usbNetCompleteStall(pThis, NULL, pUrb, "Bad DGRAM16");
-                }
-
-                PPDMSCATTERGATHER pSgBuf;
-                rc = pThis->Lun0.pINetwork->pfnAllocBuf(pThis->Lun0.pINetwork, pDGram->wDatagramLength, NULL /*pGso*/, &pSgBuf);
-                if (RT_SUCCESS(rc) && pSgBuf)
-                {
-                    uint8_t *pbBuf = (uint8_t *)pSgBuf->aSegs[0].pvSeg;
-                    memcpy(pbBuf, &pUrb->pbData[pDGram->wDatagramIndex], pDGram->wDatagramLength);
-                    usbNetPacketDump(pThis, pbBuf, pDGram->wDatagramLength, "--> Tx");
-                    pSgBuf->cbUsed = pDGram->wDatagramLength;
-                    rc = pThis->Lun0.pINetwork->pfnSendBuf(pThis->Lun0.pINetwork, pSgBuf, true /* fOnWorkerThread */);
-                    if (RT_FAILURE(rc))
-                        return usbNetCompleteStall(pThis, NULL, pUrb, "SendBuf failed");
-                    STAM_REL_COUNTER_ADD(&pThis->StatTransmitBytes, pDGram->wDatagramLength);
-                }
-                else
-                    return usbNetCompleteStall(pThis, NULL, pUrb, "AllocBuf failed");
-
-                pDGram++;
+                uint8_t const fBit = (uint8_t)(1U << ((off >> 2) & 7));
+                if (abSeen[off >> 5] & fBit)
+                    return usbNetCompleteStall(pThis, pEp, pUrb, "Repeated NDP16");
+                abSeen[off >> 5] |= fBit;
             }
+            PCUSBNCMNDP16 pNdp = (PCUSBNCMNDP16)&pUrb->pbData[off];
+            if (   pNdp->dwSignature != USBNCMNDP16_SIGNATURE_NCM0
+                || pNdp->wLength < sizeof(*pNdp) || (pNdp->wLength & 3)
+                || (size_t)off + pNdp->wLength > cbBlock)
+                return usbNetCompleteStall(pThis, pEp, pUrb, "Bad NDP16");
 
-            pThis->Lun0.pINetwork->pfnEndXmit(pThis->Lun0.pINetwork);
+            size_t const offEnd = off + pNdp->wLength;
+            size_t i = off + RT_UOFFSETOF(USBNCMNDP16, DataGram0);
+            for (; i < offEnd; i += sizeof(USBNCMNDP16DGRAM))
+            {
+                PCUSBNCMNDP16DGRAM pGram = (PCUSBNCMNDP16DGRAM)&pUrb->pbData[i];
+                uint16_t const idx = pGram->wDatagramIndex;
+                uint16_t const cb = pGram->wDatagramLength;
+                if (!idx && !cb)
+                    break;
+                if (!cb || idx < sizeof(*pNth16) || (size_t)idx + cb > cbBlock)
+                    return usbNetCompleteStall(pThis, pEp, pUrb, "Bad DGRAM16");
+                if (iPass)
+                    usbNetTxSubmit(pThis, &pUrb->pbData[idx], cb);
+            }
+            if (i == offEnd)
+                return usbNetCompleteStall(pThis, pEp, pUrb, "Unterminated NDP16");
+            off = pNdp->wNextNdpIndex;
         }
-        else
-        {
-            LogFunc(("/#%u/ NDP16: Not implemented\n", pThis->pUsbIns->iInstance));
-            return usbNetCompleteStall(pThis, NULL, pUrb, "Bad NDP16");
-        }
-
-        offNdp16Next = pNdp16->wNextNdpIndex;
     }
 
     return usbNetCompleteOk(pThis, pUrb, pUrb->cbData);
@@ -1760,7 +1860,7 @@ static int usbNetHandleBulkDevToHost(PUSBNET pThis, PUSBNETEP pEp, PVUSBURB pUrb
      * pending request yet.
      */
     if (RT_UNLIKELY(pEp->fHalted))
-        return usbNetCompleteStall(pThis, NULL, pUrb, pEp->fHalted ? "Halted pipe" : "No request");
+        return usbNetCompleteStall(pThis, pEp, pUrb, "Halted pipe");
 
     usbNetQueueAddTail(&pThis->ToHostQueue, pUrb);
     if (pThis->fHaveToHostQueueWaiter)
@@ -1778,7 +1878,7 @@ static int usbNetHandleIntrDevToHost(PUSBNET pThis, PUSBNETEP pEp, PVUSBURB pUrb
 {
     /* Stall the request if the pipe is halted. */
     if (RT_UNLIKELY(pEp->fHalted))
-        return usbNetCompleteStall(pThis, NULL, pUrb, pEp->fHalted ? "Halted pipe" : "No request");
+        return usbNetCompleteStall(pThis, pEp, pUrb, "Halted pipe");
 
     /* CONNECTION_SPEED_CHANGE is sent first, followed by NETWORK_CONNECTION. See [NCM10] (section 7.1) */
     if (!pThis->fInitialSpeedChangeSent)
@@ -2213,8 +2313,11 @@ static DECLCALLBACK(void) usbNetDriverDetach(PPDMUSBINS pUsbIns, unsigned iLUN, 
     /*
      * Zero some important members.
      */
+    RTCritSectEnter(&pThis->CritSect);
+    usbNetTxPurge(pThis);
     pThis->Lun0.pIBase    = NULL;
     pThis->Lun0.pINetwork = NULL;
+    RTCritSectLeave(&pThis->CritSect);
 }
 
 
@@ -2245,6 +2348,7 @@ static DECLCALLBACK(void) usbNetVMSuspend(PPDMUSBINS pUsbIns)
     LogFlowFunc(("/#%u/ enmReason=%u\n", pUsbIns->iInstance, enmReason));
 #endif
     RTCritSectEnter(&pThis->CritSect);
+    usbNetTxPurge(pThis);
     pThis->fSuspended = true;
     /* Unblock receive thread */
     RTSemEventSignal(pThis->hEvtToHostQueue);
@@ -2278,11 +2382,14 @@ static DECLCALLBACK(void) usbNetDestruct(PPDMUSBINS pUsbIns)
     PUSBNET pThis = PDMINS_2_DATA(pUsbIns, PUSBNET);
     LogFlowFunc(("/#%u/\n", pUsbIns->iInstance));
 
+    if (pThis->fTxTimerCreated)
+        PDMUsbHlpTimerDestroy(pUsbIns, pThis->hTimerTx);
     PDMUsbHlpTimerDestroy(pUsbIns, pThis->hTimerLinkUp);
 
     if (RTCritSectIsInitialized(&pThis->CritSect))
     {
         RTCritSectEnter(&pThis->CritSect);
+        usbNetTxPurge(pThis);
         RTCritSectLeave(&pThis->CritSect);
         RTCritSectDelete(&pThis->CritSect);
     }
@@ -2397,6 +2504,11 @@ static DECLCALLBACK(int) usbNetConstruct(PPDMUSBINS pUsbIns, int iInstance, PCFG
                               "Link Up", &pThis->hTimerLinkUp);
     AssertRCReturn(rc, rc);
 
+    rc = PDMUsbHlpTimerCreate(pUsbIns, TMCLOCK_VIRTUAL, usbNetTxTimer, pThis,
+                              TMTIMER_FLAGS_DEFAULT_CRIT_SECT, "TX retry", &pThis->hTimerTx);
+    AssertRCReturn(rc, rc);
+    pThis->fTxTimerCreated = true;
+
     /*
      * Build the USB descriptors.
      */
@@ -2452,6 +2564,12 @@ static DECLCALLBACK(int) usbNetConstruct(PPDMUSBINS pUsbIns, int iInstance, PCFG
      * Register statistics.
      * The /Public/ bits are official and used by session info in the GUI.
      */
+    PDMUsbHlpSTAMRegisterF(pUsbIns, &pThis->StatTxDropped, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
+                           "Datagrams dropped or reported failed by the backend", "/UsbNet/%u/TxDropped", iInstance);
+    PDMUsbHlpSTAMRegisterF(pUsbIns, &pThis->StatRxDropped, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
+                           "Frames discarded by the USB receive path", "/UsbNet/%u/RxDropped", iInstance);
+    PDMUsbHlpSTAMRegisterF(pUsbIns, &pThis->StatRxWaitNs, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_NS,
+                           "Total time waiting for USB receive buffers", "/UsbNet/%u/RxWaitNs", iInstance);
     PDMUsbHlpSTAMRegisterF(pUsbIns, &pThis->StatReceiveBytes,  STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_BYTES,
                            "Amount of data received",    "/Public/NetAdapter/%u/BytesReceived", iInstance);
     PDMUsbHlpSTAMRegisterF(pUsbIns, &pThis->StatTransmitBytes, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_BYTES,

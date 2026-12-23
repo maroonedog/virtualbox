@@ -776,7 +776,7 @@ GaDrvEnvKmt::gaEnvFenceWait(void *pvEnv,
     GaDrvEnvKmt *pThis = (GaDrvEnvKmt *)pvEnv;
 
     if (!pThis->mKmtCallbacks.hDevice)
-        return 0;
+        return -1;
 
     bool fSuccess = vboxDdiFenceWait(&pThis->mKmtCallbacks, u32FenceHandle, u32TimeoutUS);
     return fSuccess ? 0 : -1;
@@ -853,6 +853,8 @@ vboxCalcCommandLength(const uint8_t *pu8Commands, uint32_t cbCommands, uint32_t 
             }
 
             const SVGA3dCmdHeader *pHeader = (SVGA3dCmdHeader *)pu8Src;
+            if (pHeader->size > cbSrcLeft - sizeof(SVGA3dCmdHeader))
+                return false;
             cbCmd = sizeof(SVGA3dCmdHeader) + pHeader->size;
             if (cbCmd % sizeof(uint32_t) != 0)
             {
@@ -891,59 +893,41 @@ vboxCalcCommandLength(const uint8_t *pu8Commands, uint32_t cbCommands, uint32_t 
 
 static bool
 vboxDdiRender(GaKmtCallbacks *pKmtCallbacks,
-              GAWDDMCONTEXTINFO *pContextInfo, uint32_t u32FenceHandle, void *pvCommands, uint32_t cbCommands,
+              GAWDDMCONTEXTINFO *pContextInfo, uint32_t *pu32LastFence, void *pvCommands, uint32_t cbCommands,
               ULONGLONG PresentHistoryToken, bool fPresentRedirected)
 {
-    uint32_t cbLeft;
-    const uint8_t *pu8Src;
-
-    cbLeft = cbCommands;
-    pu8Src = (uint8_t *)pvCommands;
-    /* Even when cbCommands is 0, submit the fence. The following code deals with this. */
+    uint32_t cbLeft = cbCommands;
+    const uint8_t *pu8Src = (const uint8_t *)pvCommands;
+    /* Also submit an explicitly requested empty fence. */
     do
     {
-        /* Actually available space. */
+        uint32_t u32FenceHandle = 0;
         const uint32_t cbAvail = pContextInfo->CommandBufferSize;
-        if (cbAvail <= sizeof(u32FenceHandle))
-        {
+        if (!pContextInfo->pCommandBuffer || cbAvail < sizeof(u32FenceHandle))
             return false;
-        }
 
-        /* How many bytes of command data still to copy. */
         uint32_t cbCommandChunk = cbLeft;
-
-        /* How many bytes still to copy. */
-        uint32_t cbToCopy = sizeof(u32FenceHandle) + cbCommandChunk;
-
-        /* Copy the buffer identifier. */
-        if (cbToCopy <= cbAvail)
+        if (cbCommandChunk > cbAvail - sizeof(u32FenceHandle))
         {
-            /* Command buffer is big enough. */
-            *(uint32_t *)pContextInfo->pCommandBuffer = u32FenceHandle;
-        }
-        else
-        {
-            /* Split. Write zero as buffer identifier. */
-            *(uint32_t *)pContextInfo->pCommandBuffer = 0;
-
-            /* Get how much commands data will fit in the buffer. */
             if (!vboxCalcCommandLength(pu8Src, cbCommandChunk, cbAvail - sizeof(u32FenceHandle), &cbCommandChunk))
-            {
                 return false;
-            }
-
-            cbToCopy = sizeof(u32FenceHandle) + cbCommandChunk;
         }
 
+        /* Keep the last accepted chunk protected until the next submission
+         * succeeds. A failed split must still return a usable prefix fence. */
+        if (pu32LastFence)
+        {
+            if (!vboxDdiFenceCreate(pKmtCallbacks, pContextInfo, &u32FenceHandle) || !u32FenceHandle)
+                return false;
+        }
+        const uint32_t cbToCopy = sizeof(u32FenceHandle) + cbCommandChunk;
+        *(uint32_t *)pContextInfo->pCommandBuffer = u32FenceHandle;
         if (cbCommandChunk)
         {
-            /* Copy the command data. */
             memcpy((uint8_t *)pContextInfo->pCommandBuffer + sizeof(u32FenceHandle), pu8Src, cbCommandChunk);
+            pu8Src += cbCommandChunk;
+            cbLeft -= cbCommandChunk;
         }
-
-        /* Advance the command position. */
-        pu8Src += cbCommandChunk;
-        cbLeft -= cbCommandChunk;
 
         D3DKMT_RENDER RenderData;
         memset(&RenderData, 0, sizeof(RenderData));
@@ -968,8 +952,16 @@ vboxDdiRender(GaKmtCallbacks *pKmtCallbacks,
         }
         else if (Status != STATUS_SUCCESS)
         {
-            AssertFailed();
+            if (u32FenceHandle)
+                vboxDdiFenceUnref(pKmtCallbacks, u32FenceHandle);
             return false;
+        }
+
+        if (pu32LastFence)
+        {
+            if (*pu32LastFence)
+                vboxDdiFenceUnref(pKmtCallbacks, *pu32LastFence);
+            *pu32LastFence = u32FenceHandle;
         }
 
         pContextInfo->pCommandBuffer        = RenderData.pNewCommandBuffer;
@@ -991,27 +983,15 @@ bool GaDrvEnvKmt::doRender(uint32_t u32Cid, void *pvCommands, uint32_t cbCommand
     if (!pContextInfo)
         return false;
 
-    bool fSuccess = true;
     u32FenceHandle = 0;
-    if (pFenceQuery)
+    bool const fSuccess = vboxDdiRender(&mKmtCallbacks, pContextInfo, pFenceQuery ? &u32FenceHandle : NULL,
+                                        pvCommands, cbCommands, PresentHistoryToken, fPresentRedirected);
+    if (pFenceQuery && u32FenceHandle)
     {
-        fSuccess = vboxDdiFenceCreate(&mKmtCallbacks, pContextInfo, &u32FenceHandle);
-    }
-
-    if (fSuccess)
-    {
-        fSuccess = vboxDdiRender(&mKmtCallbacks, pContextInfo, u32FenceHandle,
-                                 pvCommands, cbCommands, PresentHistoryToken, fPresentRedirected);
-        if (fSuccess)
-        {
-            if (pFenceQuery)
-            {
-                if (!vboxDdiFenceQuery(&mKmtCallbacks, u32FenceHandle, pFenceQuery))
-                {
-                    pFenceQuery->u32FenceStatus = GA_FENCE_STATUS_NULL;
-                }
-            }
-        }
+        if (!vboxDdiFenceQuery(&mKmtCallbacks, u32FenceHandle, pFenceQuery))
+            pFenceQuery->u32FenceStatus = GA_FENCE_STATUS_NULL;
+        /* Transfer ownership even on query failure or partial submission. */
+        pFenceQuery->u32FenceHandle = u32FenceHandle;
     }
     return fSuccess;
 }
@@ -1024,7 +1004,8 @@ GaDrvEnvKmt::gaEnvRender(void *pvEnv,
                          GAFENCEQUERY *pFenceQuery)
 {
     GaDrvEnvKmt *pThis = (GaDrvEnvKmt *)pvEnv;
-    return pThis->doRender(u32Cid, pvCommands, cbCommands, pFenceQuery, 0, false) ? 1 : 0;
+    /* Same pfnRender contract as GaDrvEnvWddm: zero means success. */
+    return pThis->doRender(u32Cid, pvCommands, cbCommands, pFenceQuery, 0, false) ? 0 : 1;
 }
 
 bool GaDrvEnvKmt::drvEnvKmtRenderCompose(uint32_t u32Cid,

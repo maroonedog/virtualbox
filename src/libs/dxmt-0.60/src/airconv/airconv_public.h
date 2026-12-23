@@ -24,6 +24,15 @@ enum class ShaderType {
   Amplification,
 };
 
+// High half of the sampler metadata. The low half is the float LOD bias.
+enum SM50SamplerFlags : uint64_t {
+  SM50_BORDER_COLOR = 1ull << 32,
+  SM50_BORDER_U = 1ull << 33,
+  SM50_BORDER_V = 1ull << 34,
+  SM50_BORDER_POINT = 1ull << 35,
+  SM50_BORDER_LINEAR = 1ull << 36,
+};
+
 enum class SM50BindingType : uint32_t {
   ConstantBuffer,
   Sampler,
@@ -172,7 +181,8 @@ GetArgumentIndex(SM50BindingType Type, uint32_t SM50BindingSlot) {
   case SM50BindingType::ConstantBuffer:
     return SM50BindingSlot;
   case SM50BindingType::Sampler:
-    return SM50BindingSlot + 32;
+    // Sampler, bias/flags, white sampler, border RG and B. Slots 32..111.
+    return 5 * SM50BindingSlot + 32;
   case SM50BindingType::SRV:
     return SM50BindingSlot * 3 + 128;
   case SM50BindingType::UAV:

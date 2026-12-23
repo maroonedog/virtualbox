@@ -37,6 +37,18 @@
 
 #include <iprt/time.h>
 
+/* Wake current waiters, bar new lookups and release only the creator's
+ * reference. Outstanding waits and submissions own independent references. */
+static void gaFenceCloseLocked(VBOXWDDM_EXT_GA *pGaDevExt, GAFENCEOBJECT *pFO)
+{
+    Assert(!(pFO->fu32FenceFlags & GAFENCE_F_DELETED));
+    pFO->fu32FenceFlags |= GAFENCE_F_DELETED;
+    pFO->pDevice = NULL;
+    if (pFO->fu32FenceFlags & GAFENCE_F_WAITED)
+        KeSetEvent(&pFO->event, 0, FALSE);
+    GaFenceUnrefLocked(pGaDevExt, pFO);
+}
+
 void GaFenceObjectsDestroy(VBOXWDDM_EXT_GA *pGaDevExt,
                            PVBOXWDDM_DEVICE pDevice)
 {
@@ -48,9 +60,14 @@ void GaFenceObjectsDestroy(VBOXWDDM_EXT_GA *pGaDevExt,
     GAFENCEOBJECT *pIter, *pNext;
     RTListForEachSafe(&pGaDevExt->fenceObjects.list, pIter, pNext, GAFENCEOBJECT, node)
     {
-        if (   pDevice == NULL
-            || pIter->pDevice == pDevice)
+        if (pDevice)
         {
+            if (pIter->pDevice == pDevice)
+                gaFenceCloseLocked(pGaDevExt, pIter);
+        }
+        else
+        {
+            /* Final adapter teardown, after all users have stopped. */
             /* Remove from list, add to the local list. */
             RTListNodeRemove(&pIter->node);
             GaIdFree(pGaDevExt->fenceObjects.au32HandleBits, sizeof(pGaDevExt->fenceObjects.au32HandleBits),
@@ -70,22 +87,6 @@ void GaFenceObjectsDestroy(VBOXWDDM_EXT_GA *pGaDevExt,
     }
 }
 
-static void gaFenceDelete(VBOXWDDM_EXT_GA *pGaDevExt, GAFENCEOBJECT *pFO)
-{
-    GALOG(("u32FenceHandle = %d, pFO %p\n", pFO->u32FenceHandle, pFO));
-
-    gaFenceObjectsLock(pGaDevExt);
-
-    RTListNodeRemove(&pFO->node);
-    GaIdFree(pGaDevExt->fenceObjects.au32HandleBits, sizeof(pGaDevExt->fenceObjects.au32HandleBits),
-             VBOXWDDM_GA_MAX_FENCE_OBJECTS, pFO->u32FenceHandle);
-
-    gaFenceObjectsUnlock(pGaDevExt);
-
-    /// @todo Pool of fence objects to avoid memory allocations.
-    GaMemFree(pFO);
-}
-
 static void gaFenceDeleteLocked(VBOXWDDM_EXT_GA *pGaDevExt, GAFENCEOBJECT *pFO)
 {
     GALOG(("u32FenceHandle = %d, pFO %p\n", pFO->u32FenceHandle, pFO));
@@ -101,16 +102,6 @@ static void gaFenceDeleteLocked(VBOXWDDM_EXT_GA *pGaDevExt, GAFENCEOBJECT *pFO)
 DECLINLINE(void) gaFenceRef(GAFENCEOBJECT *pFO)
 {
     ASMAtomicIncU32(&pFO->cRefs);
-}
-
-DECLINLINE(void) gaFenceUnref(VBOXWDDM_EXT_GA *pGaDevExt, GAFENCEOBJECT *pFO)
-{
-    uint32_t c = ASMAtomicDecU32(&pFO->cRefs);
-    Assert(c < UINT32_MAX / 2);
-    if (c == 0)
-    {
-        gaFenceDelete(pGaDevExt, pFO);
-    }
 }
 
 void GaFenceUnrefLocked(VBOXWDDM_EXT_GA *pGaDevExt, GAFENCEOBJECT *pFO)
@@ -130,7 +121,7 @@ GAFENCEOBJECT *GaFenceLookup(VBOXWDDM_EXT_GA *pGaDevExt,
     GAFENCEOBJECT *pIter;
     RTListForEach(&pGaDevExt->fenceObjects.list, pIter, GAFENCEOBJECT, node)
     {
-        if (pIter->u32FenceHandle == u32FenceHandle)
+        if (pIter->u32FenceHandle == u32FenceHandle && !(pIter->fu32FenceFlags & GAFENCE_F_DELETED))
         {
             gaFenceRef(pIter);
             return pIter;
@@ -192,8 +183,6 @@ NTSTATUS GaFenceQuery(PVBOXWDDM_EXT_GA pGaDevExt,
 
     GAFENCEOBJECT *pFO = GaFenceLookup(pGaDevExt, u32FenceHandle);
 
-    gaFenceObjectsUnlock(pGaDevExt);
-
     GALOG(("u32FenceHandle = %d, pFO %p\n", u32FenceHandle, pFO));
     if (pFO)
     {
@@ -205,10 +194,11 @@ NTSTATUS GaFenceQuery(PVBOXWDDM_EXT_GA pGaDevExt,
                 RT_FALL_THRU();
             case GAFENCE_STATE_IDLE:      *pu32FenceStatus = GA_FENCE_STATUS_IDLE;      break;
             case GAFENCE_STATE_SUBMITTED: *pu32FenceStatus = GA_FENCE_STATUS_SUBMITTED; break;
+            case GAFENCE_STATE_FAILED:    *pu32FenceStatus = GA_FENCE_STATUS_NULL;      break;
             case GAFENCE_STATE_SIGNALED:  *pu32FenceStatus = GA_FENCE_STATUS_SIGNALED;  break;
         }
 
-        gaFenceUnref(pGaDevExt, pFO);
+        GaFenceUnrefLocked(pGaDevExt, pFO);
     }
     else
     {
@@ -216,6 +206,7 @@ NTSTATUS GaFenceQuery(PVBOXWDDM_EXT_GA pGaDevExt,
         *pu32FenceStatus = GA_FENCE_STATUS_NULL;
     }
     *pu32ProcessedSeqNo = ASMAtomicReadU32(&pGaDevExt->u32LastCompletedSeqNo);
+    gaFenceObjectsUnlock(pGaDevExt);
 
     return STATUS_SUCCESS;
 }
@@ -229,12 +220,12 @@ NTSTATUS GaFenceWait(PVBOXWDDM_EXT_GA pGaDevExt,
     GAFENCEOBJECT *pFO = GaFenceLookup(pGaDevExt, u32FenceHandle);
     AssertReturnStmt(pFO, gaFenceObjectsUnlock(pGaDevExt), STATUS_INVALID_PARAMETER);
 
-    if (pFO->u32FenceState == GAFENCE_STATE_SIGNALED)
+    if (pFO->u32FenceState == GAFENCE_STATE_SIGNALED || pFO->u32FenceState == GAFENCE_STATE_FAILED)
     {
-        /* Already signaled. */
+        NTSTATUS const Status = pFO->u32FenceState == GAFENCE_STATE_SIGNALED ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        GaFenceUnrefLocked(pGaDevExt, pFO);
         gaFenceObjectsUnlock(pGaDevExt);
-        gaFenceUnref(pGaDevExt, pFO);
-        return STATUS_SUCCESS;
+        return Status;
     }
 
     /* Wait */
@@ -252,9 +243,19 @@ NTSTATUS GaFenceWait(PVBOXWDDM_EXT_GA pGaDevExt,
     Timeout.QuadPart = u32TimeoutUS;
     Timeout.QuadPart *= -10LL; /* Microseconds to relative 100-nanoseconds units. */
     NTSTATUS Status = KeWaitForSingleObject(&pFO->event, UserRequest, KernelMode, TRUE, &Timeout);
+    /* STATUS_TIMEOUT and STATUS_ALERTED are nonnegative, but neither means
+       that the fence completed. The escape callback tests SUCCEEDED(hr). */
+    gaFenceObjectsLock(pGaDevExt);
+    if (Status == STATUS_SUCCESS)
+    {
+        if (pFO->u32FenceState != GAFENCE_STATE_SIGNALED || (pFO->fu32FenceFlags & GAFENCE_F_DELETED))
+            Status = STATUS_UNSUCCESSFUL;
+    }
+    else if (NT_SUCCESS(Status))
+        Status = Status == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
 
-    gaFenceUnref(pGaDevExt, pFO);
-
+    GaFenceUnrefLocked(pGaDevExt, pFO);
+    gaFenceObjectsUnlock(pGaDevExt);
     return Status;
 }
 
@@ -266,32 +267,8 @@ NTSTATUS GaFenceDelete(PVBOXWDDM_EXT_GA pGaDevExt,
     GAFENCEOBJECT *pFO = GaFenceLookup(pGaDevExt, u32FenceHandle);
     AssertReturnStmt(pFO, gaFenceObjectsUnlock(pGaDevExt), STATUS_INVALID_PARAMETER);
 
-    if (RT_BOOL(pFO->fu32FenceFlags & GAFENCE_F_DELETED))
-    {
-        /* Undo GaFenceLookup ref. */
-        GaFenceUnrefLocked(pGaDevExt, pFO);
-
-        gaFenceObjectsUnlock(pGaDevExt);
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    pFO->fu32FenceFlags |= GAFENCE_F_DELETED;
-
-    if (RT_BOOL(pFO->fu32FenceFlags & GAFENCE_F_WAITED))
-    {
-        KeSetEvent(&pFO->event, 0, FALSE);
-        pFO->fu32FenceFlags &= ~GAFENCE_F_WAITED;
-    }
-
-    /* Undo GaFenceLookup ref. */
-    GaFenceUnrefLocked(pGaDevExt, pFO);
-
-    /* Undo the GaFenceCreate ref. */
-    GaFenceUnrefLocked(pGaDevExt, pFO);
-
+    gaFenceCloseLocked(pGaDevExt, pFO);
+    GaFenceUnrefLocked(pGaDevExt, pFO); /* GaFenceLookup */
     gaFenceObjectsUnlock(pGaDevExt);
-
-    GALOG(("u32FenceHandle = %d, pFO %p\n", u32FenceHandle, pFO));
-
     return STATUS_SUCCESS;
 }

@@ -306,48 +306,30 @@ vmw_ioctl_surface_destroy(struct vmw_winsys_screen *vws, uint32 sid)
    vws_wddm->pEnv->pfnSurfaceDestroy(vws_wddm->pEnv->pvEnv, sid);
 }
 
-void
+bool
 vmw_ioctl_command(struct vmw_winsys_screen *vws, int32_t cid,
-                  uint32_t throttle_us, void *commands, uint32_t size,
-                  struct pipe_fence_handle **pfence, int32_t imported_fence_fd,
-                  uint32_t flags)
+                  void *commands, uint32_t size, struct pipe_fence_handle **pfence)
 {
-    struct vmw_winsys_screen_wddm *vws_wddm = (struct vmw_winsys_screen_wddm *)vws;
-    GAFENCEQUERY FenceQuery;
-    RT_NOREF3(throttle_us, imported_fence_fd, flags);
-#ifdef DEBUG
-   // svga_dump_commands(commands, size);
-#endif
-    memset(&FenceQuery, 0, sizeof(FenceQuery));
-    FenceQuery.u32FenceStatus = GA_FENCE_STATUS_NULL;
+   struct vmw_winsys_screen_wddm *vws_wddm = (struct vmw_winsys_screen_wddm *)vws;
+   GAFENCEQUERY query;
+   memset(&query, 0, sizeof(query));
+   query.u32FenceStatus = GA_FENCE_STATUS_NULL;
 
-    vws_wddm->pEnv->pfnRender(vws_wddm->pEnv->pvEnv, cid, commands, size, pfence? &FenceQuery: NULL);
-    if (FenceQuery.u32FenceStatus == GA_FENCE_STATUS_NULL)
-    {
-       /*
-        * Kernel has already synced, or caller requested no fence.
-        */
-       if (pfence)
-          *pfence = NULL;
-    }
-    else
-    {
-       if (pfence)
-       {
-          vmw_fences_signal(vws->fence_ops, FenceQuery.u32ProcessedSeqNo, FenceQuery.u32SubmittedSeqNo, TRUE);
+   if (!pfence || !*pfence)
+      return false;
+   const int rc = vws_wddm->pEnv->pfnRender(vws_wddm->pEnv->pvEnv, cid, commands, size, &query);
 
-          *pfence = vmw_fence_create(vws->fence_ops, FenceQuery.u32FenceHandle,
-                                     FenceQuery.u32SubmittedSeqNo, /* mask */ 0, -1);
-          if (*pfence == NULL)
-          {
-             /*
-              * Fence creation failed. Need to sync.
-              */
-             (void) vmw_ioctl_fence_finish(vws, FenceQuery.u32FenceHandle, /* mask */ 0);
-             vmw_ioctl_fence_unref(vws, FenceQuery.u32FenceHandle);
-          }
-       }
-    }
+   /* No accepted commands: drop only the unused wrapper. A failed split
+    * with a handle still owns the fence protecting its accepted prefix. */
+   if (!query.u32FenceHandle && (rc || query.u32FenceStatus != GA_FENCE_STATUS_NULL)) {
+      vmw_fence_reference(vws, pfence, NULL);
+      return false;
+   }
+   /* A failed initial query still carries a live handle. */
+   const uint32_t mask = !query.u32FenceHandle || query.u32FenceStatus == GA_FENCE_STATUS_SIGNALED
+                       ? SVGA_FENCE_FLAG_EXEC : 0;
+   vmw_fence_bind_wddm(*pfence, query.u32FenceHandle, query.u32SubmittedSeqNo, mask);
+   return rc == 0;
 }
 
 
@@ -474,7 +456,9 @@ vmw_ioctl_fence_unref(struct vmw_winsys_screen *vws,
 		      uint32_t handle)
 {
    struct vmw_winsys_screen_wddm *vws_wddm = (struct vmw_winsys_screen_wddm *)vws;
-   vws_wddm->pEnv->pfnFenceUnref(vws_wddm->pEnv->pvEnv, handle);
+   /* An unused reservation or synchronous completion has no kernel handle. */
+   if (handle)
+      vws_wddm->pEnv->pfnFenceUnref(vws_wddm->pEnv->pvEnv, handle);
 }
 
 static inline uint32_t
@@ -506,31 +490,32 @@ vmw_ioctl_fence_signalled(struct vmw_winsys_screen *vws,
 
    ret = vws_wddm->pEnv->pfnFenceQuery(vws_wddm->pEnv->pvEnv, handle, &FenceQuery);
 
-   if (ret != 0)
-      return ret;
-
-   if (FenceQuery.u32FenceStatus == GA_FENCE_STATUS_NULL)
-      return 0; /* Treat as signalled. */
-
-   /** @todo last 3 params in mesa: arg.passed_seqno, 0, false */
-   vmw_fences_signal(vws->fence_ops, FenceQuery.u32ProcessedSeqNo, FenceQuery.u32SubmittedSeqNo, true);
-
-   return FenceQuery.u32FenceStatus == GA_FENCE_STATUS_SIGNALED ? 0 : -1;
+   /* The winsys returns zero only for success. Preserve the distinction
+    * between pending and terminal failure for nonblocking direct maps. */
+   if (ret != 0 || FenceQuery.u32FenceStatus == GA_FENCE_STATUS_NULL)
+      return -1;
+   return FenceQuery.u32FenceStatus == GA_FENCE_STATUS_SIGNALED ? 0 : 1;
 }
 
-
+int
+vmw_ioctl_fence_finish_timeout(struct vmw_winsys_screen *vws,
+                               uint32_t handle, uint64_t timeout_ns)
+{
+   struct vmw_winsys_screen_wddm *vws_wddm = (struct vmw_winsys_screen_wddm *)vws;
+   /* Round positive sub-microsecond waits up without overflowing on
+    * OS_TIMEOUT_INFINITE. Keep the existing WDDM limit for long waits. */
+   uint64_t const timeout_us = timeout_ns / 1000 + (timeout_ns % 1000 != 0);
+   uint32_t const limit_us = VMW_FENCE_TIMEOUT_SECONDS * 1000000U;
+   return vws_wddm->pEnv->pfnFenceWait(vws_wddm->pEnv->pvEnv, handle,
+                                        timeout_us > limit_us ? limit_us : (uint32_t)timeout_us);
+}
 
 int
 vmw_ioctl_fence_finish(struct vmw_winsys_screen *vws,
-                       uint32_t handle,
-		       uint32_t flags)
+                       uint32_t handle, uint32_t flags)
 {
    RT_NOREF(flags);
-   struct vmw_winsys_screen_wddm *vws_wddm = (struct vmw_winsys_screen_wddm *)vws;
-
-   vws_wddm->pEnv->pfnFenceWait(vws_wddm->pEnv->pvEnv, handle, VMW_FENCE_TIMEOUT_SECONDS*1000000);
-
-   return 0; /* Regardless. */
+   return vmw_ioctl_fence_finish_timeout(vws, handle, UINT64_MAX);
 }
 
 uint32

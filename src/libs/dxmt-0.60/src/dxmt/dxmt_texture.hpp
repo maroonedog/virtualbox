@@ -29,12 +29,14 @@ struct TextureViewDescriptor {
   unsigned miplevelCount = 1;
   unsigned firstArraySlice = 0;
   unsigned arraySize = 1;
+  bool opaque_alpha = false; // X8 and A8 share Metal storage, but not shader-visible alpha.
 };
 
 struct TextureView {
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpu_resource_id;
-  DXMT_RESOURCE_RESIDENCY_STATE residency{};
+  uint64_t sample_metadata = 0;
+  mutable DXMT_RESOURCE_RESIDENCY_STATE residency{};
 
   TextureView(WMT::Reference<WMT::Texture> &&texture, uint64_t gpu_resource_id) :
       texture(std::move(texture)),
@@ -108,12 +110,12 @@ public:
 
   WMTTextureType
   textureType(TextureViewKey view) const {
-    return viewDescriptors_.data()[view].type;
+    return viewDescriptor(view).type;
   }
 
   WMTPixelFormat
   pixelFormat(TextureViewKey view) const {
-    return viewDescriptors_[view].format;
+    return viewDescriptor(view).format;
   }
 
   WMTTextureUsage
@@ -138,12 +140,12 @@ public:
 
   unsigned
   width(TextureViewKey view) const {
-    return std::max(info_.width >> viewDescriptors_[view].firstMiplevel, 1u);
+    return std::max(info_.width >> viewDescriptor(view).firstMiplevel, 1u);
   }
 
   unsigned
   height(TextureViewKey view) const {
-    return std::max(info_.height >> viewDescriptors_[view].firstMiplevel, 1u);
+    return std::max(info_.height >> viewDescriptor(view).firstMiplevel, 1u);
   }
 
   unsigned
@@ -153,7 +155,7 @@ public:
 
   unsigned
   arrayLength(TextureViewKey view) const {
-    return viewDescriptors_[view].arraySize;
+    return viewDescriptor(view).arraySize;
   }
 
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags);
@@ -177,7 +179,13 @@ public:
   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
 
 private:
-  void prepareAllocationViews(TextureAllocation* allocation);
+  // Copy before releasing the lock. createView can reallocate the descriptor vector.
+  TextureViewDescriptor viewDescriptor(TextureViewKey key) const {
+    std::unique_lock<dxmt::mutex> lock(mutex_);
+    return viewDescriptors_[key];
+  }
+
+  void prepareAllocationViewsLocked(TextureAllocation* allocation);
 
   WMTTextureInfo info_;
   unsigned bytes_per_image_ = 0;
@@ -188,7 +196,7 @@ private:
   std::atomic<uint32_t> refcount_ = {0u};
 
   std::vector<TextureViewDescriptor> viewDescriptors_;
-  dxmt::mutex mutex_;
+  mutable dxmt::mutex mutex_;
   WMT::Device device_;
 };
 

@@ -194,7 +194,9 @@ vmw_fence_create(struct pb_fence_ops *fence_ops, uint32_t handle,
                  uint32_t seqno, uint32_t mask, int32_t fd)
 {
    struct vmw_fence *fence = CALLOC_STRUCT(vmw_fence);
+#if !defined(VBOX_WITH_MESA3D_COMPILE) || !defined(RT_OS_WINDOWS)
    struct vmw_fence_ops *ops = NULL;
+#endif
 
    if (!fence)
       return NULL;
@@ -215,6 +217,11 @@ vmw_fence_create(struct pb_fence_ops *fence_ops, uint32_t handle,
       return (struct pipe_fence_handle *) fence;
    }
 
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+   /* WDDM uses per-handle status. A sequence of zero can also denote a
+    * newly created fence which has not yet been submitted. */
+   list_inithead(&fence->ops_list);
+#else
    ops = vmw_fence_ops(fence_ops);
 
    mtx_lock(&ops->mutex);
@@ -228,10 +235,25 @@ vmw_fence_create(struct pb_fence_ops *fence_ops, uint32_t handle,
    }
 
    mtx_unlock(&ops->mutex);
+#endif
 
    return (struct pipe_fence_handle *) fence;
 }
 
+
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+/* Only called before publishing the reserved fence to any other thread. */
+void
+vmw_fence_bind_wddm(struct pipe_fence_handle *fence, uint32_t handle,
+                    uint32_t seqno, uint32_t mask)
+{
+   struct vmw_fence *vfence = vmw_fence(fence);
+   assert(!vfence->handle && !vfence->imported);
+   vfence->handle = handle;
+   vfence->seqno = seqno;
+   vfence->mask = mask;
+}
+#endif
 
 /**
  * vmw_fence_destroy - Frees a vmw fence object.
@@ -382,7 +404,11 @@ vmw_fence_finish(struct vmw_winsys_screen *vws,
    if ((old & vflags) == vflags)
       return 0;
 
+#if defined(VBOX_WITH_MESA3D_COMPILE) && defined(RT_OS_WINDOWS)
+   ret = vmw_ioctl_fence_finish_timeout(vws, vfence->handle, timeout);
+#else
    ret = vmw_ioctl_fence_finish(vws, vfence->handle, vflags);
+#endif
 
    if (ret == 0) {
       int32_t prev = old;

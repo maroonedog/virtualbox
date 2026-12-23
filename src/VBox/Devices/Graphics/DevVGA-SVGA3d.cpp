@@ -31,9 +31,10 @@
 *********************************************************************************************************************************/
 #define LOG_GROUP LOG_GROUP_DEV_VMSVGA
 #include <VBox/vmm/pdmdev.h>
-#include <iprt/errcore.h>
+#include <iprt/err.h>
 #include <VBox/log.h>
 
+#include <iprt/asm.h>
 #include <iprt/assert.h>
 #include <iprt/mem.h>
 
@@ -1218,8 +1219,15 @@ static int vmsvga3dScreenUpdate(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGASCRE
     /* Update the screen from a surface. */
     /* Screen which is associated with a screen target must have a system buffer, because this function
      * writes to system memory. */
-    AssertReturn(   (pScreen->pScreenOutputTarget && pScreen->pScreenOutputTarget->desc.pvOutputBuffer)
-                 || pScreen->offVRAM != VMSVGA_VRAM_OFFSET_SCREEN_TARGET, VERR_INVALID_PARAMETER);
+    if (pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET)
+    {
+        /* A software GBO has no GPU readback timer. Retry on BIND/UPDATE
+           before mapping the surface, so a failed DEFINE is not permanent. */
+        if (!pScreen->pScreenOutputTarget && !pThis->svga.f3DEnabled && pThis->svga.fVMSVGA2dGBO)
+            vmsvgaR3RecoverScreenOutputTarget(pThisCC, pScreen);
+        if (!pScreen->pScreenOutputTarget || !pScreen->pScreenOutputTarget->desc.pvOutputBuffer)
+            return VERR_INVALID_STATE;
+    }
 
     uint32_t const cbScreenPixel = (pScreen->cBpp + 7) / 8;
     ASSERT_GUEST_RETURN(cbScreenPixel == pSurface->cbBlock,
@@ -1323,6 +1331,7 @@ static int vmsvga3dScreenUpdate(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGASCRE
             paDstClipRect = &dstClipRect;
         }
 
+        bool fCopied = false;
         for (uint32_t i = 0; i < cDstClipRects; i++)
         {
             /* Clip rects are relative to corners of src and dst rectangles. */
@@ -1383,10 +1392,22 @@ static int vmsvga3dScreenUpdate(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGASCRE
                     pu8DstBox += pScreen->cbPitch;
                 }
             }
+            fCopied = true;
         }
 
         vmsvga3dSurfaceUnmap(pThisCC, &srcImage, &srcMap, /* fWritten =  */ false);
 
+        if (   !pThis->svga.f3DEnabled && pThis->svga.fVMSVGA2dGBO
+            && pScreen->offVRAM == VMSVGA_VRAM_OFFSET_SCREEN_TARGET)
+        {
+            if (!fCopied)
+                return rc;
+            /* The FIFO thread is the only writer. Publish after copying and
+               reserve zero for a target which has never received pixels. */
+            VMSVGAOUTPUTTARGET * const pTarget = pScreen->pScreenOutputTarget;
+            uint64_t const u64Next = ASMAtomicReadU64(&pTarget->u64UpdateSequenceNumber) + 1;
+            ASMAtomicWriteU64(&pTarget->u64UpdateSequenceNumber, u64Next ? u64Next : 1);
+        }
         vmsvgaR3UpdateScreen(pThisCC, pScreen, dstBox.x, dstBox.y, dstBox.w, dstBox.h);
     }
 
@@ -1405,6 +1426,8 @@ int vmsvga3dScreenUpdateFromScreenTarget(PVGASTATE pThis, PVGASTATECC pThisCC, V
         if (pSvgaR3State->pFuncs3D)
         {
             int rc = pSvgaR3State->pFuncsGBO->pfnScreenTargetUpdate(pThisCC, pScreen, &rect);
+            if (rc == VINF_CALLBACK_RETURN)
+                return VINF_SUCCESS; /* Backend handles notification after readback. */
             if (rc == VINF_SUCCESS)
             {
                 vmsvgaR3UpdateScreen(pThisCC, pScreen,
@@ -1436,6 +1459,8 @@ int vmsvga3dScreenUpdateFromSurface(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGA
         if (pSvgaR3State->pFuncs3D)
         {
             int rc = pSvgaR3State->pFuncs3D->pfnSurfaceBlitToScreen(pThisCC, pScreen, dstRect, srcImage, srcRect, cDstClipRects, paDstClipRect);
+            if (rc == VINF_CALLBACK_RETURN)
+                return VINF_SUCCESS; /* Backend handles notification after readback. */
             if (rc == VINF_SUCCESS)
             {
                 vmsvgaR3UpdateScreen(pThisCC, pScreen,
@@ -1450,15 +1475,17 @@ int vmsvga3dScreenUpdateFromSurface(PVGASTATE pThis, PVGASTATECC pThisCC, VMSVGA
 }
 
 
-void vmsvga3dProcessPendingTasks(PVGASTATE pThis, PVGASTATECC pThisCC)
+bool vmsvga3dProcessPendingTasks(PVGASTATE pThis, PVGASTATECC pThisCC)
 {
     PVMSVGAR3STATE const pSvgaR3State = pThisCC->svga.pSvgaR3State;
 
+    bool fPollSoon = false;
     if (pSvgaR3State->pFuncs3D && pSvgaR3State->pFuncs3D->pfnProcessPendingTasks)
-        pSvgaR3State->pFuncs3D->pfnProcessPendingTasks(pThis, pThisCC);
+        fPollSoon = pSvgaR3State->pFuncs3D->pfnProcessPendingTasks(pThis, pThisCC);
 
     if (LogRelIs6Enabled())
         vmsvgaSurfaceStats(pThisCC);
+    return fPollSoon;
 }
 
 

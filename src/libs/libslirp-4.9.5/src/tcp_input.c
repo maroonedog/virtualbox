@@ -469,13 +469,6 @@ findso:
         tp->t_timer[TCPT_KEEP] = TCPTV_KEEP_IDLE;
 
     /*
-     * Process options if not in LISTEN state,
-     * else do it below (after getting remote address).
-     */
-    if (optp && tp->t_state != TCPS_LISTEN)
-        tcp_dooptions(tp, (uint8_t *)optp, optlen, ti);
-
-    /*
      * Header prediction: check for the two common cases
      * of a uni-directional data xfer.  If the packet has
      * no control flags, is in-sequence, the window didn't
@@ -601,6 +594,11 @@ findso:
         if ((tiflags & TH_SYN) == 0)
             goto drop;
 
+        /* Parse the original SYN once. The asynchronous connect path
+         * resumes at cont_conn without the stack-local options pointer. */
+        if (optp)
+            tcp_dooptions(tp, (uint8_t *)optp, optlen, ti);
+
         /*
          * This has way too many gotos...
          * But a bit of spaghetti code never hurt anybody :)
@@ -637,8 +635,10 @@ findso:
         if ((tcp_fconnect(so, so->so_ffamily) == -1) && (errno != EAGAIN) &&
             (errno != EINPROGRESS) && (errno != EWOULDBLOCK)) {
             uint8_t code;
-            DEBUG_MISC(" tcp fconnect errno = %d-%s", errno, g_strerror(errno));
-            if (errno == ECONNREFUSED) {
+            int const connect_error = errno;
+            slirp_tcp_event(so, "connect-immediate", connect_error, false);
+            DEBUG_MISC(" tcp fconnect errno = %d-%s", connect_error, g_strerror(connect_error));
+            if (connect_error == ECONNREFUSED) {
                 /* ACK the SYN, send RST to refuse the connection */
                 tcp_respond(tp, ti, m, ti->ti_seq + 1, (tcp_seq)0,
                             TH_RST | TH_ACK, af);
@@ -646,13 +646,13 @@ findso:
                 switch (af) {
                 case AF_INET:
                     code = ICMP_UNREACH_NET;
-                    if (errno == EHOSTUNREACH) {
+                    if (connect_error == EHOSTUNREACH) {
                         code = ICMP_UNREACH_HOST;
                     }
                     break;
                 case AF_INET6:
                     code = ICMP6_UNREACH_NO_ROUTE;
-                    if (errno == EHOSTUNREACH) {
+                    if (connect_error == EHOSTUNREACH) {
                         code = ICMP6_UNREACH_ADDRESS;
                     }
                     break;
@@ -674,7 +674,7 @@ findso:
                     m->m_len -= sizeof(struct tcpiphdr) - sizeof(struct ip) -
                                 sizeof(struct tcphdr);
                     *ip = save_ip;
-                    icmp_send_error(m, ICMP_UNREACH, code, 0, g_strerror(errno));
+                    icmp_send_error(m, ICMP_UNREACH, code, 0, g_strerror(connect_error));
                     break;
                 case AF_INET6:
                     m->m_data += sizeof(struct tcpiphdr) -
@@ -687,9 +687,10 @@ findso:
                 default:
                     g_assert_not_reached();
                 }
+                /* ICMP leaves m with us. tcp_respond above takes ownership. */
+                m_free(m);
             }
             tcp_close(tp);
-            m_free(m);
         } else {
             /*
              * Haven't connected yet, save the current mbuf
@@ -721,9 +722,6 @@ findso:
         }
     cont_input:
         tcp_template(tp);
-
-        if (optp)
-            tcp_dooptions(tp, (uint8_t *)optp, optlen, ti);
 
         if (iss)
             tp->iss = iss;
@@ -772,6 +770,10 @@ findso:
 
         if ((tiflags & TH_SYN) == 0)
             goto drop;
+        /* Only negotiate on an accepted handshake. A delayed duplicate
+         * SYN must not reconfigure a live connection's buffers. */
+        if (optp)
+            tcp_dooptions(tp, (uint8_t *)optp, optlen, ti);
         if (tiflags & TH_ACK) {
             tp->snd_una = ti->ti_ack;
             if (SEQ_LT(tp->snd_nxt, tp->snd_una))
@@ -923,6 +925,7 @@ findso:
         case TCPS_FIN_WAIT_1:
         case TCPS_FIN_WAIT_2:
         case TCPS_CLOSE_WAIT:
+            slirp_tcp_event(so, "guest-reset", 0, false);
             tp->t_state = TCPS_CLOSED;
             tcp_close(tp);
             goto drop;
@@ -1422,8 +1425,10 @@ static void tcp_dooptions(struct tcpcb *tp, uint8_t *cp, int cnt,
         if (opt == TCPOPT_NOP)
             optlen = 1;
         else {
+            if (cnt < 2)
+                break;
             optlen = cp[1];
-            if (optlen <= 0)
+            if (optlen < 2 || optlen > cnt)
                 break;
         }
         switch (opt) {
@@ -1545,13 +1550,8 @@ int tcp_mss(struct tcpcb *tp, unsigned offer)
 
     switch (so->so_ffamily) {
     case AF_INET:
-#ifdef VBOX
-        mss = MIN(so->slirp->if_mtu_v6, so->slirp->if_mru_v6) -
-              sizeof(struct tcphdr) - sizeof(struct ip);
-#else
         mss = MIN(so->slirp->if_mtu, so->slirp->if_mru) -
               sizeof(struct tcphdr) - sizeof(struct ip);
-#endif
         break;
     case AF_INET6:
 #ifdef VBOX
@@ -1571,6 +1571,11 @@ int tcp_mss(struct tcpcb *tp, unsigned offer)
     mss = MAX(mss, 32);
     if (mss < tp->t_maxseg || offer != 0)
         tp->t_maxseg = MIN(mss, TCP_MAXSEG_MAX);
+
+    /* SYN retransmission also asks for our advertised MSS. sbreserve
+     * resets the queue, so never resize buffers holding application data. */
+    if (so->so_snd.sb_cc || so->so_rcv.sb_cc)
+        return mss;
 
     tp->snd_cwnd = mss;
 

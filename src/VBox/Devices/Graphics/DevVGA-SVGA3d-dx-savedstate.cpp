@@ -145,7 +145,7 @@ static int vmsvga3dDXLoadSurface(PCPDMDEVHLPR3 pHlp, PVGASTATECC pThisCC, PSSMHA
     }
 
     if (fHW)
-        vmsvga3dEnsureResource(pThisCC, sid);
+        return vmsvga3dEnsureResource(pThisCC, sid);
 
     return VINF_SUCCESS;
 }
@@ -295,58 +295,67 @@ int vmsvga3dDXLoadExec(PPDMDEVINS pDevIns, PVGASTATE pThis, PVGASTATECC pThisCC,
     /*
      * VMSVGA3DSTATE
      */
-    pHlp->pfnSSMGetU32(pSSM, &p3dState->cSurfaces);
-    rc = pHlp->pfnSSMGetU32(pSSM, &p3dState->cDXContexts);
-    AssertRCReturn(rc, rc);
+    /* A saved context ID is not active until its pipeline has been restored. */
+    uint32_t const idDXContext = pSvgaR3State->idDXContextCurrent;
+    pSvgaR3State->idDXContextCurrent = SVGA_ID_INVALID;
 
-    /*
-     * Surfaces
-     */
-    if (p3dState->cSurfaces)
+    /* Publish only the initialized prefix. On any early return, reset
+     * iterates these counts and dereferences each published element. */
+    uint32_t cSurfaces, cDXContexts;
+    rc = pHlp->pfnSSMGetU32(pSSM, &cSurfaces);
+    AssertRCReturn(rc, rc);
+    rc = pHlp->pfnSSMGetU32(pSSM, &cDXContexts);
+    AssertRCReturn(rc, rc);
+    /* SurfaceDefine and DXDefineContext round up (id + 15) to 16 slots. */
+    AssertReturn(   cSurfaces <= RT_ALIGN(SVGA3D_MAX_SURFACE_IDS + 14, 16)
+                 && cDXContexts <= RT_ALIGN(SVGA3D_MAX_CONTEXT_IDS + 14, 16), VERR_SSM_DATA_UNIT_FORMAT_CHANGED);
+    AssertReturn(!p3dState->cSurfaces && !p3dState->cDXContexts, VERR_INVALID_STATE);
+
+    if (cSurfaces)
     {
-        p3dState->papSurfaces = (PVMSVGA3DSURFACE *)RTMemAlloc(p3dState->cSurfaces * sizeof(PVMSVGA3DSURFACE));
+        p3dState->papSurfaces = (PVMSVGA3DSURFACE *)RTMemAllocZ(cSurfaces * sizeof(PVMSVGA3DSURFACE));
         AssertReturn(p3dState->papSurfaces, VERR_NO_MEMORY);
-        for (uint32_t i = 0; i < p3dState->cSurfaces; ++i)
+        for (uint32_t i = 0; i < cSurfaces; ++i)
         {
-            p3dState->papSurfaces[i] = (PVMSVGA3DSURFACE)RTMemAllocZ(sizeof(VMSVGA3DSURFACE));
-            AssertPtrReturn(p3dState->papSurfaces[i], VERR_NO_MEMORY);
-            p3dState->papSurfaces[i]->id = SVGA3D_INVALID_ID;
+            PVMSVGA3DSURFACE pSurface = (PVMSVGA3DSURFACE)RTMemAllocZ(sizeof(*pSurface));
+            AssertPtrReturn(pSurface, VERR_NO_MEMORY);
+            pSurface->id = SVGA3D_INVALID_ID;
+            p3dState->papSurfaces[p3dState->cSurfaces++] = pSurface;
         }
 
-        for (uint32_t i = 0; i < p3dState->cSurfaces; ++i)
+        for (uint32_t i = 0; i < cSurfaces; ++i)
         {
             rc = vmsvga3dDXLoadSurface(pHlp, pThisCC, pSSM, uVersion);
             AssertRCReturn(rc, rc);
         }
     }
-    else
-        p3dState->papSurfaces = NULL;
 
-    /*
-     * DX contexts
-     */
-    if (p3dState->cDXContexts)
+    if (cDXContexts)
     {
-        p3dState->papDXContexts = (PVMSVGA3DDXCONTEXT *)RTMemAlloc(p3dState->cDXContexts * sizeof(PVMSVGA3DDXCONTEXT));
+        p3dState->papDXContexts = (PVMSVGA3DDXCONTEXT *)RTMemAllocZ(cDXContexts * sizeof(PVMSVGA3DDXCONTEXT));
         AssertReturn(p3dState->papDXContexts, VERR_NO_MEMORY);
-        for (uint32_t i = 0; i < p3dState->cDXContexts; ++i)
+        for (uint32_t i = 0; i < cDXContexts; ++i)
         {
-            p3dState->papDXContexts[i] = (PVMSVGA3DDXCONTEXT)RTMemAllocZ(sizeof(VMSVGA3DDXCONTEXT));
-            AssertPtrReturn(p3dState->papDXContexts[i], VERR_NO_MEMORY);
-            p3dState->papDXContexts[i]->cid = SVGA3D_INVALID_ID;
+            PVMSVGA3DDXCONTEXT pContext = (PVMSVGA3DDXCONTEXT)RTMemAllocZ(sizeof(*pContext));
+            AssertPtrReturn(pContext, VERR_NO_MEMORY);
+            pContext->cid = SVGA3D_INVALID_ID;
+            p3dState->papDXContexts[p3dState->cDXContexts++] = pContext;
         }
 
-        for (uint32_t i = 0; i < p3dState->cDXContexts; ++i)
+        for (uint32_t i = 0; i < cDXContexts; ++i)
         {
             rc = vmsvga3dDXLoadContext(pHlp, pThisCC, pSSM, uVersion);
             AssertRCReturn(rc, rc);
         }
     }
-    else
-        p3dState->papDXContexts = NULL;
 
-    if (pSvgaR3State->idDXContextCurrent != SVGA_ID_INVALID)
-        vmsvga3dDXSwitchContext(pThisCC, SVGA_ID_INVALID, pSvgaR3State->idDXContextCurrent);
+    if (idDXContext != SVGA_ID_INVALID)
+    {
+        rc = vmsvga3dDXSwitchContext(pThisCC, SVGA_ID_INVALID, idDXContext);
+        if (RT_FAILURE(rc))
+            return rc;
+        pSvgaR3State->idDXContextCurrent = idDXContext;
+    }
 
     return VINF_SUCCESS;
 }
@@ -440,42 +449,31 @@ static int vmsvga3dDXSaveSurface(PCPDMDEVHLPR3 pHlp, PVGASTATECC pThisCC, PSSMHA
 
                 VMSVGA3D_MAPPED_SURFACE map;
                 rc = vmsvga3dSurfaceMap(pThisCC, &image, NULL, VMSVGA3D_SURFACE_MAP_READ, VMSVGA3D_MAP_F_NONE, &map);
+                if (RT_FAILURE(rc))
+                    return rc;
+
+                /* Never save a failed map as an empty surface, and always
+                 * unmap after successful mapping, including on write errors. */
+                rc = pHlp->pfnSSMPutBool(pSSM, true);
                 if (RT_SUCCESS(rc))
                 {
-                    /* Save mapped surface data. */
-                    pHlp->pfnSSMPutBool(pSSM, true);
-                    if (map.cbRow == map.cbRowPitch)
-                    {
+                    if (map.cbRow == map.cbRowPitch && (map.box.d == 1 || map.cbDepthPitch == map.cbRowPitch * map.cRows))
                         rc = pHlp->pfnSSMPutMem(pSSM, map.pvData, pMipmapLevel->cbSurface);
-                        AssertRCReturn(rc, rc);
-                    }
                     else
                     {
-                        uint8_t *pu8Map = (uint8_t *)map.pvData;
-                        for (uint32_t z = 0; z < map.box.d; ++z)
+                        for (uint32_t z = 0; z < map.box.d && RT_SUCCESS(rc); ++z)
                         {
-                            uint8_t *pu8MapPlane = pu8Map;
-                            for (uint32_t y = 0; y < map.cRows; ++y)
-                            {
-                                rc = pHlp->pfnSSMPutMem(pSSM, pu8MapPlane, dims.cbRow);
-                                AssertRCReturn(rc, rc);
-
-                                pu8MapPlane += map.cbRowPitch;
-                            }
-                            pu8Map += map.cbDepthPitch;
+                            uint8_t const *pu8Plane = (uint8_t const *)map.pvData + (size_t)z * map.cbDepthPitch;
+                            for (uint32_t y = 0; y < map.cRows && RT_SUCCESS(rc); ++y)
+                                rc = pHlp->pfnSSMPutMem(pSSM, pu8Plane + (size_t)y * map.cbRowPitch, dims.cbRow);
                         }
                     }
-
-                    vmsvga3dSurfaceUnmap(pThisCC, &image, &map, false);
                 }
-                else
-                {
-                    AssertFailed();
-
-                    /* No data follows */
-                    rc = pHlp->pfnSSMPutBool(pSSM, false);
-                    AssertRCReturn(rc, rc);
-                }
+                int const rcUnmap = vmsvga3dSurfaceUnmap(pThisCC, &image, &map, false);
+                if (RT_FAILURE(rc))
+                    return rc;
+                if (RT_FAILURE(rcUnmap))
+                    return rcUnmap;
             }
         }
     }
