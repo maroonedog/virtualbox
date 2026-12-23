@@ -1390,6 +1390,7 @@ DECLHIDDEN(int)          virtioCoreR3ModernDeviceLoadExec(PVIRTIOCORE pVirtio, P
                                                           uint32_t uVersion, uint32_t uTestVersion, uint32_t cQueues);
 DECLHIDDEN(int)          virtioCoreR3LegacyDeviceLoadExec(PVIRTIOCORE pVirtio, PCPDMDEVHLPR3 pHlp, PSSMHANDLE pSSM,
                                                           uint32_t uVersion, uint32_t uVirtioLegacy_3_1_Beta);
+DECLHIDDEN(void)         virtioCoreR3SyncIsr(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio);
 DECLHIDDEN(void)         virtioCoreR3VmStateChanged(PVIRTIOCORE pVirtio, VIRTIOVMSTATECHANGED enmState);
 DECLHIDDEN(void)         virtioCoreR3Term(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, PVIRTIOCORECC pVirtioCC);
 DECLHIDDEN(int)          virtioCoreRZInit(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio);

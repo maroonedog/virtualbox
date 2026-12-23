@@ -2844,13 +2844,16 @@ static bool nemDarwinTimerBeforeEntry(PVM pVM, PVMCPU pVCpu)
 {
     if (!VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER))
         TMTimerPollVoid(pVM, pVCpu);
-    /* TM clears fTimerHandoffPending when it consumes the flag. Do not
-     * mistake a new expiry for a sticky flag, even without a guest entry
-     * in between. Bound consecutive handoffs under continuous reposting. */
+    /* Allow the first expiry through even under a continuous IRQ load.
+     * Once TM has serviced it, inject pending interrupts before a repost
+     * can start another batch. With no IRQ allow one fresh expiry (not a
+     * sticky flag), then give the guest a turn even under a timer storm. */
     if (   VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER)
         && !VM_FF_IS_SET(pVM, VM_FF_PGM_NO_MEMORY)
         && !pVCpu->fTimerHandoffPending
-        && pVCpu->nem.s.cTimerHandoffs < 8)
+        && (   !pVCpu->nem.s.cTimerHandoffs
+            || (   pVCpu->nem.s.cTimerHandoffs == 1
+                && !VMCPU_FF_IS_ANY_SET(pVCpu, VMCPU_FF_INTERRUPT_IRQ | VMCPU_FF_INTERRUPT_FIQ))))
     {
         pVCpu->fTimerHandoffPending = true;
         ++pVCpu->nem.s.cTimerHandoffs;

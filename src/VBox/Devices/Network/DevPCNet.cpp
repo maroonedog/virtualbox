@@ -4581,6 +4581,7 @@ static DECLCALLBACK(int) pcnetR3NetworkDown_WaitReceiveAvail(PPDMINETWORKDOWN pI
     if (RT_UNLIKELY(cMillies == 0))
         return VERR_NET_NO_BUFFER_SPACE;
 
+    uint64_t const msStart = cMillies != RT_INDEFINITE_WAIT ? RTTimeMilliTS() : 0;
     rc = VERR_INTERRUPTED;
     ASMAtomicXchgBool(&pThis->fMaybeOutOfSpace, true);
     STAM_PROFILE_START(&pThis->StatRxOverflow, a);
@@ -4601,7 +4602,25 @@ static DECLCALLBACK(int) pcnetR3NetworkDown_WaitReceiveAvail(PPDMINETWORKDOWN pI
         PDM_CRITSECT_RELEASE_ASSERT_RC_DEV(pDevIns, &pThis->CritSect, rc2);
         pcnetPollTimerStart(pDevIns, pThis);
         PDMDevHlpCritSectLeave(pDevIns, &pThis->CritSect);
-        PDMDevHlpSUPSemEventWaitNoResume(pDevIns, pThis->hEventOutOfRxSpace, cMillies);
+        /* Spurious wakes must not restart the timeout. Recheck the ring
+         * and VM state even after a timeout or an interrupted wait. */
+        RTMSINTERVAL msLeft = cMillies;
+        if (cMillies != RT_INDEFINITE_WAIT)
+        {
+            uint64_t const msElapsed = RTTimeMilliTS() - msStart;
+            if (msElapsed >= cMillies)
+            {
+                rc = VERR_TIMEOUT;
+                break;
+            }
+            msLeft -= (RTMSINTERVAL)msElapsed;
+        }
+        rc2 = PDMDevHlpSUPSemEventWaitNoResume(pDevIns, pThis->hEventOutOfRxSpace, msLeft);
+        if (RT_FAILURE(rc2) && rc2 != VERR_TIMEOUT && rc2 != VERR_INTERRUPTED)
+        {
+            rc = rc2;
+            break;
+        }
     }
     STAM_PROFILE_STOP(&pThis->StatRxOverflow, a);
     ASMAtomicXchgBool(&pThis->fMaybeOutOfSpace, false);

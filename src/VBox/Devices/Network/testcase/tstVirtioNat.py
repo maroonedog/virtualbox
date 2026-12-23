@@ -57,6 +57,9 @@ parts.extend([
     function(nat, "ssize_t drvNAT_SendPacketCb("),
 ])
 
+legacy = [function((here.parent / source).read_text(encoding="utf-8"),
+                   "DECLCALLBACK(int) " + prefix + "R3NetworkDown_WaitReceiveAvail(")
+          for source, prefix in (("DevE1000.cpp", "e1k"), ("DevPCNet.cpp", "pcnet"))]
 core = (here.parents[1] / "VirtIO/VirtioCore.cpp").read_text(encoding="utf-8")
 slirp = (here.parents[3] / "libs/libslirp-4.9.5/src/slirp.c").read_text(encoding="utf-8")
 tcp = (here.parents[3] / "libs/libslirp-4.9.5/src/tcp_input.c").read_text(encoding="utf-8")
@@ -79,11 +82,15 @@ pci = [
     function(bus, "DECLINLINE(bool) pciGenEcamGetIrqLvl(", ""),
     function(bus, "void pciGenEcamSetIrqInternal("),
 ]
+load_done = function(tx, "DECLCALLBACK(int) virtioNetR3ModernLoadDone(")
+assert load_done.index("pfnSSMHandleGetStatus(") < load_done.index("virtioCoreR3SyncIsr(") < load_done.index("virtioNetR3TempLinkDown(")
 # Exercise the actual PCI ISR and device configuration read, including
 # interleavings between status publication and the PDM pin update.
 isr = core.split("else if (MATCHES_VIRTIO_CAP_STRUCT(off, cb, uOffset, pVirtio->LocIsrCap))", 1)[1]
 isr = isr[isr.index("{")+1:isr.index("rcStrict = VINF_SUCCESS;")]
 io.extend([
+    function(core, "void virtioDriveIsr("),
+    function(core, "DECLHIDDEN(void) virtioCoreR3SyncIsr(", ""),
     function(core, "uint8_t virtioUpdateIsr("),
     function(core, "int virtioNudgeGuest(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint8_t uCause, uint16_t uMsixVector)"),
     function(core, "void virtioCoreNotifyGuestDriver(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint16_t uVirtq)\n{"),
@@ -118,6 +125,7 @@ assert "RTREQFLAGS_IPRT_STATUS | RTREQFLAGS_NO_WAIT" in submit
 assert "(PFNRT)drvNATSendWorker" in submit
 with tempfile.TemporaryDirectory() as tmp:
     code = (here / "tstVirtioNat.cpp").read_text(encoding="utf-8")
+    code = code.replace('#include "legacy-waits.inc"', "\n\n".join(legacy))
     code = code.replace('#include "poll.inc"', "\n\n".join(poll))
     Path(tmp, "test.cpp").write_text(code.replace('#include "callbacks.inc"', "\n\n".join(parts)), encoding="utf-8")
     code = (here / "tstVirtioNatIo.cpp").read_text(encoding="utf-8")

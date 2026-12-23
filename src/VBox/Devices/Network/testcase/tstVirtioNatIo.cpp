@@ -268,6 +268,32 @@ static void testInterrupts()
     Config cfg;
     uint8_t data = 0;
     auto notify = [&]{ virtioCoreNotifyGuestDriver(&c, &c, 0); };
+    // Saved ISR and PCI pin are independent, including snapshots from
+    // before config reads stopped deasserting the pin. Preserve VGA's vote.
+    for (int display : {0, 1})
+        for (int pin : {0, 1})
+            for (uint8_t status : {0, 1, 2, 3}) {
+                setPin(gpu, display);
+                setPin(net, pin);
+                c.uISR = status;
+                virtioCoreR3SyncIsr(&c, &c);
+                virtioCoreR3SyncIsr(&c, &c);
+                assert(net.Int.s.uIrqPinState == !!status && c.uISR == status);
+                assert(readIsr(&c) == status && sharedLine == !!display);
+            }
+    setPin(gpu, 0);
+    c.fMsiSupport = true;
+    c.uISR = 1;
+    virtioCoreR3SyncIsr(&c, &c);
+    assert(!sharedLine && c.uISR == 1);
+    c.uIrqMmio = 3;
+    virtioCoreR3SyncIsr(&c, &c);
+    assert(mmioLine);
+    c.uISR = 0;
+    virtioCoreR3SyncIsr(&c, &c);
+    assert(!mmioLine);
+    c.uIrqMmio = 0;
+    c.fMsiSupport = false;
     setPin(gpu, 1);
     assert(!readIsr(&c) && sharedLine);
     for (int delayed : {0,1}) {

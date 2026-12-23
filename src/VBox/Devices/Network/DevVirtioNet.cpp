@@ -1467,8 +1467,10 @@ static DECLCALLBACK(int) virtioNetR3ModernLoadDone(PPDMDEVINS pDevIns, PSSMHANDL
 {
     PVIRTIONET     pThis   = PDMDEVINS_2_DATA(pDevIns, PVIRTIONET);
     PVIRTIONETCC   pThisCC = PDMDEVINS_2_DATA_CC(pDevIns, PVIRTIONETCC);
-    RT_NOREF(pSSM);
+    if (RT_FAILURE(pDevIns->pHlpR3->pfnSSMHandleGetStatus(pSSM)))
+        return VINF_SUCCESS;
 
+    virtioCoreR3SyncIsr(pDevIns, &pThis->Virtio);
     if (pThisCC->pDrv)
         pThisCC->pDrv->pfnSetPromiscuousMode(pThisCC->pDrv, (pThis->fPromiscuous | pThis->fAllMulticast));
 

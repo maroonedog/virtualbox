@@ -1584,6 +1584,21 @@ static void virtioCoreNotifyGuestDriver(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio,
     }
 }
 
+static void virtioDriveIsr(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, bool fHigh)
+{
+    for (;;)
+    {
+        int const iLevel = fHigh ? PDM_IRQ_LEVEL_HIGH : PDM_IRQ_LEVEL_LOW;
+        if (pVirtio->uIrqMmio)
+            PDMDevHlpISASetIrq(pDevIns, pVirtio->uIrqMmio, iLevel);
+        else
+            PDMDevHlpPCISetIrq(pDevIns, 0, iLevel);
+        if (RT_BOOL(ASMAtomicReadU8(&pVirtio->uISR)) == fHigh)
+            break;
+        fHigh = !fHigh;
+    }
+}
+
 /**
  * Change the level-triggered interrupt causes atomically. An RX/TX worker
  * can run concurrently with a guest ISR read on another CPU. PDM serializes
@@ -1602,21 +1617,8 @@ static uint8_t virtioUpdateIsr(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint8_t 
         uNew = (uOld & ~fClear) | fSet;
     } while (!ASMAtomicCmpXchgU8(&pVirtio->uISR, uNew, uOld));
 
-    bool fHigh = RT_BOOL(uNew);
-    if (RT_BOOL(uOld) != fHigh)
-    {
-        for (;;)
-        {
-            int const iLevel = fHigh ? PDM_IRQ_LEVEL_HIGH : PDM_IRQ_LEVEL_LOW;
-            if (pVirtio->uIrqMmio)
-                PDMDevHlpISASetIrq(pDevIns, pVirtio->uIrqMmio, iLevel);
-            else
-                PDMDevHlpPCISetIrq(pDevIns, 0, iLevel);
-            if (RT_BOOL(ASMAtomicReadU8(&pVirtio->uISR)) == fHigh)
-                break;
-            fHigh = !fHigh;
-        }
-    }
+    if (RT_BOOL(uOld) != RT_BOOL(uNew))
+        virtioDriveIsr(pDevIns, pVirtio, RT_BOOL(uNew));
     return uOld;
 }
 
@@ -1649,6 +1651,15 @@ static int virtioNudgeGuest(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint8_t uCa
 }
 
 #ifdef IN_RING3
+/** Older snapshots may have an asserted ISR and a deasserted PCI pin
+ * after a configuration read. Restore the device's level only after the
+ * bus and interrupt controller have loaded. Never replay MSI-X messages. */
+DECLHIDDEN(void) virtioCoreR3SyncIsr(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio)
+{
+    if (pVirtio->uIrqMmio || !pVirtio->fMsiSupport)
+        virtioDriveIsr(pDevIns, pVirtio, RT_BOOL(ASMAtomicReadU8(&pVirtio->uISR)));
+}
+
 static void virtioResetVirtq(PVIRTIOCORE pVirtio, uint16_t uVirtq)
 {
     Assert(uVirtq < RT_ELEMENTS(pVirtio->aVirtqueues));

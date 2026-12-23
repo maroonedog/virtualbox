@@ -7866,6 +7866,7 @@ static DECLCALLBACK(int) e1kR3NetworkDown_WaitReceiveAvail(PPDMINETWORKDOWN pInt
     if (RT_UNLIKELY(cMillies == 0))
         return VERR_NET_NO_BUFFER_SPACE;
 
+    uint64_t const msStart = cMillies != RT_INDEFINITE_WAIT ? RTTimeMilliTS() : 0;
     rc = VERR_INTERRUPTED;
     ASMAtomicXchgBool(&pThis->fMaybeOutOfSpace, true);
     STAM_PROFILE_START(&pThis->StatRxOverflow, a);
@@ -7881,7 +7882,25 @@ static DECLCALLBACK(int) e1kR3NetworkDown_WaitReceiveAvail(PPDMINETWORKDOWN pInt
         }
         E1kLogRel(("E1000: e1kR3NetworkDown_WaitReceiveAvail: waiting cMillies=%u...\n", cMillies));
         E1kLog(("%s: e1kR3NetworkDown_WaitReceiveAvail: waiting cMillies=%u...\n", pThis->szPrf, cMillies));
-        PDMDevHlpSUPSemEventWaitNoResume(pDevIns, pThis->hEventMoreRxDescAvail, cMillies);
+        /* Spurious wakes must not restart the timeout. Recheck the ring
+         * and VM state even after a timeout or an interrupted wait. */
+        RTMSINTERVAL msLeft = cMillies;
+        if (cMillies != RT_INDEFINITE_WAIT)
+        {
+            uint64_t const msElapsed = RTTimeMilliTS() - msStart;
+            if (msElapsed >= cMillies)
+            {
+                rc = VERR_TIMEOUT;
+                break;
+            }
+            msLeft -= (RTMSINTERVAL)msElapsed;
+        }
+        rc2 = PDMDevHlpSUPSemEventWaitNoResume(pDevIns, pThis->hEventMoreRxDescAvail, msLeft);
+        if (RT_FAILURE(rc2) && rc2 != VERR_TIMEOUT && rc2 != VERR_INTERRUPTED)
+        {
+            rc = rc2;
+            break;
+        }
     }
     STAM_PROFILE_STOP(&pThis->StatRxOverflow, a);
     ASMAtomicXchgBool(&pThis->fMaybeOutOfSpace, false);

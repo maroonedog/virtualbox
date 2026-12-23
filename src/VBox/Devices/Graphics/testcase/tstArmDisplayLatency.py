@@ -450,19 +450,30 @@ void check(){
     assert(polls==2 && nemDarwinRecheckActions(&c,&c,256) && polls==3);
     c.flags=VM_FF_EMT_RENDEZVOUS;
     assert(nemDarwinRecheckActions(&c,&c,512) && polls==3);
+    // The 256th exit handed off A. Without a pending interrupt a
+    // distinct B is allowed, but a third expiry must not delay entry.
     c.flags=VMCPU_FF_TIMER;
-    // A was serviced. B can arrive via a remote post or a fresh poll,
-    // with no intervening call that observes TIMER clear.
-    for (int i=0;i<7;i++) {
-        tmR3ConsumeTimerFlag(&c);
-        if (i%2) c.flags|=VMCPU_FF_TIMER;
-        assert(nemDarwinTimerBeforeEntry(&c,&c));
-    }
+    tmR3ConsumeTimerFlag(&c);
+    assert(nemDarwinTimerBeforeEntry(&c,&c));
     tmR3ConsumeTimerFlag(&c);
     assert(!nemDarwinTimerBeforeEntry(&c,&c));
     assert(nemDarwinRecheckActions(&c,&c,1));
     tmR3ConsumeTimerFlag(&c);
     c.flags=0; postTimer=false;
+    assert(!nemDarwinTimerBeforeEntry(&c,&c));
+    for (unsigned irq : {VMCPU_FF_INTERRUPT_IRQ, VMCPU_FF_INTERRUPT_FIQ}) {
+        Node busy;
+        busy.flags=irq|VMCPU_FF_TIMER;
+        for (unsigned round=0; round<1000; ++round) {
+            // Continuous timer reposts must neither starve IRQ injection
+            // nor permanently bypass timer service while the line is high.
+            assert(round ? nemDarwinRecheckActions(&busy,&busy,1) : nemDarwinTimerBeforeEntry(&busy,&busy));
+            tmR3ConsumeTimerFlag(&busy);
+            busy.flags|=VMCPU_FF_TIMER;
+            assert(!nemDarwinTimerBeforeEntry(&busy,&busy));
+            assert((busy.flags & (irq|VMCPU_FF_TIMER)) == (irq|VMCPU_FF_TIMER));
+        }
+    }
     now=100;
     c.cpum.GstCtx.CntvCValEl0=now+2000000000;
     for(unsigned iss=1;iss<=3;iss++)
@@ -533,6 +544,11 @@ struct State {
 #undef AssertCompile
 #undef DECL_FORCE_INLINE
 """
+
+
+# Only the benchmark models a single eligible destination. The routing
+# tests below use production priority checks and a four-CPU topology.
+code += "bool gicDistIrmTargetsCpu(State *, State *, uint16_t) { return true; }\n"
 
 
 def selection(width):
@@ -772,6 +788,7 @@ using PCVMCPUSET=const unsigned*;
 union Bitmap { uint64_t au64[32]; uint32_t au32[64]; };
 struct GICDEV {
     bool fAffRouting=true;
+    uint32_t fIntrGroupMask=7;
     Bitmap IntrPending{},IntrConfig{},IntrLevel{},IntrActive{},IntrEnabled{},IntrRoutingMode{},IntrGroup{};
     uint32_t au32IntrRouting[2048]{};
     uint8_t abIntrPriority[2048]{};
@@ -781,7 +798,18 @@ using PGICDEV=GICDEV*;
 struct GICINTR { unsigned uIntId,idxIntr,fIntrGroupMask,bPriority; };
 using PGICINTR=GICINTR*;
 struct Vm;
-struct Cpu { Vm *pVM; unsigned idCpu; uint32_t bmIntrPending[1]{}; bool irq=false; };
+struct Cpu {
+    Vm *pVM;
+    unsigned idCpu;
+    uint32_t bmIntrPending[1]{}, fIntrGroupMask=7;
+    uint8_t bIntrPriorityMask=255, abRunningPriorities[1]{255}, idxRunningPriority=0;
+    uint8_t bBinaryPtGroup0=0, bBinaryPtGroup1=1;
+    uint32_t uIccCtlr=0;
+    bool irq=false;
+};
+using PCGICCPU=const Cpu*;
+#define ARMV8_ICC_CTLR_EL1_AARCH64_CBPR 1
+#define DECLINLINE(t) static inline t
 using PVMCPUCC=Cpu*;
 using PCVMCPUCC=const Cpu*;
 using PGICCPU=Cpu*;
@@ -792,14 +820,18 @@ unsigned visits=0;
     "DECL_FORCE_INLINE(bool) gicBitmapGetBit(", "DECL_FORCE_INLINE(bool) gicBitmapPutBit(",
     "static uint16_t gicDistGetIndexFromIntId(", "DECLHIDDEN(uint16_t) gicDistGetIntIdFromIndex(",
     "DECL_FORCE_INLINE(uint64_t) gicDistGetPendingIntrAt64(",
+    "DECLINLINE(bool) gicReDistIsSufficientPriority(",
+    "static bool gicDistIrmTargetsCpu(",
     "static uint16_t gicDistGetHighestPriorityPendingIntr(")) + r"""
+#undef DECLINLINE
+#undef ARMV8_ICC_CTLR_EL1_AARCH64_CBPR
 int gicReDistUpdateIrqState(Cpu *c){
     ++visits;
     c->irq=c->bmIntrPending[0] || gicDistGetHighestPriorityPendingIntr(&c->pVM->dev,c,7,nullptr)!=1023;
     return 0;
 }
 """ + "".join(function(gic, "static VBOXSTRICTRC "+name+"(") for name in (
-    "gicDistUpdateIrqState","gicDistUpdateSpiState","gicSetSgi",
+    "gicDistUpdateIrqState","gicUpdateCpuEligibility","gicDistUpdateSpiState","gicSetSgi",
     "gicDistReadIntrRoutingReg","gicDistWriteIntrRoutingReg")) + \
     function(gic, "static uint16_t gicDistRoutingIndex(") + r"""
 void check(){
@@ -852,17 +884,42 @@ void check(){
     *d=GICDEV{};
     gicBitmapPutBit(d->IntrEnabled.au32,35,true);
     gicBitmapPutBit(d->IntrLevel.au32,35,true);
-    for(unsigned raw : {0x800000ffu,0x80000003u}) {
+    d->abIntrPriority[35]=32;
+    gicBitmapPutBit(d->IntrGroup.au32,35,true);
+    for(unsigned raw : {0x800000ffu,0x80000001u}) {
         assert(!gicDistWriteIntrRoutingReg(&v,d,35,false,raw));
-        assert(flags()==15);
-        // The first IAR claims the SPI under the GIC lock.
+        assert(flags()==8);  // only CPU 3, independent of Aff0
+        for (unsigned eligible=0; eligible<16; ++eligible) {
+            for(auto &c:cpus)
+                c.bIntrPriorityMask=(eligible & (1u<<c.idCpu)) ? 255 : 32;
+            assert(!gicUpdateCpuEligibility(&cpus[0],d));
+            unsigned const expected=(eligible & 8) ? 8u : (eligible & (0u - eligible));
+            assert(flags()==expected);
+        }
+        // Moving a pending line must clear the former owner's force flag.
+        cpus[3].fIntrGroupMask=1;
+        assert(!gicUpdateCpuEligibility(&cpus[3],d) && flags()==1);
+        cpus[0].abRunningPriorities[0]=33; // same preemption group as priority 32
+        assert(!gicUpdateCpuEligibility(&cpus[0],d) && flags()==2);
+        cpus[0].abRunningPriorities[0]=255;
+        assert(!gicUpdateCpuEligibility(&cpus[0],d) && flags()==1);
+        cpus[3].fIntrGroupMask=7;
+        assert(!gicUpdateCpuEligibility(&cpus[3],d) && flags()==8);
         gicBitmapPutBit(d->IntrActive.au32,35,true);
-        assert(!gicDistUpdateSpiState(&v,d,35,&cpus[2]) && !flags());
-        // Still high because the other device has work.
+        assert(!gicDistUpdateSpiState(&v,d,35,&cpus[3]) && !flags());
+        // Still high on EOI because the other device has work.
         gicBitmapPutBit(d->IntrActive.au32,35,false);
-        assert(!gicDistUpdateSpiState(&v,d,35,&cpus[2]) && flags()==15);
+        assert(!gicDistUpdateSpiState(&v,d,35,&cpus[3]) && flags()==8);
+        // A fixed-route ACK can also mask the selected CPU.
+        assert(!gicDistWriteIntrRoutingReg(&v,d,36,false,3));
+        cpus[3].abRunningPriorities[0]=16;
+        assert(!gicDistUpdateSpiState(&v,d,36,&cpus[3]) && flags()==1);
+        cpus[3].abRunningPriorities[0]=255;
+        assert(!gicDistUpdateSpiState(&v,d,36,&cpus[3]) && flags()==8);
     }
     assert(!gicDistWriteIntrRoutingReg(&v,d,35,false,2) && flags()==4);
+    visits=0;
+    assert(!gicUpdateCpuEligibility(&cpus[2],d) && visits==1 && flags()==4);
     gicBitmapPutBit(d->IntrLevel.au32,35,false);
     assert(!gicDistUpdateSpiState(&v,d,35,nullptr) && !flags());
     std::mt19937 rng(9);
