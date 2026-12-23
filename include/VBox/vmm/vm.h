@@ -148,8 +148,10 @@ typedef struct VMCPU
     uint64_t                cNsVTimerActivate;
     /** EMT only. Host time at which the remaining ARM timer budget was sampled (zero if unknown). */
     uint64_t                nsVTimerSample;
+    /** Timer EMT only. NEM handed the current timer flag to EM, TM has not consumed it yet. */
+    bool                    fTimerHandoffPending;
     /** Padding up to 64 bytes. */
-    uint8_t                 abAlignment0[64 - 12 - 8 - 8 - 4];
+    uint8_t                 abAlignment0[64 - 12 - 8 - 8 - 4 - 1];
 #else
     /** Padding up to 64 bytes. */
     uint8_t                 abAlignment0[64 - 12];

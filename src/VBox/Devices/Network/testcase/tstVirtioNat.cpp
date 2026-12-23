@@ -238,7 +238,8 @@ using VIRTIONETCC = CC;
 #define virtioNetIsOperational(p,d) ((p)->fVirtioReady)
 #define virtioCoreIsVirtqEnabled(p,i) true
 static bool refillOnArm;
-static unsigned notifyWrites, clockReads;
+static unsigned notifyWrites;
+static std::atomic<unsigned> clockReads{0};
 static uint64_t nowMs;
 static uint64_t RTTimeMilliTS() { ++clockReads; return nowMs; }
 static void setNotify(bool value)
@@ -353,13 +354,18 @@ struct Down
     unsigned received = 0;
     bool *stopOnWait = nullptr;
     int timeouts = 0;
+    unsigned waitCalls = 0;
     int pfnWaitReceiveAvail(Down *, unsigned ms)
     {
-        assert(ms == 32);
+        ++waitCalls;
+        assert(ms <= 32);
+        if (!ms && timeouts)
+            return VERR_NET_NO_BUFFER_SPACE;
         if (stopOnWait)
             *stopOnWait = true;
         if (timeouts)
         {
+            nowMs += ms;
             --timeouts;
             return VERR_TIMEOUT;
         }
@@ -402,6 +408,7 @@ struct NAT : Drv
     int hSlirpReqQueue = 1, hRecvReqQueue = 2;
     int enmLinkState = 0, enmLinkStateWant = 0;
     unsigned StatConsumerFalse = 0;
+    unsigned StatRxWaitExpired = 0;
     struct pollfd storage[40]{}, *aPolls = storage;
     unsigned uPollCap = 40;
     bool fRxStopping = false;
@@ -519,8 +526,8 @@ static std::atomic<bool> failSignal{false};
 #define RTSemEventSignal(...) (++wakes, failSignal.exchange(false) ? VERR_INTERRUPTED : 0)
 #define RTReqQueueProcess(q,t) processQueue(pThis,q)
 #define RTSemEventWait(...) pThread->enmState = 2
-#define RTReqQueueCallEx(q,r,t,f,fn,n,ctx,buf,cb) enqueue(ctx,buf,cb)
-static int enqueue(NAT *, void *, size_t);
+#define RTReqQueueCallEx(q,r,t,f,fn,n,ctx,buf,cb,ms) enqueue(ctx,buf,cb,uint32_t(ms))
+static int enqueue(NAT *, void *, size_t, uint32_t);
 #include "callbacks.inc"
 #undef poll
 
@@ -569,12 +576,12 @@ static int processQueue(NAT *n, int q)
 
 static std::mutex queueLock;
 static std::vector<void *> queue;
-static int enqueue(NAT *n, void *p, size_t cb)
+static int enqueue(NAT *n, void *p, size_t cb, uint32_t ms)
 {
     if (failQueue)
         return VERR_NO_MEMORY;
     if (synchronous)
-        drvNATRecvWorker(n, p, cb);
+        drvNATRecvWorker(n, p, cb, ms);
     else
     {
         std::lock_guard<std::mutex> guard(queueLock);
@@ -699,7 +706,7 @@ static void testRx()
     assert(n.cbRxPending == DRVNAT_MAX_RX_PACKETS * sizeof(frame));
     assert(n.StatQueuePktDropped == 3 + 3 * DRVNAT_MAX_RX_PACKETS);
     down.waitRc = VERR_INTERRUPTED;
-    drvNATRecvWorker(&n, queue.back(), sizeof(frame));
+    drvNATRecvWorker(&n, queue.back(), sizeof(frame), uint32_t(nowMs));
     queue.pop_back();
     assert(offer() == sizeof(frame) && n.cPkts == DRVNAT_MAX_RX_PACKETS);
     down.waitRc = 0;
@@ -707,7 +714,7 @@ static void testRx()
     assert(drvNATRecvWakeup(&n, &receiver) == 0 && n.fRxStopping);
     assert(offer() == 0 && n.cPkts == DRVNAT_MAX_RX_PACKETS);
     for (auto *p : queue)
-        drvNATRecvWorker(&n, p, sizeof(frame));
+        drvNATRecvWorker(&n, p, sizeof(frame), uint32_t(nowMs));
     assert(!live && !n.cPkts && !n.cbRxPending && down.received == 1);
     queue.clear();
     assert(offer() == 0 && !live && !n.cPkts);
@@ -831,6 +838,40 @@ static void testNatWait()
     puts("PASS: NAT preserves a waiting frame and checks stop before delivery");
 }
 
+static void testRxDeadline()
+{
+    NAT n;
+    Thread producer;
+    n.pSlirpThread = &producer;
+    synchronous = false;
+    uint64_t const start = UINT32_MAX - 32U;
+    nowMs = start;
+    for (unsigned i = 0; i < 4; ++i)
+        assert(drvNAT_SendPacketCb(frame, sizeof(frame), &n) == sizeof(frame));
+    assert(queue.size() == 4 && n.cPkts == 4);
+    unsigned const delivered = down.received;
+    down.timeouts = 100;
+    down.waitCalls = 0;
+    nowMs += 19; // scheduling delay counts, final wait is shorter than 32 ms
+    auto deliver = [&](unsigned i) {
+        drvNATRecvWorker(&n, queue[i], sizeof(frame), uint32_t(start));
+    };
+    deliver(0);
+    assert(nowMs == start + DRVNAT_RX_WAIT_MS && down.waitCalls == 9);
+    assert(n.StatRxWaitExpired == 1 && n.StatQueuePktDropped == 1);
+    deliver(1);
+    assert(down.waitCalls == 10 && n.StatRxWaitExpired == 2);
+    down.timeouts = 0; // descriptors are now available despite the queue age
+    deliver(2);
+    down.noSpace = 1;
+    deliver(3);
+    assert(down.noSpace == 0 && down.received == delivered + 1);
+    assert(nowMs == start + DRVNAT_RX_WAIT_MS && n.StatRxWaitExpired == 3);
+    assert(!live && !n.cPkts && !n.cbRxPending && n.StatQueuePktDropped == 3);
+    queue.clear();
+    puts("PASS: shared RX deadline, 32-bit rollover, immediate recovery and no extra retry sleep");
+}
+
 static void testPressure()
 {
     NAT n;
@@ -849,13 +890,13 @@ static void testPressure()
     while (n.cPkts > DRVNAT_RX_RESUME)
     {
         assert(!drvNATFilterReads(&n, SLIRP_POLL_IN));
-        drvNATRecvWorker(&n, queue.back(), sizeof(frame));
+        drvNATRecvWorker(&n, queue.back(), sizeof(frame), uint32_t(nowMs));
         queue.pop_back();
     }
     assert(pipeBytes == 1 && drvNATFilterReads(&n, mask) == mask);
     drvNATDrainWakeup(&n);
     for (auto *p : queue)
-        drvNATRecvWorker(&n, p, sizeof(frame));
+        drvNATRecvWorker(&n, p, sizeof(frame), uint32_t(nowMs));
     queue.clear();
     assert(!n.cPkts && !n.StatQueuePktDropped && !live);
 
@@ -1006,7 +1047,7 @@ static void testRxBytes()
     std::vector<uint8_t> buf(DRVNAT_MAX_RX_FRAME);
     auto post = [&](unsigned size) { return drvNAT_SendPacketCb(buf.data(), size, &n); };
     auto pop = [&](unsigned size) {
-        drvNATRecvWorker(&n, queue.back(), size);
+        drvNATRecvWorker(&n, queue.back(), size, uint32_t(nowMs));
         queue.pop_back();
     };
     unsigned const signalsBefore = wakes;
@@ -1312,6 +1353,7 @@ int main()
     testNatPoll();
     testNatWait();
     testPressure();
+    testRxDeadline();
     testGsoFairness();
     testRxBytes();
     testNatIo();

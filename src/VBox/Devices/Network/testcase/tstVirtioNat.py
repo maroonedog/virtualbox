@@ -73,6 +73,24 @@ ra = (here.parents[3] / "libs/libslirp-4.9.5/src/ip6_icmp.c").read_text(encoding
 rdnss = ra[ra.index("if (cNameservers == 0"):ra.index("if (cNameservers > 0)")]
 assert "if (!cNameserversMaxByPkt)" in rdnss and "else" not in rdnss and "MIN(cNameserversMaxByOpt, cNameserversMaxByPkt)" in rdnss
 io = [line for line in slirp.splitlines() if line.startswith(("#define TIMEOUT_FAST ", "#define TIMEOUT_SLOW "))]
+bus = (here.parents[1] / "Bus/DevPciGenericEcam.cpp").read_text(encoding="utf-8")
+pci = [
+    function(bus, "DECLINLINE(uint8_t) pciGenEcamGetPirq(", ""),
+    function(bus, "DECLINLINE(bool) pciGenEcamGetIrqLvl(", ""),
+    function(bus, "void pciGenEcamSetIrqInternal("),
+]
+# Exercise the actual PCI ISR and device configuration read, including
+# interleavings between status publication and the PDM pin update.
+isr = core.split("else if (MATCHES_VIRTIO_CAP_STRUCT(off, cb, uOffset, pVirtio->LocIsrCap))", 1)[1]
+isr = isr[isr.index("{")+1:isr.index("rcStrict = VINF_SUCCESS;")]
+io.extend([
+    function(core, "uint8_t virtioUpdateIsr("),
+    function(core, "int virtioNudgeGuest(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint8_t uCause, uint16_t uMsixVector)"),
+    function(core, "void virtioCoreNotifyGuestDriver(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint16_t uVirtq)\n{"),
+    "#define IN_RING3\n" + function(core,"DECLINLINE(VBOXSTRICTRC) virtioDeviceCfgRead(", "") + "\n#undef IN_RING3",
+    "static uint8_t readIsr(Core *pVirtio) { void *pDevIns = pVirtio; uint8_t value; void *pv = &value;\n"
+    + isr + "\nreturn value;\n}",
+])
 io.extend([
     function(slirp, "uint32_t slirp_timer_remaining("),
     function(slirp, "void slirp_update_timeout("),
@@ -103,6 +121,7 @@ with tempfile.TemporaryDirectory() as tmp:
     code = code.replace('#include "poll.inc"', "\n\n".join(poll))
     Path(tmp, "test.cpp").write_text(code.replace('#include "callbacks.inc"', "\n\n".join(parts)), encoding="utf-8")
     code = (here / "tstVirtioNatIo.cpp").read_text(encoding="utf-8")
+    code = code.replace('#include "pci.inc"', "\n\n".join(pci))
     Path(tmp, "io.cpp").write_text(code.replace('#include "io.inc"', "\n\n".join(io)), encoding="utf-8")
     if sys.argv[1:] == ["--check-only"]:
         for name in ("test.cpp", "io.cpp"):

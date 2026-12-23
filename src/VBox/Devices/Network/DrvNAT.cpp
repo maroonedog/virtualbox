@@ -108,6 +108,9 @@
 #define DRVNAT_MAX_RX_BYTES   (768 * 1024)
 #define DRVNAT_RX_PAUSE       384
 #define DRVNAT_RX_RESUME      256
+/* Eight 32 ms waits at most, including time already spent behind other
+ * packets. Always try immediate delivery even for an old packet. */
+#define DRVNAT_RX_WAIT_MS     256U
 #define DRVNAT_RX_PAUSE_BYTES (DRVNAT_RX_PAUSE * 1536U)
 #define DRVNAT_RX_RESUME_BYTES (DRVNAT_RX_RESUME * 1536U)
 /* The admission limits charge allocations. The poll budget counts actual
@@ -208,6 +211,7 @@ typedef struct DRVNAT
 
     STAMCOUNTER             StatRxByteLimit;
     STAMCOUNTER             StatRxPauses;
+    STAMCOUNTER             StatRxWaitExpired;
     STAMCOUNTER             StatTxPressure;
     STAMCOUNTER             StatTxTimeYields;
     STAMCOUNTER             StatTxGsoYields;
@@ -350,10 +354,11 @@ static void drvNATReleaseRx(PDRVNAT pThis, size_t cb)
  * @param   pThis   Pointer to DRVNAT state for current context.
  * @param   pBuf    Pointer to packet buffer.
  * @param   cb      Size of packet in buffer.
+ * @param   msQueued  Low 32 bits of the host enqueue time, in milliseconds.
  *
  * @thread  NATRX
  */
-static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
+static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb, uint32_t msQueued)
 {
     /* Destruction drains pending requests after slirp and the threads
      * have stopped. Do not wait for guest buffers in that case. */
@@ -371,9 +376,14 @@ static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
     for (unsigned iRetry = 0; ; ++iRetry)
     {
         STAM_PROFILE_START(&pThis->StatNATRecvWait, b);
-        do
-            rc = pThis->pIAboveNet->pfnWaitReceiveAvail(pThis->pIAboveNet, 32 /* ms */);
-        while (rc == VERR_TIMEOUT && !ASMAtomicReadBool(&pThis->fRxStopping));
+        for (;;)
+        {
+            uint32_t const msAge = (uint32_t)RTTimeMilliTS() - msQueued;
+            uint32_t const msWait = msAge < DRVNAT_RX_WAIT_MS ? RT_MIN(32U, DRVNAT_RX_WAIT_MS - msAge) : 0;
+            rc = pThis->pIAboveNet->pfnWaitReceiveAvail(pThis->pIAboveNet, msWait);
+            if (ASMAtomicReadBool(&pThis->fRxStopping) || !msWait || rc != VERR_TIMEOUT)
+                break;
+        }
         STAM_PROFILE_STOP(&pThis->StatNATRecvWait, b);
         if (ASMAtomicReadBool(&pThis->fRxStopping))
             rc = VERR_INTERRUPTED;
@@ -384,6 +394,8 @@ static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
          * Only retry a transfer that consumed nothing. Bound malformed rings. */
         if (rc != VERR_TRY_AGAIN || iRetry >= 7 || ASMAtomicReadBool(&pThis->fRxStopping))
             break;
+        if ((uint32_t)RTTimeMilliTS() - msQueued >= DRVNAT_RX_WAIT_MS)
+            break;
         RTThreadSleep(1);
         if (ASMAtomicReadBool(&pThis->fRxStopping))
             break;
@@ -392,7 +404,12 @@ static DECLCALLBACK(void) drvNATRecvWorker(PDRVNAT pThis, void *pBuf, size_t cb)
     {
         STAM_COUNTER_INC(&pThis->StatConsumerFalse);
         if (rc != VERR_INTERRUPTED && !ASMAtomicReadBool(&pThis->fRxStopping))
+        {
+            if (   (rc == VERR_TIMEOUT || rc == VERR_NET_NO_BUFFER_SPACE || rc == VERR_TRY_AGAIN)
+                && (uint32_t)RTTimeMilliTS() - msQueued >= DRVNAT_RX_WAIT_MS)
+                STAM_REL_COUNTER_INC(&pThis->StatRxWaitExpired);
             STAM_REL_COUNTER_INC(&pThis->StatQueuePktDropped);
+        }
     }
 
     RTMemFree(pBuf);
@@ -1442,7 +1459,7 @@ static ssize_t drvNAT_SendPacketCb(const void *pvBuf, ssize_t cb, void *pvUser /
     if (pvNewBuf)
     {
         int rc = RTReqQueueCallEx(pThis->hRecvReqQueue, NULL /*ppReq*/, 0 /*cMillies*/, RTREQFLAGS_VOID | RTREQFLAGS_NO_WAIT,
-                                  (PFNRT)drvNATRecvWorker, 3, pThis, pvNewBuf, cb);
+                                  (PFNRT)drvNATRecvWorker, 4, pThis, pvNewBuf, cb, (uintptr_t)(uint32_t)RTTimeMilliTS());
         if (RT_SUCCESS(rc))
         {
             if (!ASMAtomicXchgBool(&pThis->fRxWakePending, true))
@@ -1785,6 +1802,7 @@ static DECLCALLBACK(void) drvNATDestruct(PPDMDRVINS pDrvIns)
 #endif
         PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatRxByteLimit);
         PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatRxPauses);
+    PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatRxWaitExpired);
         PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatTxPressure);
         PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatTxTimeYields);
         PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatTxGsoYields);
@@ -2126,6 +2144,8 @@ static DECLCALLBACK(int) drvNATConstruct(PPDMDRVINS pDrvIns, PCFGMNODE pCfg, uin
                            "Packets rejected by the NAT RX byte limit", "/Drivers/NAT%u/RxByteLimit", pDrvIns->iInstance);
     PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatRxPauses, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
                            "NAT read pauses due to queued packets or bytes", "/Drivers/NAT%u/RxPauses", pDrvIns->iInstance);
+    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatRxWaitExpired, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
+                           "Frames still blocked at the RX wait deadline", "/Drivers/NAT%u/RxWaitExpired", pDrvIns->iInstance);
     PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatTxPressure, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,
                            "NAT TX allocation retries due to queue limits", "/Drivers/NAT%u/TxPressure", pDrvIns->iInstance);
     PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatTxTimeYields, STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_COUNT,

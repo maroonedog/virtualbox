@@ -391,7 +391,8 @@ struct Node {
     uint64_t timer=UINT64_MAX;
     uint64_t nsVTimerSample=0;
     unsigned idCpu=0;
-    struct { struct { bool fYieldedToTimer=false; uint64_t u64VTimerOff=0,u64CntFrqHz=RT_NS_1SEC; } s; } nem;
+    bool fTimerHandoffPending=false;
+    struct { struct { uint8_t cTimerHandoffs=0; uint64_t u64VTimerOff=0,u64CntFrqHz=RT_NS_1SEC; } s; } nem;
     struct { struct { struct { uint64_t u64=0; } Pc; unsigned CntvCtlEl0=1; uint64_t CntvCValEl0=0; } GstCtx; } cpum;
     struct { struct {
         bool fWait=false;
@@ -430,6 +431,8 @@ void VMMR3YieldStop(Node*){now+=yieldCost;}
 int RTSemEventWaitEx(unsigned,unsigned,uint64_t ns){waited+=ns;now+=ns;return VERR_TIMEOUT;}
 int vmR3FatalWaitError(Node*,const char*,int rc){return rc;}
 """ + function(emt,"static uint64_t vmR3HaltTimerLeft(") + function(emt,"static DECLCALLBACK(int) vmR3HaltMethod1Halt(") + \
+    "#define RT_OS_DARWIN\n#define VMCPU_FF_CLEAR(c,m) ((c)->flags&=~(m))\n" + \
+    function(read("VMM/VMMR3/TMR3.cpp"),"static void tmR3ConsumeTimerFlag(") + "#undef RT_OS_DARWIN\n#undef VMCPU_FF_CLEAR\n" + \
     function(nem,"static bool nemDarwinTimerBeforeEntry(") + function(nem,"static bool nemDarwinRecheckActions(") + \
       function(nem,"static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(") + r"""
 void check(){
@@ -447,6 +450,18 @@ void check(){
     assert(polls==2 && nemDarwinRecheckActions(&c,&c,256) && polls==3);
     c.flags=VM_FF_EMT_RENDEZVOUS;
     assert(nemDarwinRecheckActions(&c,&c,512) && polls==3);
+    c.flags=VMCPU_FF_TIMER;
+    // A was serviced. B can arrive via a remote post or a fresh poll,
+    // with no intervening call that observes TIMER clear.
+    for (int i=0;i<7;i++) {
+        tmR3ConsumeTimerFlag(&c);
+        if (i%2) c.flags|=VMCPU_FF_TIMER;
+        assert(nemDarwinTimerBeforeEntry(&c,&c));
+    }
+    tmR3ConsumeTimerFlag(&c);
+    assert(!nemDarwinTimerBeforeEntry(&c,&c));
+    assert(nemDarwinRecheckActions(&c,&c,1));
+    tmR3ConsumeTimerFlag(&c);
     c.flags=0; postTimer=false;
     now=100;
     c.cpum.GstCtx.CntvCValEl0=now+2000000000;
@@ -510,7 +525,13 @@ struct State {
     unsigned idCpu=1;
     uint8_t abIntrPriority[128];
     unsigned au32IntrRouting[128];
+    struct { uint32_t au32[4]{}; } IntrRoutingMode;
 };
+#define DECL_FORCE_INLINE(t) inline t
+#define AssertCompile(x) static_assert(x)
+""" + function(gic,"DECL_FORCE_INLINE(bool) gicBitmapGetBit(") + """
+#undef AssertCompile
+#undef DECL_FORCE_INLINE
 """
 
 
@@ -537,7 +558,8 @@ code += r"""
 int reference(State *s,uint64_t bits,int offset,bool route) {
     int best=255,priority=255;
     for(int n=offset;bits;bits>>=1,n++)
-        if((bits&1) && s->abIntrPriority[n]<priority && (!route || s->au32IntrRouting[n]==s->idCpu)) {
+        if((bits&1) && s->abIntrPriority[n]<priority && (!route || s->au32IntrRouting[n]==s->idCpu
+            || (s->IntrRoutingMode.au32[n/32] & (1u<<(n%32))))) {
             best=n;
             priority=s->abIntrPriority[n];
         }
@@ -548,6 +570,7 @@ void check() {
     State s{};
     std::vector<uint64_t> masks;
     for(int j=0;j<8192;j++){
+        for(auto &word:s.IntrRoutingMode.au32) word=j%2 ? uint32_t(rand()) : 0;
         for(int i=0;i<128;i++){
             s.abIntrPriority[i]=uint8_t(rand()%8);
             s.au32IntrRouting[i]=rand()&1;
@@ -559,6 +582,7 @@ void check() {
         }
         masks.push_back((UINT64_C(1)<<(rand()%64)) | (UINT64_C(1)<<(rand()%64)));
     }
+    s.IntrRoutingMode = {};
     unsigned sums[2]{};
     for(int mode=0;mode<2;mode++){
         std::array<double,9> samples{};
@@ -823,6 +847,24 @@ void check(){
         }
         gicBitmapPutBit(d->IntrEnabled.au32,i,false);
     }
+    // INTID 35 is shared by VGA and virtio-net. IRM ignores affinity,
+    // including an Aff0 outside the four-CPU topology.
+    *d=GICDEV{};
+    gicBitmapPutBit(d->IntrEnabled.au32,35,true);
+    gicBitmapPutBit(d->IntrLevel.au32,35,true);
+    for(unsigned raw : {0x800000ffu,0x80000003u}) {
+        assert(!gicDistWriteIntrRoutingReg(&v,d,35,false,raw));
+        assert(flags()==15);
+        // The first IAR claims the SPI under the GIC lock.
+        gicBitmapPutBit(d->IntrActive.au32,35,true);
+        assert(!gicDistUpdateSpiState(&v,d,35,&cpus[2]) && !flags());
+        // Still high because the other device has work.
+        gicBitmapPutBit(d->IntrActive.au32,35,false);
+        assert(!gicDistUpdateSpiState(&v,d,35,&cpus[2]) && flags()==15);
+    }
+    assert(!gicDistWriteIntrRoutingReg(&v,d,35,false,2) && flags()==4);
+    gicBitmapPutBit(d->IntrLevel.au32,35,false);
+    assert(!gicDistUpdateSpiState(&v,d,35,nullptr) && !flags());
     std::mt19937 rng(9);
     for(unsigned k=0;k<20000;++k){
         unsigned i=32+rng()%128;

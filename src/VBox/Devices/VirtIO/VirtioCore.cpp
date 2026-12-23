@@ -1585,6 +1585,42 @@ static void virtioCoreNotifyGuestDriver(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio,
 }
 
 /**
+ * Change the level-triggered interrupt causes atomically. An RX/TX worker
+ * can run concurrently with a guest ISR read on another CPU. PDM serializes
+ * the individual pin writes, but not the preceding status changes. If a
+ * competing writer overtook us, repair the level before returning.
+ *
+ * @returns The old ISR byte (PCI read-to-clear).
+ */
+static uint8_t virtioUpdateIsr(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint8_t fSet, uint8_t fClear)
+{
+    uint8_t uOld;
+    uint8_t uNew;
+    do
+    {
+        uOld = ASMAtomicReadU8(&pVirtio->uISR);
+        uNew = (uOld & ~fClear) | fSet;
+    } while (!ASMAtomicCmpXchgU8(&pVirtio->uISR, uNew, uOld));
+
+    bool fHigh = RT_BOOL(uNew);
+    if (RT_BOOL(uOld) != fHigh)
+    {
+        for (;;)
+        {
+            int const iLevel = fHigh ? PDM_IRQ_LEVEL_HIGH : PDM_IRQ_LEVEL_LOW;
+            if (pVirtio->uIrqMmio)
+                PDMDevHlpISASetIrq(pDevIns, pVirtio->uIrqMmio, iLevel);
+            else
+                PDMDevHlpPCISetIrq(pDevIns, 0, iLevel);
+            if (RT_BOOL(ASMAtomicReadU8(&pVirtio->uISR)) == fHigh)
+                break;
+            fHigh = !fHigh;
+        }
+    }
+    return uOld;
+}
+
+/**
  * Raise interrupt or MSI-X
  *
  * @param   pDevIns     The device instance.
@@ -1605,35 +1641,11 @@ static int virtioNudgeGuest(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio, uint8_t uCa
     if (uCause == VIRTIO_ISR_DEVICE_CONFIG)
        Log6Func(("Reason for interrupt - device config change\n"));
 
-    if (pVirtio->uIrqMmio)
-    {
-        pVirtio->uISR |= uCause;
-        PDMDevHlpISASetIrq(pDevIns, pVirtio->uIrqMmio, PDM_IRQ_LEVEL_HIGH);
-    }
-    else if (!pVirtio->fMsiSupport)
-    {
-        pVirtio->uISR |= uCause;
-        PDMDevHlpPCISetIrq(pDevIns, 0, PDM_IRQ_LEVEL_HIGH);
-    }
+    if (pVirtio->uIrqMmio || !pVirtio->fMsiSupport)
+        virtioUpdateIsr(pDevIns, pVirtio, uCause, 0);
     else if (uMsixVector != VIRTIO_MSI_NO_VECTOR)
         PDMDevHlpPCISetIrq(pDevIns, uMsixVector, 1);
     return VINF_SUCCESS;
-}
-
-/**
- * Lower interrupt (Called when guest reads ISR and when resetting)
- *
- * @param   pDevIns     The device instance.
- */
-static void virtioLowerInterrupt(PPDMDEVINS pDevIns, uint16_t uMsixVector)
-{
-    PVIRTIOCORE pVirtio = PDMINS_2_DATA(pDevIns, PVIRTIOCORE);
-    if (pVirtio->uIrqMmio)
-        PDMDevHlpISASetIrq(pDevIns, pVirtio->uIrqMmio, PDM_IRQ_LEVEL_LOW);
-    else if (!pVirtio->fMsiSupport)
-        PDMDevHlpPCISetIrq(pDevIns, 0, PDM_IRQ_LEVEL_LOW);
-    else if (uMsixVector != VIRTIO_MSI_NO_VECTOR)
-        PDMDevHlpPCISetIrq(pDevIns, pVirtio->uMsixConfig, PDM_IRQ_LEVEL_LOW);
 }
 
 #ifdef IN_RING3
@@ -1652,8 +1664,6 @@ static void virtioResetVirtq(PVIRTIOCORE pVirtio, uint16_t uVirtq)
 
     if (!pVirtio->fMsiSupport) /* VirtIO 1.0, 4.1.4.3 and 4.1.5.1.2 */
         pVirtq->uMsixVector = VIRTIO_MSI_NO_VECTOR;
-
-    virtioLowerInterrupt(pVirtio->pDevInsR3, pVirtq->uMsixVector);
 }
 
 static void virtioResetDevice(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio)
@@ -1665,15 +1675,16 @@ static void virtioResetDevice(PPDMDEVINS pDevIns, PVIRTIOCORE pVirtio)
     pVirtio->uDriverFeaturesSelect  = 0;
     pVirtio->uConfigGeneration      = 0;
     pVirtio->fDeviceStatus          = 0;
-    pVirtio->uISR                   = 0;
-
-    if (!pVirtio->fMsiSupport)
-        virtioLowerInterrupt(pDevIns, 0);
+    if (pVirtio->uIrqMmio || !pVirtio->fMsiSupport)
+        virtioUpdateIsr(pDevIns, pVirtio, 0, UINT8_MAX);
     else
     {
-        virtioLowerInterrupt(pDevIns, pVirtio->uMsixConfig);
+        ASMAtomicXchgU8(&pVirtio->uISR, 0);
+        if (pVirtio->uMsixConfig != VIRTIO_MSI_NO_VECTOR)
+            PDMDevHlpPCISetIrq(pDevIns, pVirtio->uMsixConfig, PDM_IRQ_LEVEL_LOW);
         for (int i = 0; i < VIRTQ_MAX_COUNT; i++)
-            virtioLowerInterrupt(pDevIns, pVirtio->aVirtqueues[i].uMsixVector);
+            if (pVirtio->aVirtqueues[i].uMsixVector != VIRTIO_MSI_NO_VECTOR)
+                PDMDevHlpPCISetIrq(pDevIns, pVirtio->aVirtqueues[i].uMsixVector, PDM_IRQ_LEVEL_LOW);
     }
 
     if (!pVirtio->fMsiSupport)  /* VirtIO 1.0, 4.1.4.3 and 4.1.5.1.2 */
@@ -2062,9 +2073,7 @@ static DECLCALLBACK(VBOXSTRICTRC) virtioLegacyIOPortIn(PPDMDEVINS pDevIns, void 
     if (VIRTIO_DEV_CONFIG_MATCH_MEMBER(fIsrStatus, VIRTIO_LEGACY_PCI_COMMON_CFG_T, offPort))
     {
         ASSERT_GUEST_MSG(cb == 1, ("%d\n", cb));
-        *(uint8_t *)pu32 = pVirtio->uISR;
-        pVirtio->uISR = 0;
-        virtioLowerInterrupt( pDevIns,  0);
+        *(uint8_t *)pu32 = virtioUpdateIsr(pDevIns, pVirtio, 0, UINT8_MAX);
         Log((" (ISR read and cleared)\n"));
     }
     else
@@ -2344,7 +2353,7 @@ DECLINLINE(VBOXSTRICTRC) virtioDeviceCfgRead(PPDMDEVINS pDevIns, PVIRTIOCORE pVi
             pVirtio->fGenUpdatePending = false;
         }
 
-        virtioLowerInterrupt(pDevIns, 0);
+        /* A configuration read does not acknowledge a queue interrupt. */
         return rcStrict;
 #else
         RT_NOREF(pDevIns, pVirtio, pVirtioCC, offDevCfg, pv, cb);
@@ -2379,10 +2388,8 @@ static DECLCALLBACK(VBOXSTRICTRC) virtioMmioRead(PPDMDEVINS pDevIns, void *pvUse
         rcStrict = virtioCommonCfgAccessed(pDevIns, pVirtio, pVirtioCC, false /* fWrite */, uOffset, cb, pv);
     else if (MATCHES_VIRTIO_CAP_STRUCT(off, cb, uOffset, pVirtio->LocIsrCap))
     {
-        *(uint8_t *)pv = pVirtio->uISR;
+        *(uint8_t *)pv = virtioUpdateIsr(pDevIns, pVirtio, 0, UINT8_MAX);
         Log6Func(("Read and clear ISR\n"));
-        pVirtio->uISR = 0; /* VirtIO spec requires reads of ISR to clear it */
-        virtioLowerInterrupt(pDevIns, 0);
         rcStrict = VINF_SUCCESS;
     }
     else
@@ -2431,11 +2438,7 @@ static DECLCALLBACK(VBOXSTRICTRC) virtioMmioWrite(PPDMDEVINS pDevIns, void *pvUs
         rcStrict = virtioCommonCfgAccessed(pDevIns, pVirtio, pVirtioCC, true /* fWrite */, uOffset, cb, (void *)pv);
     else if (MATCHES_VIRTIO_CAP_STRUCT(off, cb, uOffset, pVirtio->LocIsrCap) && cb == sizeof(uint8_t))
     {
-        pVirtio->uISR = *(uint8_t *)pv;
-        Log6Func(("Setting uISR = 0x%02x (virtq interrupt: %d, dev confg interrupt: %d)\n",
-                  pVirtio->uISR & 0xff,
-                  pVirtio->uISR & VIRTIO_ISR_VIRTQ_INTERRUPT,
-                  RT_BOOL(pVirtio->uISR & VIRTIO_ISR_DEVICE_CONFIG)));
+        /* The PCI ISR is read-only, like its legacy port counterpart. */
         rcStrict = VINF_SUCCESS;
     }
     else if (MATCHES_VIRTIO_CAP_STRUCT(off, cb, uOffset, pVirtio->LocNotifyCap) && cb == sizeof(uint16_t))
@@ -2524,7 +2527,7 @@ static DECLCALLBACK(VBOXSTRICTRC) virtioMmioTransportRead(PPDMDEVINS pDevIns, vo
             break;
         }
         case VIRTIO_MMIO_REG_INTRSTATUS_OFF:
-            *pu32 = pVirtio->uISR;
+            *pu32 = ASMAtomicReadU8(&pVirtio->uISR);
             break;
         case VIRTIO_MMIO_REG_DEVSTATUS_OFF:
             *pu32 = virtioDeviceStatusRead(pVirtio);
@@ -2660,9 +2663,7 @@ static DECLCALLBACK(VBOXSTRICTRC) virtioMmioTransportWrite(PPDMDEVINS pDevIns, v
         }
         case VIRTIO_MMIO_REG_INTRACK_OFF:
         {
-            pVirtio->uISR &= ~u32Val;
-            if (!pVirtio->uISR)
-                virtioLowerInterrupt(pDevIns,  0);
+            virtioUpdateIsr(pDevIns, pVirtio, 0, (uint8_t)u32Val);
             break;
         }
         case VIRTIO_MMIO_REG_DEVSTATUS_OFF:

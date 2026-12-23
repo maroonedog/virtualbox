@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* The Python runner inserts the actual ring, TCP timer and connect routines. */
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -93,12 +96,17 @@ struct Queue
 {
     uint16_t uAvailIdxShadow = 0, uUsedIdxShadow = 0, uQueueSize = VIRTQ_SIZE, actual = 0, uIdx = 0;
     bool uEnable = true, fUsedRingEvent = false;
+    uint16_t uMsixVector = 0;
 };
 struct Core
 {
     Queue aVirtqueues[1];
     bool fLegacyDriver = false, ready = true;
     unsigned uDriverFeatures = 0;
+    std::atomic<uint8_t> uISR{0};
+    uint16_t uIrqMmio = 0, uMsixConfig = 0;
+    bool fMsiSupport = false, fGenUpdatePending = false;
+    unsigned uConfigGeneration = 0;
 };
 struct Net { Core Virtio; uint8_t cbPktHdr = 12; bool merged = true; };
 struct Header { uint8_t data[10]; uint16_t uNumBuffers; };
@@ -114,7 +122,7 @@ using PVIRTIONETCC = void *;
 static std::vector<uint8_t> buffers[VIRTQ_SIZE];
 static std::vector<VIRTQCOMPLETION> used;
 static int failHead = -1;
-static int syncs;
+static std::atomic<unsigned> syncs{0};
 #define virtioReadAvailRingIdx(d,c,q) ((q)->actual)
 #define virtioReadAvailDescIdx(d,c,q,i) ((i) % VIRTQ_SIZE)
 #define virtioReadAvailUsedEvent(...) 0
@@ -137,7 +145,103 @@ static int virtioWriteUsedRingIdx(void *, Core *, Queue *q, uint16_t end)
         used.push_back(slots[i % VIRTQ_SIZE]);
     return 0;
 }
-#define virtioCoreNotifyGuestDriver(d,c,i) (++syncs)
+/* The device owns the NIC pin. A second device may keep the combined
+ * line high while the OS probes the NIC's read-to-clear register. */
+#define VIRTIO_ISR_VIRTQ_INTERRUPT 1
+#define VIRTIO_ISR_DEVICE_CONFIG 2
+#define VIRTQ_AVAIL_F_NO_INTERRUPT 1
+#define VIRTIO_MSI_NO_VECTOR UINT16_MAX
+#define PDM_IRQ_LEVEL_HIGH 1
+#define PDM_IRQ_LEVEL_LOW 0
+#define Assert(x) assert(x)
+#define Log6Func(...)
+#define LogFunc(...)
+#define RT_BOOL(x) (!!(x))
+#define ASMAtomicReadU8(p) ((p)->load())
+#define ASMAtomicCmpXchgU8(p,v,old) ((p)->compare_exchange_strong(old,v))
+#define ASMAtomicXchgU8(p,v) ((p)->exchange(v))
+using VBOXSTRICTRC = int;
+struct Config {
+    uint8_t pbDevSpecificCfg[1]{1}, pbPrevDevSpecificCfg[1]{0};
+    uint32_t cbDevSpecificCfg = 1;
+    int pfnDevCapRead(void *, uint32_t, void *pv, unsigned) {
+        *static_cast<uint8_t *>(pv) = pbDevSpecificCfg[0];
+        return VINF_SUCCESS;
+    }
+};
+using PVIRTIOCORECC = Config *;
+/* Run the ECAM INTx aggregation code for the actual slot/pin layout.
+ * Emulate the PDM bus lock and observe the line at the GIC boundary. */
+static std::atomic<bool> sharedLine{false}, blocked{false}, resumePin{false};
+static std::mutex pdmLock;
+struct PciDevice {
+    uint8_t uDevFn;
+    struct { struct { int uIrqPinState = 0; } s; } Int{};
+};
+struct PciBusState { unsigned iBus = 0; };
+struct Root {
+    PciBusState PciBus;
+    struct {
+        struct {
+            uint32_t auPciIrqLevels[4]{};
+            uint32_t auPciIrqNr[4]{3,4,5,6};
+        } GenericEcam;
+    } u;
+};
+struct Help {
+    void pfnIoApicSetIrq(void *, uint16_t, uint32_t irq, bool level, uint32_t) {
+        assert(32 + irq == 35);
+        sharedLine = level;
+    }
+};
+struct BusContext { Help *pPciHlp; };
+using PDEVPCIROOT = Root *;
+using PPDMPCIDEV = PciDevice *;
+using PDEVPCIBUS = PciBusState *;
+using PDEVPCIBUSCC = BusContext *;
+#define PCIBDF_MAKE(b,d) ((b)<<8 | (d))
+#define CTX_SUFF(x) x
+#define MsiIsEnabled(p) false
+#define MsixIsEnabled(p) false
+#define MsiNotify(...) assert(false)
+#define MsixNotify(...) assert(false)
+#define LogFlowFunc(...)
+#define Log3Func(...)
+#define devpciR3GetByte(p,o) 1
+#define ASMAtomicIncU32(p) (++*(p))
+#define ASMAtomicDecU32(p) (--*(p))
+#define PDM_IRQ_LEVEL_FLIP_FLOP 3
+#include "pci.inc"
+
+static Root root;
+static PciDevice gpu{0}, net{8 << 3};
+static void setPin(PciDevice &dev, int level)
+{
+    std::lock_guard<std::mutex> guard(pdmLock);
+    Help helper;
+    BusContext bus{&helper};
+    pciGenEcamSetIrqInternal(nullptr, &root, &bus, dev.uDevFn, &dev, 0, level, 0);
+    assert(root.u.GenericEcam.auPciIrqLevels[0] ==
+           unsigned(gpu.Int.s.uIrqPinState + net.Int.s.uIrqPinState));
+    assert(sharedLine == !!(gpu.Int.s.uIrqPinState || net.Int.s.uIrqPinState));
+}
+static bool mmioLine;
+static std::atomic<int> delayLevel{-1};
+static uint16_t availFlags;
+#define virtioReadAvailRingFlags(d,c,q) availFlags
+static void drivePin(int level)
+{
+    int expected = level;
+    if (delayLevel.compare_exchange_strong(expected, -1)) {
+        blocked = true;
+        while (!resumePin) std::this_thread::yield();
+    }
+    setPin(net, level);
+    if (level) ++syncs;
+}
+#define PDMDevHlpPCISetIrq(d,v,l) drivePin(l)
+#define PDMDevHlpISASetIrq(d,v,l) (mmioLine = (l) != 0)
+#define PDMINS_2_DATA(d,t) static_cast<t>(d)
 #define virtioCoreVirtqAvailBufCount(d,c,i) virtioCoreVirtqAvailCnt(d,c,&(c)->aVirtqueues[i])
 static int virtioCoreR3VirtqAvailBufGet(void *, Core *, uint16_t, uint16_t head, PVIRTQBUF b)
 {
@@ -158,6 +262,73 @@ static int virtioCoreR3VirtqUsedBufPut(void *, Core *, uint16_t, size_t cb, cons
 
 #include "io.inc"
 
+static void testInterrupts()
+{
+    Core c;
+    Config cfg;
+    uint8_t data = 0;
+    auto notify = [&]{ virtioCoreNotifyGuestDriver(&c, &c, 0); };
+    setPin(gpu, 1);
+    assert(!readIsr(&c) && sharedLine);
+    for (int delayed : {0,1}) {
+        blocked = resumePin = false;
+        if (!delayed) notify();
+        delayLevel = delayed;
+        std::thread worker([&] {
+            if (delayed) notify();
+            else assert(readIsr(&c) == 1);
+        });
+        while (!blocked) std::this_thread::yield();
+        if (delayed) assert(readIsr(&c) == 1);
+        else notify();
+        resumePin = true;
+        worker.join();
+        assert(sharedLine);
+        setPin(gpu, 0);
+        assert(sharedLine == !delayed && c.uISR == !delayed);
+        assert(readIsr(&c) == !delayed && !sharedLine);
+        setPin(gpu, 1);
+    }
+    notify();
+    assert(!virtioDeviceCfgRead(&c,&c,&cfg,0,&data,1) && data == 1);
+    setPin(gpu, 0);
+    assert(sharedLine && c.uISR == 1);
+    assert(!virtioNudgeGuest(&c,&c,2,0));
+    assert(readIsr(&c) == 3 && !sharedLine);
+    // Concurrent display completions, RX notifications and guest ISR reads.
+    // Each of the three threads has only one writer for its own test state.
+    std::atomic<bool> start{false};
+    std::thread display([&] {
+        while (!start) std::this_thread::yield();
+        for (int i=0; i<10000; ++i) { setPin(gpu,1); setPin(gpu,0); }
+    });
+    std::thread producer([&] {
+        while (!start) std::this_thread::yield();
+        for (int i=0; i<10000; ++i) notify();
+    });
+    start = true;
+    for (int i=0; i<10000; ++i) assert(readIsr(&c) <= 1);
+    display.join();
+    producer.join();
+    assert(sharedLine == !!c.uISR);
+    readIsr(&c);
+    assert(!sharedLine);
+
+    availFlags = VIRTQ_AVAIL_F_NO_INTERRUPT;
+    notify();
+    assert(!sharedLine && !c.uISR);
+    availFlags = 0;
+    c.uIrqMmio = 3;
+    std::thread rx(notify);
+    std::thread config([&]{ virtioNudgeGuest(&c, &c, 2, 0); });
+    rx.join();
+    config.join();
+    assert(c.uISR == 3 && mmioLine);
+    assert(virtioUpdateIsr(&c,&c,0,2) == 3 && mmioLine && c.uISR == 1);
+    assert(virtioUpdateIsr(&c,&c,0,1) == 1 && !mmioLine && !c.uISR);
+    puts("PASS: 10000 concurrent VGA/NIC/ISR operations per thread on INTID 35, config, masking and MMIO");
+}
+
 static void testPacket()
 {
     Net n;
@@ -165,7 +336,7 @@ static void testPacket()
     Header hdr{};
     uint8_t payload[] = {1,2,3,4,5,6,7,8};
     auto deliver = [&] {
-        return virtioNetR3CopyRxPktToGuest(nullptr, &n, nullptr, payload, sizeof(payload), &hdr, 12, &q);
+        return virtioNetR3CopyRxPktToGuest(&n.Virtio, &n, nullptr, payload, sizeof(payload), &hdr, 12, &q);
     };
     q.uAvailIdxShadow = q.uUsedIdxShadow = UINT16_MAX;
     q.actual = 0;
@@ -193,6 +364,7 @@ static void testPacket()
     assert(used[0].uHead == 7 && used[0].cbWritten == 14 && used[1].cbWritten == 3 && used[2].cbWritten == 3);
     assert(buffers[7][10] == 3 && !memcmp(&buffers[7][12], payload, 2));
     assert(!memcmp(buffers[0].data(), payload + 2, 3) && !memcmp(buffers[1].data(), payload + 5, 3));
+    assert(sharedLine && readIsr(&n.Virtio) == 1 && !sharedLine);
     n.merged = false;
     q.actual = 3;
     buffers[2].resize(19);
@@ -200,6 +372,7 @@ static void testPacket()
     buffers[2].resize(20);
     assert(!deliver() && used.size() == 4 && syncs == 2 && buffers[2][10] == 1);
     assert(!memcmp(&buffers[2][12], payload, 8));
+    assert(sharedLine && readIsr(&n.Virtio) == 1 && !sharedLine);
     puts("PASS: split RX shortage, write failure, 16-bit wrap, retry, exact fit and single publication");
 }
 }
@@ -207,6 +380,7 @@ static void testPacket()
 void testNatIo()
 {
     testPacket();
+    testInterrupts();
     Callbacks cb;
     Slirp s{&cb, nullptr, 0, 100, true};
     auto wait = [&](uint32_t t, uint32_t ms = 1000) {

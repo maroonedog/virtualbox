@@ -607,8 +607,8 @@ typedef struct NEMCPU
     bool                        fVTimerActivated;
     /** Flag whether to update the vTimer offset. */
     bool                        fVTimerOffUpdate;
-    /** One early handoff to EM is allowed between actual guest runs. */
-    bool                        fYieldedToTimer;
+    /** Consecutive timer handoffs without entering the guest. */
+    uint8_t                     cTimerHandoffs;
 
 # elif defined(VBOX_VMM_TARGET_X86)
     /** The vCPU handle associated with the EMT executing this vCPU. */

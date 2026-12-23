@@ -2844,13 +2844,21 @@ static bool nemDarwinTimerBeforeEntry(PVM pVM, PVMCPU pVCpu)
 {
     if (!VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER))
         TMTimerPollVoid(pVM, pVCpu);
-    /* Do not starve the guest if timer work is continuously reposted. */
-    bool const fYield =    VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER)
-                        && !pVCpu->nem.s.fYieldedToTimer
-                        && !VM_FF_IS_SET(pVM, VM_FF_PGM_NO_MEMORY);
-    if (fYield != pVCpu->nem.s.fYieldedToTimer)
-        pVCpu->nem.s.fYieldedToTimer = fYield;
-    return fYield;
+    /* TM clears fTimerHandoffPending when it consumes the flag. Do not
+     * mistake a new expiry for a sticky flag, even without a guest entry
+     * in between. Bound consecutive handoffs under continuous reposting. */
+    if (   VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER)
+        && !VM_FF_IS_SET(pVM, VM_FF_PGM_NO_MEMORY)
+        && !pVCpu->fTimerHandoffPending
+        && pVCpu->nem.s.cTimerHandoffs < 8)
+    {
+        pVCpu->fTimerHandoffPending = true;
+        ++pVCpu->nem.s.cTimerHandoffs;
+        return true;
+    }
+    pVCpu->fTimerHandoffPending = false;
+    pVCpu->nem.s.cTimerHandoffs = 0;
+    return false;
 }
 
 /* A poke racing an exception can arrive outside hv_vcpu_run. Recheck in
@@ -2858,6 +2866,10 @@ static bool nemDarwinTimerBeforeEntry(PVM pVM, PVMCPU pVCpu)
  * IRQ/FIQ are injected by PreRunGuest on each iteration. */
 static bool nemDarwinRecheckActions(PVM pVM, PVMCPU pVCpu, unsigned iLoop)
 {
+    /* If we allowed progress with a sticky flag, hand it back after
+     * the first exit rather than waiting for another 256 exits. */
+    if (iLoop == 1 && VMCPU_FF_IS_SET(pVCpu, VMCPU_FF_TIMER))
+        return nemDarwinTimerBeforeEntry(pVM, pVCpu);
     return    iLoop && !(iLoop & 255)
            && (   VMCPU_FF_IS_ANY_SET(pVCpu, VMCPU_FF_REQUEST | VMCPU_FF_DBGF | VMCPU_FF_VTIMER_ACTIVATED)
                || VM_FF_IS_ANY_SET(pVM, VM_FF_REQUEST | VM_FF_EMT_RENDEZVOUS | VM_FF_CHECK_VM_STATE)

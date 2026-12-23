@@ -1283,6 +1283,9 @@ VMM_INT_DECL(void) TMR3Reset(PVM pVM)
 
     PVMCPU pVCpuDst = pVM->apCpusR3[pVM->tm.s.idTimerCpu];
     VMCPU_FF_CLEAR(pVCpuDst, VMCPU_FF_TIMER); /** @todo FIXME: this isn't right. */
+#if defined(RT_OS_DARWIN) && defined(VBOX_VMM_TARGET_ARMV8)
+    pVCpuDst->fTimerHandoffPending = false;
+#endif
 
     /*
      * Switch TM TSC mode back to the original mode after a reset for
@@ -2877,6 +2880,16 @@ VMMR3_INT_DECL(void) TMR3VirtualSyncFF(PVM pVM, PVMCPU pVCpu)
 }
 
 
+/** Only the timer EMT calls this while processing queues. */
+static void tmR3ConsumeTimerFlag(PVMCPU pVCpuDst)
+{
+    VMCPU_FF_CLEAR(pVCpuDst, VMCPU_FF_TIMER);
+#if defined(RT_OS_DARWIN) && defined(VBOX_VMM_TARGET_ARMV8)
+    /* A new expiry can arrive before NEM next observes the cleared flag. */
+    pVCpuDst->fTimerHandoffPending = false;
+#endif
+}
+
 /**
  * Service the special virtual sync timer queue.
  *
@@ -2892,7 +2905,7 @@ static void tmR3TimerQueueDoVirtualSync(PVM pVM, PVMCPU pVCpuDst)
         PDMCritSectEnter(pVM, &pQueue->TimerLock, VERR_IGNORED);
         PDMCritSectEnter(pVM, &pVM->tm.s.VirtualSyncLock, VERR_IGNORED);
         ASMAtomicWriteBool(&pVM->tm.s.fRunningVirtualSyncQueue, true);
-        VMCPU_FF_CLEAR(pVCpuDst, VMCPU_FF_TIMER);   /* Clear the FF once we started working for real. */
+        tmR3ConsumeTimerFlag(pVCpuDst);
 
         Assert(pQueue->idxSchedule == UINT32_MAX);
         tmR3TimerQueueRunVirtualSync(pVM);

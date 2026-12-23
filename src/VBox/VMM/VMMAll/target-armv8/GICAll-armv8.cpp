@@ -809,8 +809,13 @@ static uint16_t gicDistGetHighestPriorityPendingIntr(PCGICDEV pGicDev, PCVMCPUCC
             uint16_t const cIntrsPerElement = sizeof(bmIntr) * 8;
             uint16_t const idxPending       = i * cIntrsPerElement + idxIntrInElement;
             Assert(idxPending < RT_ELEMENTS(pGicDev->abIntrPriority));
+            /* IRM=1 ignores Aff3..0. Let each enabled CPU consider the SPI
+             * subject to its own priority mask. The first IAR claims the
+             * shared Active bit under the GIC lock. gicDistUpdateSpiState
+             * then withdraws it from all other CPUs before the next IAR. */
             if (   pGicDev->abIntrPriority[idxPending] < bPriority
-                && pGicDev->au32IntrRouting[idxPending] == pVCpu->idCpu)
+                && (   pGicDev->au32IntrRouting[idxPending] == pVCpu->idCpu
+                    || gicBitmapGetBit(&pGicDev->IntrRoutingMode.au32[0], idxPending)))
             {
                 idxIntr   = idxPending;
                 bPriority = pGicDev->abIntrPriority[idxPending];
