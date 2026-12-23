@@ -1095,6 +1095,20 @@ void slirp_unregister_poll_socket(struct socket *so)
     }
 }
 
+#ifdef VBOX
+/* Called on the NAT thread. Keep normal EOFs from exhausting the error
+ * budget. Do not record addresses, packet data or host descriptors. */
+void slirp_tcp_event(struct socket *so, const char *reason, int error, bool orderly)
+{
+    unsigned *count = orderly ? &so->slirp->tcp_eof_logs : &so->slirp->tcp_error_logs;
+    if (*count < (orderly ? 16U : 64U)) {
+        ++*count;
+        LogRel(("NAT: TCP %s ports=%u->%u error=%d\n", reason,
+                (unsigned)ntohs(so->so_lport), (unsigned)ntohs(so->so_fport), error));
+    }
+}
+#endif
+
 /* Only leave the connecting state on a definitive result. A transient
  * error must keep POLLOUT armed for the next pass. */
 static bool slirp_connect_complete(struct socket *so)
@@ -1113,6 +1127,7 @@ static bool slirp_connect_complete(struct socket *so)
      * though it were a transient failure of the query itself. */
     so->so_state &= ~SS_ISFCONNECTING;
     if (err) {
+        slirp_tcp_event(so, "connect-completion", err, false);
         so->so_state &= SS_PERSISTENT_MASK;
         so->so_state |= SS_NOFDREF;
     }

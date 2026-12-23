@@ -888,6 +888,24 @@ DECL_FORCE_INLINE(uint64_t) tmTimerPollReturnHit(PVM pVM, PVMCPU pVCpu, PVMCPU p
 }
 
 
+/** The periodic timer callback skips the poke once the flag is set.
+ * If another EMT discovers the expiry first, it owns that wakeup. */
+DECLINLINE(void) tmTimerPollSetPending(PVMCPUCC pVCpu, PVMCPUCC pVCpuDst)
+{
+#if defined(IN_RING3) && defined(RT_OS_DARWIN) && defined(VBOX_VMM_TARGET_ARMV8)
+    if (pVCpu != pVCpuDst)
+    {
+        if (!ASMAtomicBitTestAndSet(&pVCpuDst->fLocalForcedActions, VMCPU_FF_TIMER_BIT))
+            VMR3NotifyCpuFFU(pVCpuDst->pUVCpu, VMNOTIFYFF_FLAGS_DONE_REM | VMNOTIFYFF_FLAGS_POKE);
+        return;
+    }
+#else
+    RT_NOREF(pVCpu);
+#endif
+    VMCPU_FF_SET(pVCpuDst, VMCPU_FF_TIMER);
+}
+
+
 /**
  * Common worker for TMTimerPollGIP and TMTimerPoll.
  *
@@ -941,7 +959,7 @@ DECL_FORCE_INLINE(uint64_t) tmTimerPollInternal(PVMCC pVM, PVMCPUCC pVCpu, uint6
         if (!VMCPU_FF_IS_SET(pVCpuDst, VMCPU_FF_TIMER))
         {
             Log5(("TMAll(%u): FF: %d -> 1\n", __LINE__, VMCPU_FF_IS_SET(pVCpuDst, VMCPU_FF_TIMER)));
-            VMCPU_FF_SET(pVCpuDst, VMCPU_FF_TIMER);
+            tmTimerPollSetPending(pVCpu, pVCpuDst);
         }
         LogFlow(("TMTimerPoll: expire1=%'RU64 <= now=%'RU64\n", u64Expire1, u64Now));
         return tmTimerPollReturnHit(pVM, pVCpu, pVCpuDst, u64Now, pu64Delta, &pVM->tm.s.StatPollVirtual);
@@ -984,7 +1002,7 @@ DECL_FORCE_INLINE(uint64_t) tmTimerPollInternal(PVMCC pVM, PVMCPUCC pVCpu, uint6
                     &&  !VMCPU_FF_IS_SET(pVCpuDst, VMCPU_FF_TIMER))
                 {
                     Log5(("TMAll(%u): FF: %d -> 1\n", __LINE__, VMCPU_FF_IS_SET(pVCpuDst, VMCPU_FF_TIMER)));
-                    VMCPU_FF_SET(pVCpuDst, VMCPU_FF_TIMER);
+                    tmTimerPollSetPending(pVCpu, pVCpuDst);
                 }
 
                 STAM_COUNTER_INC(&pVM->tm.s.StatPollSimple);
@@ -1080,7 +1098,7 @@ DECL_FORCE_INLINE(uint64_t) tmTimerPollInternal(PVMCC pVM, PVMCPUCC pVCpu, uint6
             &&  !VMCPU_FF_IS_SET(pVCpuDst, VMCPU_FF_TIMER))
         {
             Log5(("TMAll(%u): FF: %d -> 1\n", __LINE__, VMCPU_FF_IS_SET(pVCpuDst, VMCPU_FF_TIMER)));
-            VMCPU_FF_SET(pVCpuDst, VMCPU_FF_TIMER);
+            tmTimerPollSetPending(pVCpu, pVCpuDst);
         }
         STAM_COUNTER_INC(&pVM->tm.s.StatPollVirtualSync);
         LogFlow(("TMTimerPoll: expire2=%'RU64 <= now=%'RU64\n", u64Expire2, u64Now));

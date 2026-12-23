@@ -265,6 +265,8 @@ typedef struct VBOXGUESTDEVEXT
     PRTTIMER                    pHeartbeatTimer;
     /** Heartbeat timer interval in nanoseconds. */
     uint64_t                    cNsHeartbeatInterval;
+    /** Last timer callback, for separating late dispatch from slow submission. */
+    uint64_t                    nsLastHeartbeatCallback;
     /** Preallocated VMMDevReq_GuestHeartbeat request. */
     VMMDevRequestHeader         *pReqGuestHeartbeat;
 } VBOXGUESTDEVEXT;

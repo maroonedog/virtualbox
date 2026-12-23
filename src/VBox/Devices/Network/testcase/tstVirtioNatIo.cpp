@@ -21,12 +21,25 @@ struct Slirp
     void *opaque;
     uint32_t time_fasttimo, last_slowtimo;
     bool do_slowtimo;
+    unsigned tcp_error_logs=0, tcp_eof_logs=0;
     int if_mtu = 1500, if_mru = 1500, if_mtu_v6 = 1500, if_mru_v6 = 1500;
 };
-struct socket { int s, so_state; Slirp *slirp; int so_ffamily; };
+struct SocketBuffer { unsigned sb_cc=0; };
+struct socket { int s, so_state; Slirp *slirp; int so_ffamily; SocketBuffer so_snd,so_rcv; uint16_t so_lport=0,so_fport=0; };
 struct tcpcb { struct socket *t_socket; int t_maxseg, snd_cwnd; };
 struct iovec { size_t iov_len; };
 struct tcphdr { char data[20]; };
+struct tcpiphdr { unsigned ti_flags; };
+enum { TCPOPT_EOL=0, TCPOPT_NOP=1, TCPOPT_MAXSEG=2, TCPOLEN_MAXSEG=4, TH_SYN=2 };
+#define NTOHS(x) do { uint8_t b[2]; std::memcpy(b,&(x),2); (x)=uint16_t((b[0]<<8)|b[1]); } while(0)
+static const char *lastReason;
+static int lastError;
+static void recordEvent(const char *, const char *reason, unsigned, unsigned, int error){
+    lastReason=reason;
+    lastError=error;
+}
+#define ntohs(x) (x)
+#define LogRel(x) recordEvent x
 struct ip { char data[20]; };
 struct ip6 { char data[40]; };
 #define VBOX
@@ -38,7 +51,7 @@ struct ip6 { char data[40]; };
 #define g_assert_not_reached() abort()
 #define MAX(x,y) ((x) > (y) ? (x) : (y))
 #define TCP_MAXSEG_MAX 32768
-#define sbreserve(...) ((void)0)
+#define sbreserve(q,n) ((q)->sb_cc=0)
 #define SS_ISFCONNECTING 1
 #define SS_NOFDREF 2
 #define SS_PERSISTENT_MASK 4
@@ -219,6 +232,17 @@ void testNatIo()
     assert(tcp_mss(&tp, 1460) == 1260 && tcp_mss(&tp, 1200) == 1200);
     so.so_ffamily = AF_INET6;
     assert(tcp_mss(&tp, 1460) == 1440);
+    tcpiphdr syn{TH_SYN};
+    uint8_t options[]={1,2,4,0x02,0x18,0}; // NOP, MSS=536, EOL
+    for(int n=1;n<=4;++n){
+        tcp_dooptions(&tp,options,n,&syn);
+        assert(tp.t_maxseg==1440); // incomplete header or truncated value
+    }
+    uint8_t malformed[]={3,1,2,4,0x02,0x18};
+    tcp_dooptions(&tp,malformed,sizeof(malformed),&syn);
+    assert(tp.t_maxseg==1440);
+    tcp_dooptions(&tp,options,sizeof(options),&syn);
+    assert(tp.t_maxseg==536);
     iovec spans[2] = {{90 * 1460}, {0}};
     assert(slirp_limit_tcp_read(spans, 1, 90 * 1460, 1460) == 1 && spans[0].iov_len == 22 * 1460);
     spans[0].iov_len = 32768;
@@ -237,12 +261,22 @@ void testNatIo()
         assert(!slirp_connect_complete(&so) && so.so_state == SS_ISFCONNECTING);
     }
     queryError = 0;
-    assert(slirp_connect_complete(&so) && !so.so_state);
+    assert(slirp_connect_complete(&so) && !so.so_state && !s.tcp_error_logs);
+    assert(tcp_mss(&tp,0)==1440 && tp.t_maxseg==536); // local SYN-ACK must preserve peer cap
     for (int error : {ECONNREFUSED, ENOTCONN})
     {
         so.so_state = SS_ISFCONNECTING;
         socketError = error;
         assert(slirp_connect_complete(&so) && so.so_state == SS_NOFDREF && !socketError);
+        assert(lastError==error && !std::strcmp(lastReason,"connect-completion"));
     }
+    so.so_snd.sb_cc=99; so.so_rcv.sb_cc=53; tp.snd_cwnd=4096;
+    assert(tcp_mss(&tp,0)==1440 && tp.t_maxseg==536);
+    assert(so.so_snd.sb_cc==99 && so.so_rcv.sb_cc==53 && tp.snd_cwnd==4096);
+    assert(s.tcp_error_logs==2);
+    for(unsigned i=0;i<100;++i) slirp_tcp_event(&so,"host-eof",0,true);
+    assert(s.tcp_eof_logs==16 && s.tcp_error_logs==2);
+    for(unsigned i=0;i<100;++i) slirp_tcp_event(&so,"host-read",ECONNRESET,false);
+    assert(s.tcp_error_logs==64);
     puts("PASS: TCP timer deadlines, rollover, connect retry, completion and refusal");
 }

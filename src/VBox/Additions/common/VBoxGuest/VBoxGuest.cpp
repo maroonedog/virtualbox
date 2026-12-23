@@ -817,9 +817,22 @@ static DECLCALLBACK(void) vgdrvHeartbeatTimerHandler(PRTTIMER hTimer, void *pvUs
     int rc;
     AssertReturnVoid(pDevExt);
 
+    uint64_t const nsStart = RTTimeNanoTS();
+    uint64_t const nsPrev = pDevExt->nsLastHeartbeatCallback;
+    pDevExt->nsLastHeartbeatCallback = nsStart;
+
     rc = vgdrvHeartbeatSend(pDevExt);
+    /* Only retry a transient failure once. Never sleep in a timer callback. */
+    if (rc == VERR_TRY_AGAIN || rc == VERR_INTERRUPTED)
+        rc = vgdrvHeartbeatSend(pDevExt);
+
+    uint64_t const cNsSend = RTTimeNanoTS() - nsStart;
+    uint64_t const cNsGap = nsPrev && nsStart >= nsPrev ? nsStart - nsPrev : 0;
     if (RT_FAILURE(rc))
-        Log(("HB Timer: vgdrvHeartbeatSend failed: rc=%Rrc\n", rc));
+        LogRelMax(16, ("HB Timer: tick %RU64 submission failed: %Rrc\n", iTick, rc));
+    if (   cNsSend >= RT_NS_100MS
+        || (cNsGap > pDevExt->cNsHeartbeatInterval && cNsGap - pDevExt->cNsHeartbeatInterval >= RT_NS_100MS))
+        LogRelMax(32, ("HB Timer: tick %RU64 callback gap %RU64 ns, submission %RU64 ns\n", iTick, cNsGap, cNsSend));
 
     NOREF(hTimer); NOREF(iTick);
 }
@@ -844,7 +857,8 @@ static int vgdrvHeartbeatHostConfigure(PVBOXGUESTDEVEXT pDevExt, bool fEnabled)
         pReq->cNsInterval = 0;
         rc = VbglR0GRPerform(&pReq->header);
         Log(("vgdrvHeartbeatHostConfigure: VbglR0GRPerform vgdrvHeartbeatHostConfigure completed with rc=%Rrc\n", rc));
-        pDevExt->cNsHeartbeatInterval = pReq->cNsInterval;
+        if (RT_SUCCESS(rc))
+            pDevExt->cNsHeartbeatInterval = pReq->cNsInterval;
         VbglR0GRFree(&pReq->header);
     }
     return rc;
@@ -885,11 +899,14 @@ static int vgdrvHeartbeatInit(PVBOXGUESTDEVEXT pDevExt)
                                      (PFNRTTIMER)vgdrvHeartbeatTimerHandler, pDevExt);
                 if (RT_SUCCESS(rc))
                 {
+                    pDevExt->nsLastHeartbeatCallback = 0;
                     rc = RTTimerStart(pDevExt->pHeartbeatTimer, 0);
                     if (RT_SUCCESS(rc))
                         return VINF_SUCCESS;
 
                     LogRel(("vgdrvHeartbeatInit: Heartbeat timer failed to start, rc=%Rrc\n", rc));
+                    RTTimerDestroy(pDevExt->pHeartbeatTimer);
+                    pDevExt->pHeartbeatTimer = NULL;
                 }
                 else
                     LogRel(("vgdrvHeartbeatInit: Failed to create heartbeat timer: %Rrc\n", rc));
@@ -1027,6 +1044,7 @@ int VGDrvCommonInitDevExtFundament(PVBOXGUESTDEVEXT pDevExt)
     pDevExt->pfnMouseNotifyCallback = NULL;
     pDevExt->pvMouseNotifyCallbackArg = NULL;
     pDevExt->pReqGuestHeartbeat = NULL;
+    pDevExt->pHeartbeatTimer = NULL;
 
     pDevExt->fFixedEvents = 0;
     vgdrvBitUsageTrackerClear(&pDevExt->EventFilterTracker);
@@ -1258,6 +1276,7 @@ void VGDrvCommonDeleteDevExtResources(PVBOXGUESTDEVEXT pDevExt)
     if (pDevExt->pHeartbeatTimer)
     {
         RTTimerDestroy(pDevExt->pHeartbeatTimer);
+        pDevExt->pHeartbeatTimer = NULL;
         vgdrvHeartbeatHostConfigure(pDevExt, false);
     }
 

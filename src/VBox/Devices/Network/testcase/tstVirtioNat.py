@@ -61,12 +61,25 @@ core = (here.parents[1] / "VirtIO/VirtioCore.cpp").read_text(encoding="utf-8")
 slirp = (here.parents[3] / "libs/libslirp-4.9.5/src/slirp.c").read_text(encoding="utf-8")
 tcp = (here.parents[3] / "libs/libslirp-4.9.5/src/tcp_input.c").read_text(encoding="utf-8")
 sock = (here.parents[3] / "libs/libslirp-4.9.5/src/socket.c").read_text(encoding="utf-8")
+listen = tcp[tcp.index("case TCPS_LISTEN:"):tcp.index("cont_conn:")]
+assert listen.count("tcp_dooptions(") == 1 and listen.index("tcp_dooptions(") < listen.index("tcp_fconnect(")
+active = tcp[tcp.index("case TCPS_SYN_SENT:"):tcp.index("trimthenstep6:")]
+assert active.count("tcp_dooptions(") == 1 and active.index("TH_RST") < active.index("tcp_dooptions(")
+assert tcp.count("tcp_dooptions(tp,") == 2
+refused = listen[listen.index("if (connect_error == ECONNREFUSED)"):listen.index("tcp_close(tp);")]
+assert "tcp_respond(" in refused and "m_free(" not in refused.split("} else {", 1)[0]
+assert refused.count("m_free(m)") == 1 and refused.split("m_free(m);", 1)[1].strip() == "}"
+ra = (here.parents[3] / "libs/libslirp-4.9.5/src/ip6_icmp.c").read_text(encoding="utf-8")
+rdnss = ra[ra.index("if (cNameservers == 0"):ra.index("if (cNameservers > 0)")]
+assert "if (!cNameserversMaxByPkt)" in rdnss and "else" not in rdnss and "MIN(cNameserversMaxByOpt, cNameserversMaxByPkt)" in rdnss
 io = [line for line in slirp.splitlines() if line.startswith(("#define TIMEOUT_FAST ", "#define TIMEOUT_SLOW "))]
 io.extend([
     function(slirp, "uint32_t slirp_timer_remaining("),
     function(slirp, "void slirp_update_timeout("),
+    function(slirp, "void slirp_tcp_event(", ""),
     function(slirp, "bool slirp_connect_complete("),
     function(tcp, "int tcp_mss(", ""),
+    function(tcp[tcp.index("dropwithreset:"):], "void tcp_dooptions("),
     function(sock, "int slirp_limit_tcp_read("),
     function(core, "DECLINLINE(uint16_t) virtioCoreVirtqAvailCnt(", ""),
     function(core, "DECLHIDDEN(int) virtioCoreR3VirtqPeekAt(", ""),

@@ -707,7 +707,7 @@ static uint16_t gicReDistGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t
     {
         PPDMDEVINS pDevIns = VMCPU_TO_DEVINS(pVCpu);
         PCGICDEV   pGicDev = PDMDEVINS_2_DATA(pDevIns, PCGICDEV);
-        if (pGicDev->fEnableLpis)
+        if (pGicDev->fEnableLpis && (fIntrGroupMask & GIC_INTR_GROUP_1NS))
         {
             uint16_t idxHighest = UINT16_MAX;
             for (uint16_t i = 0; i < RT_ELEMENTS(pGicCpu->LpiPending.au64); i++)
@@ -849,6 +849,13 @@ static uint16_t gicDistGetHighestPriorityPendingIntr(PCGICDEV pGicDev, PCVMCPUCC
 }
 
 
+/* ICC_IGRPEN writes change just one independent enable bit. */
+static uint32_t gicSetGroupEnable(uint32_t fOld, uint32_t fGroup, bool fEnabled)
+{
+    return (fOld & ~fGroup) | (fEnabled ? fGroup : 0);
+}
+
+
 /**
  * Updates the internal IRQ state of the redistributor and sets or clears the
  * appropriate force action flags.
@@ -863,49 +870,33 @@ static VBOXSTRICTRC gicReDistUpdateIrqState(PVMCPUCC pVCpu)
     PPDMDEVINS pDevIns = VMCPU_TO_DEVINS(pVCpu);
     PCGICDEV   pGicDev = PDMDEVINS_2_DATA(pDevIns, PCGICDEV);
 
-    /* Redistributor. */
     bool fIrq = false;
     bool fFiq = false;
+    if (pGicCpu->bIntrPriorityMask && pGicCpu->abRunningPriorities[pGicCpu->idxRunningPriority])
     {
-        uint32_t const fIntrGroupMask = pGicCpu->fIntrGroupMask;
-        if (   fIntrGroupMask
-            && pGicCpu->bIntrPriorityMask
-            && pGicCpu->abRunningPriorities[pGicCpu->idxRunningPriority])
+        /* Group 0 and group 1 use different binary points. A masked or
+         * non-preempting FIQ must not hide a deliverable timer IRQ. */
+        uint32_t fGroups = pGicCpu->fIntrGroupMask & pGicDev->fIntrGroupMask;
+        while (fGroups)
         {
-            GICINTR Intr;
-            gicReDistGetHighestPriorityPendingIntr(pVCpu, fIntrGroupMask, &Intr);
-            if (Intr.uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT)
-            {
-                bool const fGroup0 = RT_BOOL(fIntrGroupMask & GIC_INTR_GROUP_0);
-                bool const fSufficientPriority = gicReDistIsSufficientPriority(pGicCpu, Intr.bPriority, fGroup0);
-                if (fSufficientPriority)
-                {
-                    fFiq |= RT_BOOL(fIntrGroupMask & Intr.fIntrGroupMask & GIC_INTR_GROUP_0);
-                    fIrq |= RT_BOOL(fIntrGroupMask & Intr.fIntrGroupMask & (GIC_INTR_GROUP_1S | GIC_INTR_GROUP_1NS));
-                }
-            }
-        }
-    }
+            bool const fGroup0 = RT_BOOL(fGroups & GIC_INTR_GROUP_0);
+            uint32_t const fGroup = fGroup0 ? GIC_INTR_GROUP_0 : fGroups;
+            fGroups &= ~fGroup;
 
-    /* Distributor. */
-    {
-        uint32_t const fIntrGroupMask = pGicDev->fIntrGroupMask;
-        /* No priority can be strictly below a zero priority mask. Still
-         * update the force flags below to withdraw previously raised IRQs. */
-        if (fIntrGroupMask && pGicCpu->bIntrPriorityMask)
-        {
             GICINTR Intr;
-            gicDistGetHighestPriorityPendingIntr(pGicDev, pVCpu, fIntrGroupMask, &Intr);
-            if (Intr.uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT)
+            gicReDistGetHighestPriorityPendingIntr(pVCpu, fGroup, &Intr);
+            bool fPending =    Intr.uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT
+                            && gicReDistIsSufficientPriority(pGicCpu, Intr.bPriority, fGroup0);
+            if (!fPending)
             {
-                bool const fGroup0 = RT_BOOL(fIntrGroupMask & GIC_INTR_GROUP_0);
-                bool const fSufficientPriority = gicReDistIsSufficientPriority(pGicCpu, Intr.bPriority, fGroup0);
-                if (fSufficientPriority)
-                {
-                    fFiq |= RT_BOOL(fIntrGroupMask & Intr.fIntrGroupMask & GIC_INTR_GROUP_0);
-                    fIrq |= RT_BOOL(fIntrGroupMask & Intr.fIntrGroupMask & (GIC_INTR_GROUP_1S | GIC_INTR_GROUP_1NS));
-                }
+                gicDistGetHighestPriorityPendingIntr(pGicDev, pVCpu, fGroup, &Intr);
+                fPending =    Intr.uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT
+                           && gicReDistIsSufficientPriority(pGicCpu, Intr.bPriority, fGroup0);
             }
+            if (fGroup0)
+                fFiq = fPending;
+            else
+                fIrq = fPending;
         }
     }
 
@@ -1940,7 +1931,8 @@ static uint16_t gicGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t fIntr
     PGICDEV    pGicDev = PDMDEVINS_2_DATA(pDevIns, PGICDEV);
 
     uint16_t uIntId;
-    if (   pGicCpu->bIntrPriorityMask
+    if (   (pGicCpu->fIntrGroupMask & pGicDev->fIntrGroupMask & fIntrGroupMask)
+        && pGicCpu->bIntrPriorityMask
         && pGicCpu->abRunningPriorities[pGicCpu->idxRunningPriority])
     {
         GICINTR IntrRedist;
@@ -1949,7 +1941,6 @@ static uint16_t gicGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t fIntr
         GICINTR IntrDist;
         gicDistGetHighestPriorityPendingIntr(pGicDev, pVCpu, fIntrGroupMask, &IntrDist);
 
-        /* Get the interrupt ID of the highest priority pending interrupt if any. */
         PGICINTR pHighestIntr = IntrRedist.bPriority < IntrDist.bPriority ? &IntrRedist : &IntrDist;
         uIntId = pHighestIntr->uIntId;
 
@@ -1986,10 +1977,10 @@ static uint16_t gicGetHighestPriorityPendingIntr(PCVMCPUCC pVCpu, uint32_t fIntr
     }
 
     /* Ensure that if no interrupt is pending, the idle priority is returned. */
-    Assert(uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT || pIntr->bPriority == GIC_IDLE_PRIORITY);
+    Assert(uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT || !pIntr || pIntr->bPriority == GIC_IDLE_PRIORITY);
 
     /* Ensure that if no interrupt is pending, the index is invalid. */
-    Assert(uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT || pIntr->idxIntr == UINT16_MAX);
+    Assert(uIntId != GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT || !pIntr || pIntr->idxIntr == UINT16_MAX);
 
     LogFlowFunc(("uIntId=%u fIntrGroupMask=%#RX32\n", uIntId, fIntrGroupMask));
     return uIntId;
@@ -3251,6 +3242,7 @@ static DECLCALLBACK(VBOXSTRICTRC) gicWriteSysReg(PVMCPUCC pVCpu, uint32_t u32Reg
 
         case ARMV8_AARCH64_SYSREG_ICC_BPR0_EL1:
             pGicCpu->bBinaryPtGroup0 = (uint8_t)ARMV8_ICC_BPR0_EL1_AARCH64_BINARYPOINT_GET(u64Value);
+            rcStrict = gicReDistUpdateIrqState(pVCpu);
             break;
 
         case ARMV8_AARCH64_SYSREG_ICC_AP0R0_EL1:
@@ -3373,17 +3365,19 @@ static DECLCALLBACK(VBOXSTRICTRC) gicWriteSysReg(PVMCPUCC pVCpu, uint32_t u32Reg
             /* We don't support dual security states, hence the minimum value is 1. */
             if (!pGicCpu->bBinaryPtGroup1)
                 pGicCpu->bBinaryPtGroup1 = 1;
+            rcStrict = gicReDistUpdateIrqState(pVCpu);
             break;
 
         case ARMV8_AARCH64_SYSREG_ICC_CTLR_EL1:
             /* We don't support dual security states, so we use the "DS_RW" read/write mask. */
             GIC_SET_REG_U64_FULL(pGicCpu->uIccCtlr, u64Value, ARMV8_ICC_CTLR_EL1_DS_RW);
+            rcStrict = gicReDistUpdateIrqState(pVCpu);
             break;
 
         case ARMV8_AARCH64_SYSREG_ICC_IGRPEN0_EL1:
         {
-            uint32_t const fIntrGroupMask = (pGicCpu->fIntrGroupMask & ~GIC_INTR_GROUP_0)
-                                          | (u64Value & ARMV8_ICC_IGRPEN0_EL1_AARCH64_ENABLE) ? GIC_INTR_GROUP_0 : 0;
+            uint32_t const fIntrGroupMask = gicSetGroupEnable(pGicCpu->fIntrGroupMask, GIC_INTR_GROUP_0,
+                                                             RT_BOOL(u64Value & ARMV8_ICC_IGRPEN0_EL1_AARCH64_ENABLE));
             if (pGicCpu->fIntrGroupMask != fIntrGroupMask)
             {
                 pGicCpu->fIntrGroupMask = fIntrGroupMask;
@@ -3394,8 +3388,8 @@ static DECLCALLBACK(VBOXSTRICTRC) gicWriteSysReg(PVMCPUCC pVCpu, uint32_t u32Reg
 
         case ARMV8_AARCH64_SYSREG_ICC_IGRPEN1_EL1:
         {
-            uint32_t const fIntrGroupMask = (pGicCpu->fIntrGroupMask & ~GIC_INTR_GROUP_1NS)
-                                          | (u64Value & ARMV8_ICC_IGRPEN0_EL1_AARCH64_ENABLE) ? GIC_INTR_GROUP_1NS : 0;
+            uint32_t const fIntrGroupMask = gicSetGroupEnable(pGicCpu->fIntrGroupMask, GIC_INTR_GROUP_1NS,
+                                                             RT_BOOL(u64Value & ARMV8_ICC_IGRPEN1_EL1_AARCH64_ENABLE));
             if (pGicCpu->fIntrGroupMask != fIntrGroupMask)
             {
                 pGicCpu->fIntrGroupMask = fIntrGroupMask;

@@ -5,6 +5,7 @@ The sparse interrupt timing is a local CPU microbenchmark, not guest FPS.
 from pathlib import Path
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 
@@ -24,6 +25,16 @@ em = read("VMM/VMMAll/EMAll.cpp")
 em_header = (root.parent / "include/VBox/vmm/em.h").read_text(encoding="utf-8")
 em_flags = "\n".join(line for line in em_header.splitlines() if line.startswith(("#define EMEXIT_F_", "#define EMEXIT_MAKE_FT")))
 emt = read("VMM/VMMR3/VMR3Emt.cpp")
+tm = read("VMM/VMMAll/TMAll.cpp")
+assert function(tm, "DECL_FORCE_INLINE(uint64_t) tmTimerPollInternal(").count("tmTimerPollSetPending(pVCpu, pVCpuDst)") == 3
+dev = read("Devices/VMMDev/VMMDev.cpp")
+config_start = dev.index('    rc = pHlp->pfnCFGMQueryU64Def(pCfg, "HeartbeatInterval"')
+config_end = dev.index('pThis->cNsHeartbeatTimeout, pThis->cNsHeartbeatInterval);', config_start)
+hb_config = dev[config_start:dev.index("\n", config_end)]
+reset = function(dev,"static DECLCALLBACK(void) vmmdevReset(")
+hb_reset = reset[reset.index("    if (pThis->fHeartbeatActive)"):].split("\n    }",1)[0] + "\n    }"
+guest = read("Additions/common/VBoxGuest/VBoxGuest.cpp")
+assert "PDMDevHlpTimerSetCritSect(pDevIns, pThis->hFlatlinedTimer, &pThis->CritSect)" in dev
 nem = read("VMM/VMMR3/target-armv8/NEMR3Native-darwin-armv8.cpp")
 assert "EMHistoryAddExit(pVCpu, EMEXIT_F_HISTORY_ONLY" in nem
 gic = read("VMM/VMMAll/target-armv8/GICAll-armv8.cpp")
@@ -214,9 +225,150 @@ void check(){
 }
 }
 #undef AssertCompile
+namespace timerOwner {
+#define IN_RING3
+#define RT_OS_DARWIN
+#define VBOX_VMM_TARGET_ARMV8
+#define DECLINLINE(t) static inline t
+#define VMCPU_FF_SET(c,b) ((c)->fLocalForcedActions.fetch_or(b))
+enum { VMCPU_FF_TIMER_BIT=2, VMCPU_FF_TIMER=4, VMNOTIFYFF_FLAGS_DONE_REM=1, VMNOTIFYFF_FLAGS_POKE=2 };
+struct Cpu {
+    std::atomic<uint64_t> fLocalForcedActions{0};
+    std::atomic<unsigned> pokes{0};
+    Cpu *pUVCpu=this;
+};
+using PVMCPUCC=Cpu*;
+bool ASMAtomicBitTestAndSet(std::atomic<uint64_t> *word,unsigned bit){
+    uint64_t mask=UINT64_C(1)<<bit; return !!(word->fetch_or(mask)&mask);
+}
+void VMR3NotifyCpuFFU(Cpu *cpu,unsigned flags){
+    assert((flags&VMNOTIFYFF_FLAGS_POKE) && (cpu->fLocalForcedActions.load()&VMCPU_FF_TIMER));
+    ++cpu->pokes;
+}
+""" + function(tm,"DECLINLINE(void) tmTimerPollSetPending(") + r"""
+void check(){
+    Cpu cpus[4];
+    std::thread workers[3];
+    for(unsigned i=1;i<4;++i) workers[i-1]=std::thread([&,i]{
+        for(unsigned j=0;j<1000;++j) tmTimerPollSetPending(&cpus[i], &cpus[0]);
+        assert(!cpus[i].pokes && !cpus[i].fLocalForcedActions);
+    });
+    for(auto &worker:workers) worker.join();
+    assert(cpus[0].pokes==1);
+    cpus[0].fLocalForcedActions=0;
+    tmTimerPollSetPending(&cpus[2],&cpus[0]);
+    assert(cpus[0].pokes==2);
+    cpus[0].fLocalForcedActions=0;
+    tmTimerPollSetPending(&cpus[0],&cpus[0]);
+    assert(cpus[0].pokes==2 && cpus[0].fLocalForcedActions==VMCPU_FF_TIMER);
+}
+}
+#undef VMCPU_FF_SET
+#undef IN_RING3
+#undef RT_OS_DARWIN
+#undef VBOX_VMM_TARGET_ARMV8
+#undef DECLINLINE
+namespace heartbeat {
+#define DECLCALLBACK(t) t
+#define LogRelMax(n,x) ((void)0)
+#define LogRel(x) ((void)0)
+#define RT_SUCCESS(rc) ((rc)>=0)
+#define RT_FAILURE(rc) ((rc)<0)
+#define AssertMsgReturn(e,m,r) do{if(!(e))return r;}while(0)
+#define AssertReturnVoid(e) assert(e)
+#define NOREF(e) ((void)(e))
+enum { VINF_SUCCESS=0, VERR_INVALID_PARAMETER=-1, VERR_TRY_AGAIN=-2, VERR_INTERRUPTED=-3, RT_NS_100MS=100000000 };
+struct Dev {
+    bool fHeartbeatActive=false, fFlatlined=false;
+    int hFlatlinedTimer=1;
+    uint64_t cNsHeartbeatInterval=2000000000, cNsHeartbeatTimeout=4000000000ULL;
+    uint64_t nsLastHeartbeatTS=0,nsLastHeartbeatCallback=0;
+};
+using PVMMDEV=Dev*;
+using PVBOXGUESTDEVEXT=Dev*;
+using PPDMDEVINS=Dev*;
+using TMTIMERHANDLE=int;
+using PRTTIMER=int;
+struct VMMDevRequestHeader { unsigned size; };
+struct VMMDevReqHeartbeat { VMMDevRequestHeader header; bool fEnabled; uint64_t cNsInterval; };
+uint64_t now=1, due=0;
+int status=0, sends=0;
+uint64_t PDMDevHlpTimerGetNano(Dev*,int){return now;}
+int PDMDevHlpTimerSetNano(Dev*,int,uint64_t delay){if(!status)due=now+delay;return status;}
+int PDMDevHlpTimerStop(Dev*,int){if(!status)due=0;return status;}
+void ASMAtomicWriteU64(uint64_t *p,uint64_t x){*p=x;}
+void ASMAtomicWriteBool(bool *p,bool x){*p=x;}
+uint64_t RTTimeNanoTS(){return now;}
+int vgdrvHeartbeatSend(Dev*){return ++sends==1 ? status : 0;}
+struct Settings {
+    uint64_t interval,timeout;
+    int pfnCFGMQueryU64Def(void*,const char *key,uint64_t *out,uint64_t fallback){
+        *out=std::strcmp(key,"HeartbeatInterval")==0 ? interval : timeout ? timeout : fallback;
+        return 0;
+    }
+};
+#define PDMDEV_SET_ERROR(dev,rc,...) (rc)
+#define PDMDevHlpVMSetError(dev,rc,...) (rc)
+int configure(Dev *pThis,Settings settings){
+    auto *pHlp=&settings;
+    void *pCfg=nullptr;
+    int rc;
+    constexpr uint64_t RT_NS_10MS=10000000, VMMDEV_HEARTBEAT_DEFAULT_INTERVAL=2000000000;
+""" + hb_config + r"""
+    return 0;
+}
+#undef PDMDEV_SET_ERROR
+#undef PDMDevHlpVMSetError
+void reset(Dev *pThis){
+    Dev *pDevIns=pThis;
+""" + hb_reset + r"""
+}
+""" + function(dev,"static int vmmDevReqHandler_GuestHeartbeat(") + \
+      function(dev,"static DECLCALLBACK(void) vmmDevHeartbeatFlatlinedTimer(") + \
+      function(dev,"static int vmmDevReqHandler_HeartbeatConfigure(") + \
+      function(guest,"static DECLCALLBACK(void) vgdrvHeartbeatTimerHandler(") + r"""
+void check(){
+    Dev d;
+    assert(configure(&d,{49999999,0})<0);
+    assert(configure(&d,{50000000,99999999})<0);
+    assert(configure(&d,{50000000,100000000})==0);
+    assert(configure(&d,{2000000000,2010000000})<0);
+    assert(configure(&d,{2000000000,UINT64_MAX})<0);
+    assert(configure(&d,{UINT64_MAX,0})<0 && configure(&d,{UINT64_MAX/2,0})<0);
+    assert(!configure(&d,{2000000000,0}) && d.cNsHeartbeatTimeout==4000000000ULL);
+    VMMDevReqHeartbeat req{{sizeof(req)},true,0};
+    auto config=[&](){return vmmDevReqHandler_HeartbeatConfigure(&d,&d,&req.header);};
+    auto fire=[&](){vmmDevHeartbeatFlatlinedTimer(&d,1,&d);};
+    status=-1; assert(config()<0 && !d.fHeartbeatActive);
+    status=0; assert(config()==0 && d.fHeartbeatActive && due==4000000001ULL);
+    now+=2500000000ULL; assert(!vmmDevReqHandler_GuestHeartbeat(&d,&d));
+    now+=2100000000ULL; fire(); // old dispatch after a fresh beat
+    assert(!d.fFlatlined && due==6500000001ULL);
+    now=due-1; fire(); assert(!d.fFlatlined);
+    ++now; fire(); assert(d.fFlatlined);
+    now+=420000000; assert(!vmmDevReqHandler_GuestHeartbeat(&d,&d) && !d.fFlatlined);
+    now=7; fire(); assert(!d.fFlatlined); // no unsigned underflow
+    req.fEnabled=false; status=-1; assert(config()<0 && d.fHeartbeatActive);
+    status=0; assert(!config() && !d.fHeartbeatActive && !due);
+    now+=6000000000ULL; fire(); assert(!d.fFlatlined);
+    req.fEnabled=true; assert(!config() && due);
+    reset(&d); assert(!d.fHeartbeatActive && !due);
+    assert(!config() && due); // reset must not leave a false "already active" state
+    for(int error:{0,-1,-2,-3}){
+        sends=0; status=error; vgdrvHeartbeatTimerHandler(1,&d,1);
+        assert(sends==(error<=-2?2:1) && d.nsLastHeartbeatCallback==now);
+    }
+}
+}
+#undef LogRel
+#undef NOREF
+#undef AssertMsgReturn
+#undef AssertReturnVoid
+#undef RT_SUCCESS
 namespace halt {
 #define VBOX_VMM_TARGET_ARMV8
-#define DECLCALLBACK(t) t
+#define STAM_REL_COUNTER_INC(x) ((void)0)
+#define LogFlowFunc(x)
 #define VMCPU_FF_IS_SET(c,m) ((c)->flags & (m))
 #define VM_FF_IS_SET(c,m) ((c)->flags & (m))
 #define VMCPU_FF_IS_ANY_SET(c,m) VMCPU_FF_IS_SET(c,m)
@@ -229,12 +381,18 @@ namespace halt {
 enum { VINF_SUCCESS=0, VERR_TIMEOUT=-1, VERR_INTERRUPTED=-2,
        VMCPU_FF_TIMER=1, VM_FF_PGM_NO_MEMORY=2, VMCPU_FF_VTIMER_ACTIVATED=4,
        VM_FF_EXTERNAL_HALTED_MASK=8, RTSEMWAIT_FLAGS_RELATIVE=1, RTSEMWAIT_FLAGS_NANOSECS=2,
-       RTSEMWAIT_FLAGS_NORESUME=4 };
+       RTSEMWAIT_FLAGS_NORESUME=4, VMCPU_FF_REQUEST=32, VMCPU_FF_DBGF=64, VM_FF_REQUEST=128,
+    VM_FF_EMT_RENDEZVOUS=256, VM_FF_CHECK_VM_STATE=512, VMCPU_FF_INTERRUPT_IRQ=1024, VMCPU_FF_INTERRUPT_FIQ=2048,
+    ARMV8_CNTV_CTL_EL0_AARCH64_ENABLE=1, ARMV8_CNTV_CTL_EL0_AARCH64_IMASK=2, RT_NS_1SEC=1000000000, VINF_EM_HALT=4 };
+using VBOXSTRICTRC=int;
 struct Node {
     Node *pUVM=this,*pVM=this,*pVCpu=this;
     unsigned flags=0;
     uint64_t timer=UINT64_MAX;
-    struct { struct { bool fYieldedToTimer=false; } s; } nem;
+    uint64_t nsVTimerSample=0;
+    unsigned idCpu=0;
+    struct { struct { bool fYieldedToTimer=false; uint64_t u64VTimerOff=0,u64CntFrqHz=RT_NS_1SEC; } s; } nem;
+    struct { struct { struct { uint64_t u64=0; } Pc; unsigned CntvCtlEl0=1; uint64_t CntvCValEl0=0; } GstCtx; } cpum;
     struct { struct {
         bool fWait=false;
         unsigned EventSemWait=0;
@@ -253,6 +411,8 @@ uint64_t now,queueCost,pollCost,yieldCost,waited;
 unsigned loops,stopAt,polls;
 bool postTimer;
 uint64_t RTTimeNanoTS(){return now;}
+uint64_t mach_absolute_time(){return now;}
+uint64_t ASMMultU64ByU32DivByU32(uint64_t a,unsigned b,unsigned c){return a*b/c;}
 unsigned TMVirtualSyncGetCatchUpPct(Node*){return 0;}
 unsigned TMVirtualSyncGetLag(Node*){return 0;}
 uint64_t TMCpuGetVTimerActivationNano(Node *c){return c->timer;}
@@ -270,7 +430,8 @@ void VMMR3YieldStop(Node*){now+=yieldCost;}
 int RTSemEventWaitEx(unsigned,unsigned,uint64_t ns){waited+=ns;now+=ns;return VERR_TIMEOUT;}
 int vmR3FatalWaitError(Node*,const char*,int rc){return rc;}
 """ + function(emt,"static uint64_t vmR3HaltTimerLeft(") + function(emt,"static DECLCALLBACK(int) vmR3HaltMethod1Halt(") + \
-    function(nem,"static bool nemDarwinTimerBeforeEntry(") + r"""
+    function(nem,"static bool nemDarwinTimerBeforeEntry(") + function(nem,"static bool nemDarwinRecheckActions(") + \
+      function(nem,"static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(") + r"""
 void check(){
     Node cpu;
     assert(!nemDarwinTimerBeforeEntry(&cpu,&cpu) && polls==1);
@@ -281,6 +442,26 @@ void check(){
     cpu.flags=3;
     assert(!nemDarwinTimerBeforeEntry(&cpu,&cpu));
     assert(vmR3HaltTimerLeft(100,UINT64_MAX-10,9)==80);
+    Node c;
+    for(unsigned i=0;i<256;++i) assert(!nemDarwinRecheckActions(&c,&c,i));
+    assert(polls==2 && nemDarwinRecheckActions(&c,&c,256) && polls==3);
+    c.flags=VM_FF_EMT_RENDEZVOUS;
+    assert(nemDarwinRecheckActions(&c,&c,512) && polls==3);
+    c.flags=0; postTimer=false;
+    now=100;
+    c.cpum.GstCtx.CntvCValEl0=now+2000000000;
+    for(unsigned iss=1;iss<=3;iss++)
+        assert(!nemR3DarwinHandleExitExceptionTrappedWfx(&c,&c,iss,true) && c.timer==UINT64_MAX);
+    c.flags=VMCPU_FF_INTERRUPT_IRQ;
+    assert(!nemR3DarwinHandleExitExceptionTrappedWfx(&c,&c,0,false) && c.cpum.GstCtx.Pc.u64==14);
+    c.flags=0;
+    assert(nemR3DarwinHandleExitExceptionTrappedWfx(&c,&c,0,true)==VINF_EM_HALT && c.timer==2000000000);
+    now+=4420000000ULL; // descheduled between WFI exit and EMT halt
+    assert(!vmR3HaltMethod1Halt(&c,16,now) && !waited && !c.timer && (c.flags&VMCPU_FF_VTIMER_ACTIVATED));
+    c.flags=0; c.cpum.GstCtx.CntvCValEl0=now+800000;
+    assert(nemR3DarwinHandleExitExceptionTrappedWfx(&c,&c,0,true)==VINF_EM_HALT);
+    now+=500000;
+    assert(!vmR3HaltMethod1Halt(&c,16,now) && waited==300000 && !c.timer);
     auto run=[](uint64_t initial,unsigned stop,uint64_t budget,uint64_t avg=0){
         Node c;
         now=100;loops=0;waited=0;stopAt=stop;
@@ -307,6 +488,9 @@ void check(){
 }
 }
 #undef VBOX_VMM_TARGET_ARMV8
+#undef STAM_REL_COUNTER_INC
+#undef LogFlowFunc
+#undef LogRelMax
 #undef RT_MIN
 #undef RT_MAX
 #undef RT_FAILURE
@@ -396,7 +580,7 @@ void check() {
 namespace pmr {
 #define LogFlowFunc(x)
 #define VMCPU_TO_GICCPU(cpu) (cpu)
-#define VMCPU_TO_DEVINS(cpu) (cpu)
+#define VMCPU_TO_DEVINS(cpu) (&dist)
 #define PDMDEVINS_2_DATA(dev,Type) (dev)
 enum { GIC_INTR_GROUP_0=1, GIC_INTR_GROUP_1NS=2, GIC_INTR_GROUP_1S=4,
        GIC_INTID_RANGE_SPECIAL_NO_INTERRUPT=1023, VINF_SUCCESS=0 };
@@ -407,28 +591,63 @@ struct Cpu {
     bool irq=true,fiq=true;
 };
 using PVMCPUCC=Cpu*;
+Cpu dist;
 using PCGICCPU=const Cpu*;
 using PCGICDEV=const Cpu*;
 using PPDMDEVINS=Cpu*;
-struct GICINTR { uint32_t uIntId=1, fIntrGroupMask=2; uint8_t bPriority=3; };
+struct GICINTR { uint32_t uIntId=1023, fIntrGroupMask=0; uint8_t bPriority=255; uint16_t idxIntr=UINT16_MAX; };
+using PGICINTR=GICINTR*;
+using PCVMCPUCC=Cpu*;
+using PGICDEV=Cpu*;
+enum { GIC_IDLE_PRIORITY=255 };
+#define RT_BZERO(p,n) std::memset(p,0,n)
 unsigned scans=0;
-void gicReDistGetHighestPriorityPendingIntr(Cpu*,uint32_t,GICINTR*) { ++scans; }
-void gicDistGetHighestPriorityPendingIntr(const Cpu*,Cpu*,uint32_t,GICINTR*) { ++scans; }
-bool gicReDistIsSufficientPriority(PCGICCPU c,uint8_t p,bool){return p<c->bIntrPriorityMask;}
+bool local0=false, local1=true, shared=false;
+void gicReDistGetHighestPriorityPendingIntr(Cpu*,uint32_t group,GICINTR *out) {
+    ++scans;
+    *out=(group==1?local0:local1)?GICINTR{27,group,3,27}:GICINTR{};
+}
+void gicDistGetHighestPriorityPendingIntr(const Cpu*,Cpu*,uint32_t group,GICINTR *out) {
+    ++scans;
+    *out=shared?GICINTR{35,group,2,35}:GICINTR{};
+}
+bool gicReDistIsSufficientPriority(PCGICCPU c,uint8_t p,bool g0){return p<c->bIntrPriorityMask && (!g0 || p<3);}
 void gicUpdateInterruptFF(Cpu* c,bool irq,bool fiq){c->irq=irq;c->fiq=fiq;}
-""" + function(gic, "static VBOXSTRICTRC gicReDistUpdateIrqState(") + r"""
+""" + function(gic,"static uint32_t gicSetGroupEnable(") + function(gic,"static VBOXSTRICTRC gicReDistUpdateIrqState(") + \
+      function(gic,"static uint16_t gicGetHighestPriorityPendingIntr(") + r"""
 void check(){
     Cpu cpu;
+    for(unsigned mask=0; mask<4; ++mask)
+        for(unsigned bit:{1u,2u}){
+            assert(gicSetGroupEnable(mask,bit,true)==(mask|bit));
+            assert(gicSetGroupEnable(mask,bit,false)==(mask&~bit));
+        }
     gicReDistUpdateIrqState(&cpu);
     assert(!cpu.irq && !cpu.fiq && scans==0);
-    cpu.bIntrPriorityMask=7;
+    cpu.bIntrPriorityMask=7; local0=true;
     gicReDistUpdateIrqState(&cpu);
-    assert(cpu.irq && !cpu.fiq && scans==2);
-    cpu.bIntrPriorityMask=0;
+    assert(cpu.irq && !cpu.fiq && scans==3); // group 0 cannot preempt, group 1 can
+    shared=true;
     gicReDistUpdateIrqState(&cpu);
-    assert(!cpu.irq && !cpu.fiq && scans==2);
+    assert(cpu.irq && cpu.fiq);
+    assert(gicGetHighestPriorityPendingIntr(&cpu,2,nullptr)==35);
+    cpu.fIntrGroupMask=gicSetGroupEnable(cpu.fIntrGroupMask,1,false);
+    shared=false;
+    gicReDistUpdateIrqState(&cpu);
+    assert(cpu.irq && !cpu.fiq && gicGetHighestPriorityPendingIntr(&cpu,2,nullptr)==27);
+    assert(gicGetHighestPriorityPendingIntr(&cpu,1,nullptr)==1023);
+    dist.fIntrGroupMask=1; // PPI still pending, distributor suppresses group 1
+    gicReDistUpdateIrqState(&cpu);
+    assert(!cpu.irq && gicGetHighestPriorityPendingIntr(&cpu,2,nullptr)==1023);
+    dist.fIntrGroupMask=3;
+    gicReDistUpdateIrqState(&cpu);
+    assert(cpu.irq && gicGetHighestPriorityPendingIntr(&cpu,2,nullptr)==27);
+    cpu.bIntrPriorityMask=0; scans=0;
+    gicReDistUpdateIrqState(&cpu);
+    assert(!cpu.irq && !cpu.fiq && scans==0);
 }
 }
+#undef RT_BZERO
 namespace hv {
 using hv_return_t=int;
 using hv_vcpu_t=unsigned;
@@ -880,7 +1099,7 @@ void check(){
 }
 }
 int main(){
-    icc::check();history::check();halt::check();irq::check();pmr::check();hv::check();routing::check();display::check();vsync::check();gui::check();
+    icc::check();history::check();timerOwner::check();heartbeat::check();halt::check();irq::check();pmr::check();hv::check();routing::check();display::check();vsync::check();gui::check();
     std::puts("ICC, IRQ, direct source guard, VSync and concurrent GUI notifications passed");
 }
 """
@@ -889,6 +1108,11 @@ assert "VBoxWddmSlTerm(pDevExt)" in driver.split("Status = GaAdapterStart(pDevEx
 assert "DXGI_FORMAT const fmt = vmsvgaDXSurfaceFormat2Dxgi(pSurface->format);" in dx
 assert "dxScreenSourceCompatible(desc, texWidth, texHeight, fmt)" in dx
 assert "view.Format = fmt;" in dx
+if sys.argv[1:] == ["--check-only"]:
+    assert "if (nemDarwinRecheckActions(pVM, pVCpu, iLoop))" in nem
+    assert code.count("{") == code.count("}")
+    print("PASS: ARM, heartbeat and display source extraction only (no compiler or test execution)")
+    sys.exit(0)
 with tempfile.TemporaryDirectory() as work:
     path = Path(work) / "latency.cpp"
     path.write_text(code, encoding="utf-8")

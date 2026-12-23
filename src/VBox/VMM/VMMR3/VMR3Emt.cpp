@@ -591,7 +591,9 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
 #ifdef VBOX_VMM_TARGET_ARMV8
     /* Use a single time origin. Summing queue and block durations misses
      * time spent polling, spinning, or descheduled between those intervals. */
-    uint64_t const cNsVTimerInitial = TMCpuGetVTimerActivationNano(pVCpu);
+    uint64_t const cNsVTimerBudget = TMCpuGetVTimerActivationNano(pVCpu);
+    uint64_t const nsVTimerStart = pVCpu->nsVTimerSample ? pVCpu->nsVTimerSample : u64Now;
+    uint64_t const cNsVTimerInitial = vmR3HaltTimerLeft(cNsVTimerBudget, nsVTimerStart, u64Now);
 #endif
 
     /*
@@ -660,7 +662,15 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
             uint64_t const cNsBeforeWait = vmR3HaltTimerLeft(cNsVTimerInitial, u64Now, u64StartSchedHalt);
             if (!cNsBeforeWait)
                 break;
-            cNanoSecs = RT_MIN(cNanoSecs, cNsBeforeWait);
+            /* Account for time spent polling or descheduled before
+             * the wait, including when the guest vTimer is disabled. */
+            uint64_t const cNsPollLeft = vmR3HaltTimerLeft(u64NanoTS, u64EndTimers, u64StartSchedHalt);
+            if (!cNsPollLeft)
+                continue;
+            cNanoSecs = RT_MIN(cNanoSecs, RT_MIN(cNsBeforeWait, cNsPollLeft));
+            if (   VM_FF_IS_ANY_SET(pVM, VM_FF_EXTERNAL_HALTED_MASK)
+                || VMCPU_FF_IS_ANY_SET(pVCpu, fMask))
+                break;
 #endif
             rc = RTSemEventWaitEx(pUVCpu->vm.s.EventSemWait, RTSEMWAIT_FLAGS_RELATIVE | RTSEMWAIT_FLAGS_NANOSECS | RTSEMWAIT_FLAGS_NORESUME, cNanoSecs);
             uint64_t const cNsElapsedSchedHalt = RTTimeNanoTS() - u64StartSchedHalt;
@@ -714,7 +724,14 @@ static DECLCALLBACK(int) vmR3HaltMethod1Halt(PUVMCPU pUVCpu, const uint64_t fMas
     if (cNsVTimerInitial != UINT64_MAX)
     {
         /* An unrelated forced action is not a timer expiry. */
-        uint64_t const cNsLeft = vmR3HaltTimerLeft(cNsVTimerInitial, u64Now, RTTimeNanoTS());
+        uint64_t const nsEnd = RTTimeNanoTS();
+        uint64_t const cNsLeft = vmR3HaltTimerLeft(cNsVTimerInitial, u64Now, nsEnd);
+        pVCpu->nsVTimerSample = nsEnd;
+        uint64_t const cNsElapsed = nsEnd - nsVTimerStart;
+        if (   !cNsLeft && cNsElapsed >= cNsVTimerBudget
+            && cNsElapsed - cNsVTimerBudget >= UINT64_C(100000000))
+            LogRelMax(16, ("VMEmt: CPU%u late ARM vTimer by %RU64 ns (budget %RU64 ns)\n",
+                           pVCpu->idCpu, cNsElapsed - cNsVTimerBudget, cNsVTimerBudget));
         if (!cNsLeft)
             VMCPU_FF_SET(pVCpu, VMCPU_FF_VTIMER_ACTIVATED);
         TMCpuSetVTimerNextActivation(pVCpu, cNsLeft);

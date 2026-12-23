@@ -50,6 +50,7 @@
 #include <VBox/gic.h>
 #include "dtrace/VBoxVMM.h"
 
+#include <iprt/time.h>
 #include <iprt/armv8.h>
 #include <iprt/asm.h>
 #include <iprt/asm-arm.h>
@@ -1360,7 +1361,7 @@ static int nemR3DarwinStatisticsRegister(PVM pVM, VMCPUID idCpu, PNEMCPU pNemCpu
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpDataAbortToIem,"/NEM/CPU%u/Exit/Excp/DataAbort/ToIem", "Handled by IEM rather than via ISS info.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpSysInsn,       "/NEM/CPU%u/Exit/Excp/SysInsn",    "Exception - system register read/write.");
     NEM_REG_COUNTER(&pNemCpu->StatInterruptWritesSkipped, "/NEM/CPU%u/InterruptWritesSkipped", "Redundant IRQ/FIQ clears avoided.");
-    NEM_REG_COUNTER(&pNemCpu->StatBreakOnFFPre,          "/NEM/CPU%u/TimerBeforeEntry",   "Guest entries avoided to service a due timer.");
+    NEM_REG_COUNTER(&pNemCpu->StatBreakOnFFPre,          "/NEM/CPU%u/TimerBeforeEntry",   "Guest entries avoided for pending timers or forced actions.");
     NEM_REG_COUNTER(&pNemCpu->StatExitIccPartial,         "/NEM/CPU%u/Exit/IccPartial",      "ICC exits using selective register sync.");
     NEM_REG_COUNTER(&pNemCpu->StatExitIccGprSkipped,      "/NEM/CPU%u/Exit/IccGprSkipped",   "General registers omitted from ICC imports.");
     NEM_REG_COUNTER(&pNemCpu->StatExitExcpHvcSmcInsn,    "/NEM/CPU%u/Exit/Excp/HvcSmcInsn", "Exception - HVC/SMC instruction encountered.");
@@ -2457,11 +2458,21 @@ nemR3DarwinHandleExitExceptionTrappedHvcInsn(PVM pVM, PVMCPU pVCpu, uint32_t uIs
  * @param   pVM             The cross context VM structure.
  * @param   pVCpu           The cross context virtual CPU structure of the
  *                          calling EMT.
+ * @param   uIss            Trapped WFx syndrome, including TI[1:0].
  * @param   fInsn32Bit      Instruction size, set if 32-bit, clear if 16-bit.
  */
-static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(PVM pVM, PVMCPU pVCpu, bool fInsn32Bit)
+static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(PVM pVM, PVMCPU pVCpu, uint32_t uIss, bool fInsn32Bit)
 {
     STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatExitExcpWfxInsn);
+
+    /* Only plain WFI can wait solely for an interrupt. SEV need not
+     * cause a host exit, and WFxT has a separate register deadline.
+     * Complete those hints immediately rather than sleeping past it. */
+    if (uIss & 3)
+    {
+        pVCpu->cpum.GstCtx.Pc.u64 += fInsn32Bit ? sizeof(uint32_t) : sizeof(uint16_t);
+        return VINF_SUCCESS;
+    }
 
     /* No need to halt if there is an interrupt pending already. */
     if (VMCPU_FF_IS_ANY_SET(pVCpu, (VMCPU_FF_INTERRUPT_IRQ | VMCPU_FF_INTERRUPT_FIQ)))
@@ -2475,6 +2486,7 @@ static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(PVM pVM, PVMCPU pVC
     if (   (pVCpu->cpum.GstCtx.CntvCtlEl0 & ARMV8_CNTV_CTL_EL0_AARCH64_ENABLE)
         && !(pVCpu->cpum.GstCtx.CntvCtlEl0 & ARMV8_CNTV_CTL_EL0_AARCH64_IMASK))
     {
+        uint64_t const nsSample = RTTimeNanoTS();
         uint64_t cTicksVTimer = mach_absolute_time() - pVM->nem.s.u64VTimerOff;
 
         /* Check whether it expired and start executing guest code. */
@@ -2490,6 +2502,7 @@ static VBOXSTRICTRC nemR3DarwinHandleExitExceptionTrappedWfx(PVM pVM, PVMCPU pVC
         uint64_t cNanoSecsVTimerToExpire = ASMMultU64ByU32DivByU32(cTicksVTimerToExpire, RT_NS_1SEC, (uint32_t)pVM->nem.s.u64CntFrqHz);
         LogFlowFunc(("Set vTimer activation to cNanoSecsVTimerToExpire=%#RX64 (CntvCValEl0=%#RX64, u64VTimerOff=%#RX64 cTicksVTimer=%#RX64 u64CntFrqHz=%#RX64)\n",
                      cNanoSecsVTimerToExpire, pVCpu->cpum.GstCtx.CntvCValEl0, pVM->nem.s.u64VTimerOff, cTicksVTimer, pVM->nem.s.u64CntFrqHz));
+        pVCpu->nsVTimerSample = nsSample;
         TMCpuSetVTimerNextActivation(pVCpu, cNanoSecsVTimerToExpire);
     }
     else
@@ -2531,7 +2544,7 @@ static VBOXSTRICTRC nemR3DarwinHandleExitException(PVM pVM, PVMCPU pVCpu, const 
         case ARMV8_ESR_EL2_EC_AARCH64_SMC_INSN:
             return nemR3DarwinHandleExitExceptionTrappedHvcInsn(pVM, pVCpu, uIss, uTscExit, true);
         case ARMV8_ESR_EL2_EC_TRAPPED_WFX:
-            return nemR3DarwinHandleExitExceptionTrappedWfx(pVM, pVCpu, fInsn32Bit);
+            return nemR3DarwinHandleExitExceptionTrappedWfx(pVM, pVCpu, uIss, fInsn32Bit);
         case ARMV8_ESR_EL2_EC_AARCH64_BRK_INSN:
         {
             STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatExitExcpBrkInsn);
@@ -2840,6 +2853,17 @@ static bool nemDarwinTimerBeforeEntry(PVM pVM, PVMCPU pVCpu)
     return fYield;
 }
 
+/* A poke racing an exception can arrive outside hv_vcpu_run. Recheck in
+ * long chains of handled exits even when no cancel exit was reported.
+ * IRQ/FIQ are injected by PreRunGuest on each iteration. */
+static bool nemDarwinRecheckActions(PVM pVM, PVMCPU pVCpu, unsigned iLoop)
+{
+    return    iLoop && !(iLoop & 255)
+           && (   VMCPU_FF_IS_ANY_SET(pVCpu, VMCPU_FF_REQUEST | VMCPU_FF_DBGF | VMCPU_FF_VTIMER_ACTIVATED)
+               || VM_FF_IS_ANY_SET(pVM, VM_FF_REQUEST | VM_FF_EMT_RENDEZVOUS | VM_FF_CHECK_VM_STATE)
+               || nemDarwinTimerBeforeEntry(pVM, pVCpu));
+}
+
 
 /**
  * The normal runloop (no debugging features enabled).
@@ -2868,6 +2892,11 @@ static VBOXSTRICTRC nemR3DarwinRunGuestNormal(PVM pVM, PVMCPU pVCpu)
     NEMDARWINIRQSTATE * const pIrqState = pVM->nem.s.fSoftwareGic && !pVM->nem.s.fEl2Enabled ? &IrqState : NULL;
     for (unsigned iLoop = 0;; iLoop++)
     {
+        if (nemDarwinRecheckActions(pVM, pVCpu, iLoop))
+        {
+            STAM_REL_COUNTER_INC(&pVCpu->nem.s.StatBreakOnFFPre);
+            break;
+        }
         rcStrict = nemR3DarwinPreRunGuest(pVM, pVCpu, false /* fSingleStepping */, pIrqState);
         if (rcStrict != VINF_SUCCESS)
             break;
@@ -3552,6 +3581,8 @@ VMM_INT_DECL(int) NEMHCResumeCpuTickOnAll(PVMCC pVM, PVMCPUCC pVCpu, uint64_t uP
     {
         PVMCPUCC pVCpuDst = pVM->apCpusR3[idCpu];
         pVCpuDst->nem.s.fVTimerOffUpdate = true;
+        /* Paused host time does not count toward a guest timer. */
+        pVCpuDst->nsVTimerSample = 0;
     }
 
     return VINF_SUCCESS;

@@ -604,13 +604,14 @@ static int vmmDevReqHandler_GuestHeartbeat(PPDMDEVINS pDevIns, PVMMDEV pThis)
     if (pThis->fHeartbeatActive)
     {
         uint64_t const nsNowTS = PDMDevHlpTimerGetNano(pDevIns, pThis->hFlatlinedTimer);
-        if (!pThis->fFlatlined)
-        { /* likely */ }
-        else
+        uint64_t const cNsGap = nsNowTS >= pThis->nsLastHeartbeatTS ? nsNowTS - pThis->nsLastHeartbeatTS : 0;
+        if (pThis->fFlatlined)
         {
-            LogRel(("VMMDev: GuestHeartBeat: Guest is alive (gone %'llu ns)\n", nsNowTS - pThis->nsLastHeartbeatTS));
+            LogRel(("VMMDev: GuestHeartBeat: Guest is alive (gone %'llu ns)\n", cNsGap));
             ASMAtomicWriteBool(&pThis->fFlatlined, false);
         }
+        else if (cNsGap >= pThis->cNsHeartbeatTimeout)
+            LogRelMax(32, ("VMMDev: GuestHeartBeat: late heartbeat before watchdog dispatch (gap %RU64 ns)\n", cNsGap));
         ASMAtomicWriteU64(&pThis->nsLastHeartbeatTS, nsNowTS);
 
         /* Postpone (or restart if we missed a beat) the timeout timer. */
@@ -625,21 +626,28 @@ static int vmmDevReqHandler_GuestHeartbeat(PPDMDEVINS pDevIns, PVMMDEV pThis)
 /**
  * Timer that fires when where have been no heartbeats for a given time.
  *
- * @remarks Does not take the VMMDev critsect.
+ * @remarks Called under the same VMMDev critical section as guest requests.
  */
 static DECLCALLBACK(void) vmmDevHeartbeatFlatlinedTimer(PPDMDEVINS pDevIns, TMTIMERHANDLE hTimer, void *pvUser)
 {
     PVMMDEV pThis = (PVMMDEV)pvUser;
     Assert(hTimer == pThis->hFlatlinedTimer);
-    if (pThis->fHeartbeatActive)
+    if (pThis->fHeartbeatActive && !pThis->fFlatlined)
     {
-        uint64_t cNsElapsed = PDMDevHlpTimerGetNano(pDevIns, hTimer) - pThis->nsLastHeartbeatTS;
-        if (   !pThis->fFlatlined
-            && cNsElapsed >= pThis->cNsHeartbeatInterval)
+        uint64_t const nsNow = PDMDevHlpTimerGetNano(pDevIns, hTimer);
+        uint64_t const cNsElapsed = nsNow >= pThis->nsLastHeartbeatTS ? nsNow - pThis->nsLastHeartbeatTS : 0;
+        if (cNsElapsed >= pThis->cNsHeartbeatTimeout)
         {
-            LogRel(("VMMDev: vmmDevHeartbeatFlatlinedTimer: Guest seems to be unresponsive. Last heartbeat received %RU64 seconds ago\n",
-                    cNsElapsed / RT_NS_1SEC));
+            LogRel(("VMMDev: vmmDevHeartbeatFlatlinedTimer: Guest seems to be unresponsive. Last heartbeat received %RU64 ns ago\n",
+                    cNsElapsed));
             ASMAtomicWriteBool(&pThis->fFlatlined, true);
+        }
+        else
+        {
+            /* An old expiry may have been dispatched just as a new beat arrived. */
+            int const rc = PDMDevHlpTimerSetNano(pDevIns, hTimer, pThis->cNsHeartbeatTimeout - cNsElapsed);
+            if (RT_FAILURE(rc))
+                LogRelMax(8, ("VMMDev: Heartbeat watchdog rearm failed: %Rrc\n", rc));
         }
     }
 }
@@ -663,7 +671,6 @@ static int vmmDevReqHandler_HeartbeatConfigure(PPDMDEVINS pDevIns, PVMMDEV pThis
 
     if (pReq->fEnabled != pThis->fHeartbeatActive)
     {
-        ASMAtomicWriteBool(&pThis->fHeartbeatActive, pReq->fEnabled);
         if (pReq->fEnabled)
         {
             /*
@@ -683,6 +690,11 @@ static int vmmDevReqHandler_HeartbeatConfigure(PPDMDEVINS pDevIns, PVMMDEV pThis
              */
             rc = PDMDevHlpTimerStop(pDevIns, pThis->hFlatlinedTimer);
             LogRel(("VMMDev: Heartbeat checking timer has been stopped (rc=%Rrc)\n", rc));
+        }
+        if (RT_SUCCESS(rc))
+        {
+            ASMAtomicWriteBool(&pThis->fFlatlined, false);
+            ASMAtomicWriteBool(&pThis->fHeartbeatActive, pReq->fEnabled);
         }
     }
     else
@@ -4696,13 +4708,13 @@ static DECLCALLBACK(void) vmmdevReset(PPDMDEVINS pDevIns)
 #endif
 
     /*
-     * Deactive heartbeat.
+     * Deactivate heartbeat on reset.
      */
     if (pThis->fHeartbeatActive)
     {
         PDMDevHlpTimerStop(pDevIns, pThis->hFlatlinedTimer);
         pThis->fFlatlined       = false;
-        pThis->fHeartbeatActive = true;
+        pThis->fHeartbeatActive = false;
     }
 
     /*
@@ -5007,19 +5019,20 @@ static DECLCALLBACK(int) vmmdevConstruct(PPDMDEVINS pDevIns, int iInstance, PCFG
     if (RT_FAILURE(rc))
         return PDMDEV_SET_ERROR(pDevIns, rc,
                                 N_("Configuration error: Failed querying \"HeartbeatInterval\" as a 64-bit unsigned integer"));
-    if (pThis->cNsHeartbeatInterval < RT_NS_100MS / 2)
-        return PDMDEV_SET_ERROR(pDevIns, rc,
-                                N_("Configuration error: Heartbeat interval \"HeartbeatInterval\" too small"));
+    if (pThis->cNsHeartbeatInterval < RT_NS_100MS / 2 || pThis->cNsHeartbeatInterval > UINT64_MAX / 2)
+        return PDMDEV_SET_ERROR(pDevIns, VERR_INVALID_PARAMETER,
+                                N_("Configuration error: Heartbeat interval \"HeartbeatInterval\" out of range"));
 
     rc = pHlp->pfnCFGMQueryU64Def(pCfg, "HeartbeatTimeout", &pThis->cNsHeartbeatTimeout, pThis->cNsHeartbeatInterval * 2);
     if (RT_FAILURE(rc))
         return PDMDEV_SET_ERROR(pDevIns, rc,
                                 N_("Configuration error: Failed querying \"HeartbeatTimeout\" as a 64-bit unsigned integer"));
-    if (pThis->cNsHeartbeatTimeout < RT_NS_100MS)
-        return PDMDEV_SET_ERROR(pDevIns, rc, N_("Configuration error: Heartbeat timeout \"HeartbeatTimeout\" too small"));
+    if (pThis->cNsHeartbeatTimeout < RT_NS_100MS || pThis->cNsHeartbeatTimeout > INT64_MAX)
+        return PDMDEV_SET_ERROR(pDevIns, VERR_INVALID_PARAMETER,
+                                N_("Configuration error: Heartbeat timeout \"HeartbeatTimeout\" out of range"));
     if (pThis->cNsHeartbeatTimeout <= pThis->cNsHeartbeatInterval + RT_NS_10MS)
-        return PDMDevHlpVMSetError(pDevIns, rc, RT_SRC_POS,
-                                   N_("Configuration error: Heartbeat timeout \"HeartbeatTimeout\" value (%'ull ns) is too close to the interval (%'ull ns)"),
+        return PDMDevHlpVMSetError(pDevIns, VERR_INVALID_PARAMETER, RT_SRC_POS,
+                                   N_("Configuration error: Heartbeat timeout \"HeartbeatTimeout\" value (%'RU64 ns) is too close to the interval (%'RU64 ns)"),
                                    pThis->cNsHeartbeatTimeout, pThis->cNsHeartbeatInterval);
 
     /* On everthing els than x86 we have to offer the MMIO interface because port I/O is either not available or emulated through MMIO anyway. */
@@ -5282,6 +5295,9 @@ static DECLCALLBACK(int) vmmdevConstruct(PPDMDEVINS pDevIns, int iInstance, PCFG
      */
     rc = PDMDevHlpTimerCreate(pDevIns, TMCLOCK_VIRTUAL, vmmDevHeartbeatFlatlinedTimer, pThis,
                               TMTIMER_FLAGS_NO_CRIT_SECT | TMTIMER_FLAGS_RING0, "Heartbeat flatlined", &pThis->hFlatlinedTimer);
+    AssertRCReturn(rc, rc);
+    /* Serialize timeout decisions with the request path, including reconfiguration. */
+    rc = PDMDevHlpTimerSetCritSect(pDevIns, pThis->hFlatlinedTimer, &pThis->CritSect);
     AssertRCReturn(rc, rc);
 
 #ifdef VBOX_WITH_HGCM

@@ -166,6 +166,7 @@ static struct tcpcb *tcp_timers(register struct tcpcb *tp, int timer)
                  * We tried our best, now the connection must die!
                  */
                 tp->t_rxtshift = TCP_MAXRXTSHIFT;
+                slirp_tcp_event(tp->t_socket, "retransmit-timeout", tp->t_softerror, false);
                 tp = tcp_drop(tp, tp->t_softerror);
                 /* tp->t_softerror : ETIMEDOUT); */ /* XXX */
                 return (tp); /* XXX */
@@ -275,6 +276,8 @@ static struct tcpcb *tcp_timers(register struct tcpcb *tp, int timer)
         break;
 
     dropit:
+        slirp_tcp_event(tp->t_socket, tp->t_state < TCPS_ESTABLISHED
+                        ? "handshake-timeout" : "keepalive-timeout", 0, false);
         tp = tcp_drop(tp, 0);
         break;
     }

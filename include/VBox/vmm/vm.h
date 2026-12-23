@@ -146,8 +146,10 @@ typedef struct VMCPU
      *       and I'm not sure yet whether this will remain in this form anyway.
      */
     uint64_t                cNsVTimerActivate;
+    /** EMT only. Host time at which the remaining ARM timer budget was sampled (zero if unknown). */
+    uint64_t                nsVTimerSample;
     /** Padding up to 64 bytes. */
-    uint8_t                 abAlignment0[64 - 12 - 8 - 4];
+    uint8_t                 abAlignment0[64 - 12 - 8 - 8 - 4];
 #else
     /** Padding up to 64 bytes. */
     uint8_t                 abAlignment0[64 - 12];
