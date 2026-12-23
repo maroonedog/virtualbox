@@ -29,6 +29,20 @@ def header(machine):
     return b'MZ' + bytes(58) + (64).to_bytes(4, 'little') + b'PE\0\0' + machine.to_bytes(2, 'little')
 
 
+class KernelLinkTest(unittest.TestCase):
+    def test_arm64_interlocked_runtime(self):
+        # MSVC can emit out-of-line _Interlocked calls in RuntimeGuestR0.
+        # Both native drivers link with -NoD and need the ARM64 kernel CRT.
+        for target, directory in [('VBoxGuest', 'common/VBoxGuest'), ('VBoxWddm', 'win/Graphics/Video/mp')]:
+            with self.subTest(target=target):
+                text = (ADDITIONS / directory / 'Makefile.kmk').read_text(encoding='utf-8')
+                lines = text.replace('\\\n', ' ').splitlines()
+                libs = [word for line in lines if re.match(r'^\s*' + target + r'_LIBS\.arm64\s*\+?=', line)
+                        for word in line.partition('#')[0].split()]
+                self.assertIn('$(PATH_SDK_$(VBOX_WINDDK_GST)_LIB.$(KBUILD_TARGET_ARCH))/libcntpr.lib', libs)
+                self.assertTrue(any(lib.endswith('/BufferOverflowFastFailK.lib') for lib in libs))
+
+
 class PackageTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='GA staging ')

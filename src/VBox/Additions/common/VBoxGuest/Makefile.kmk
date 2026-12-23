@@ -108,7 +108,9 @@ if defined(VBOX_WITH_ADDITION_DRIVERS) && "$(intersects $(KBUILD_TARGET), darwin
     VBoxGuest_LIBS       = \
     	$(PATH_SDK_$(VBOX_WINDDK_GST)_LIB)/ntoskrnl.lib \
     	$(PATH_SDK_$(VBOX_WINDDK_GST)_LIB)/hal.lib
+    # Resolve out-of-line _Interlocked calls from RuntimeGuestR0 on ARM64, as for VBoxWddm.
     VBoxGuest_LIBS.arm64 += \
+        $(PATH_SDK_$(VBOX_WINDDK_GST)_LIB.$(KBUILD_TARGET_ARCH))/libcntpr.lib \
     	$(PATH_SDK_$(VBOX_WINDDK_GST)_LIB)/BufferOverflowFastFailK.lib
    endif
    VBoxGuest_USES.win += vboximportchecker
