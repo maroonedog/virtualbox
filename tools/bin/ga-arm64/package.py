@@ -56,6 +56,15 @@ def check_inf(path, signed):
             or not matches(r'^AddService\s*=\s*' + name + r'\s*,')
             or not matches(r'^ServiceBinary\s*=\s*%12%\\' + name + r'\.sys$')):
         raise ValueError(f'Unexpected ARM64 driver registration: {path}')
+    if name == 'VBoxGuest':
+        # Inf2Cat treats every line in the Models section as a device.
+        # CopyFiles and AddReg belong to the referenced DDInstall section.
+        models = matches(r'^\[VBoxGuestModels\.NTARM64\]\n([^\[]+)')
+        if (not matches(r'^\[Manufacturer\]\n%ORACLE%\s*=\s*VBoxGuestModels\s*,\s*NTARM64$')
+                or len(models) != 1
+                or not re.fullmatch(r'%VBoxGuest_DeviceDesc%\s*=\s*VBoxGuest\s*,\s*PCI\\VEN_80EE&DEV_CAFE',
+                                    models[0].strip(), re.I)):
+            raise ValueError(f'Invalid ARM64 Guest Models section: {path}')
     sources = matches(r'^\[SourceDisksFiles\]\n([^\[]+)')
     if len(sources) != 1 or {line.split('=', 1)[0].strip() for line in sources[0].splitlines()} != set(binaries):
         raise ValueError(f'Unexpected driver dependencies: {path}')

@@ -142,6 +142,21 @@ class PackageTest(unittest.TestCase):
                         package.validate(self.source)
             file.write_bytes(data)
 
+    def test_guest_models_separate_from_install(self):
+        path = self.source / 'Guest/VBoxGuest.inf'
+        text = path.read_text('ascii')
+        # A merged Models/DDInstall section used to pass validation and
+        # produced three Inf2Cat warnings (22.9.3) during test signing.
+        self.assertIn('[VBoxGuestModels.NTARM64]', text)
+        self.assertIn('[VBoxGuest.NTARM64]', text)
+        package.validate(self.source)
+        for bad in (text.replace('[VBoxGuest.NTARM64]', '').replace('VBoxGuestModels', 'VBoxGuest'),
+                    text.replace('[VBoxGuest.NTARM64]', 'CopyFiles=VBoxGuest_CopyFiles\n[VBoxGuest.NTARM64]'),
+                    text.replace('%ORACLE%=VBoxGuestModels,', '%ORACLE%=VBoxGuest,')):
+            path.write_text(bad, 'ascii')
+            with self.assertRaisesRegex(ValueError, 'Models section'):
+                package.validate(self.source)
+
     def test_wrong_inf(self):
         file = self.source / 'Guest/VBoxGuest.inf'
         text = file.read_text('ascii')
