@@ -70,7 +70,7 @@ jobs:
         env:
           VBOX_DISPLAY_REFERENCE: reference
         run: bash tools/bin/ci-darwin-arm64.sh
-      - name: Cross-compile Windows ARM64 WDDM drivers
+      - name: Cross-compile Windows ARM64 VBoxGuest and WDDM packages
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./tools/bin/ci-windows-arm64.ps1
@@ -87,6 +87,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: VirtualBox-7.2.22-${{ runner.os }}-arm64-development
-          path: build-results/*
+          path: build-results/
           retention-days: 7
           if-no-files-found: error

@@ -2,12 +2,15 @@
 rem SPDX-License-Identifier: GPL-3.0-only
 setlocal EnableExtensions DisableDelayedExpansion
 set "ERRORLEVEL="
+set "Standalone=1"
+if /i "%~1"=="/after-install" set "Standalone=0"
 cd /d "%~dp0" || exit /b 1
 set "SystemBin=%SystemRoot%\System32"
 if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "SystemBin=%SystemRoot%\Sysnative"
 "%SystemBin%\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command ^
   "$ErrorActionPreference='Stop';" ^
   "if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw 'Requires native Windows ARM64.' };" ^
+  "if ($env:Standalone -eq '1' -and [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\maroonedog.VBoxGuestTestPending')) { throw 'PENDING: Restart Windows and run 03-Verify.cmd again.' };" ^
   "$devices=@(Get-PnpDevice -PresentOnly -Class Display | Where-Object InstanceId -like 'PCI\VEN_80EE&DEV_BEEF*');" ^
   "if ($devices.Count -ne 1) { throw ('Expected one VBoxSVGA display device. Found: '+$devices.Count) };" ^
   "$d=$devices[0];" ^
@@ -57,8 +60,6 @@ if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "Sys
   "};" ^
   "Write-Host ('AdapterString: '+$r.'HardwareInformation.AdapterString');" ^
   "if ($r.'HardwareInformation.AdapterString' -ne 'VirtualBox Graphics Adapter (WDDM)' -or $r.'HardwareInformation.ChipType' -ne 'VirtualBox Graphics Adapter' -or $r.'HardwareInformation.DacType' -ne 'Virtual') { throw 'Wrong display hardware information.' };" ^
-  "$base=Get-CimInstance Win32_SystemDriver -Filter 'Name=''VBoxGuest''' -OperationTimeoutSec 20;" ^
-  "if (!$base -or $base.State -ne 'Running' -or $base.StartMode -eq 'Disabled') { throw 'Base Guest Additions service VBoxGuest is missing, disabled or stopped.' };" ^
   "Write-Host 'Display driver and files match. Checking certificate and catalog...';" ^
   "$c=Get-PfxCertificate -FilePath .\TestOnly.cer;" ^
   "if (!$c.Thumbprint) { throw 'Cannot read CD certificate.' };" ^
@@ -72,8 +73,12 @@ if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "Sys
   "if ($sig.Status -ne 'Valid') { throw ('Catalog rejected: '+$sig.StatusMessage) };" ^
   "if ($sig.SignerCertificate.Thumbprint -ne $c.Thumbprint) { throw 'Catalog signer differs from TestOnly.cer.' };"
 set "verifyRC=%errorlevel%"
+if not "%verifyRC%"=="0" goto result
+call .\Check-Guest.cmd /active
+set "verifyRC=%errorlevel%"
+:result
 if not "%verifyRC%"=="0" echo NOT VERIFIED. Check the selected driver and Windows\INF\setupapi.dev.log.
 if /i "%~1"=="/after-install" exit /b %verifyRC%
-if "%verifyRC%"=="0" echo PASS: Active INF, service, hardware information, driver registration and 11 files match this CD.
+if "%verifyRC%"=="0" echo PASS: VBoxGuest and VBoxWddm active INFs, services, registration and 14 binaries match this CD.
 pause
 exit /b %verifyRC%

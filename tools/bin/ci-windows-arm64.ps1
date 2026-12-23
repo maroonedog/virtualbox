@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Build the Windows on Arm WDDM graphics targets in a fresh runner workspace.
+# Build the Windows on Arm Guest Additions device and graphics packages.
 $ErrorActionPreference = 'Stop'
 $root = (Get-Location).Path
 if ($root.Contains(' ') -or (Test-Path AutoConfig.kmk) -or (Test-Path LocalConfig.kmk)) {
@@ -76,10 +76,12 @@ function Save-DriverBinary([string]$name, [string]$dest, [switch]$Wow64) {
     if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne $machine) {
         throw ("Expected PE machine 0x{0:x} for {1}" -f $machine, $name)
     }
-    Copy-Item $file.FullName $dest
+    Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $dest $name)
 }
 
 # Check the CD entry points without elevating, installing a driver or changing trust.
+& python.exe -B tools\bin\ga-arm64\test_package.py
+if ($LASTEXITCODE -ne 0) { throw 'Guest Additions packaging regression tests failed' }
 & python.exe -B tools\bin\ga-arm64\test_install.py
 if ($LASTEXITCODE -ne 0) { throw 'Guest Additions installer regression tests failed' }
 
@@ -93,6 +95,18 @@ if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $installer -PathType Leaf))
     & kmk.exe @options -pn $installer 2>&1 | Select-String 'VBoxDrvInst(Guest)?(\.exe)?:|^VBoxDrvInstGuest_0_|^PATH_STAGE_BIN ' | Select-Object -First 30
     throw 'ARM64 driver installer build failed'
 }
+
+# VBoxGuest.inf also installs VBoxControl.exe and VBoxTray.exe in System32.
+# Collect all three from the ARM64 tree before switching to WOW64 targets.
+& kmk.exe @options VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxGuest VBoxGuest-inf VBoxControl VBoxTray
+if ($LASTEXITCODE -ne 0) { throw "VBoxGuest package build failed ($LASTEXITCODE)" }
+$null = New-Item -ItemType Directory -Path build-results\Guest
+foreach ($name in 'VBoxGuest.sys','VBoxControl.exe','VBoxTray.exe') {
+    Save-DriverBinary $name 'build-results\Guest'
+}
+$guestInf = Get-ChildItem 'out\win.arm64\release' -Recurse -Filter VBoxGuest.inf -File | Select-Object -First 1
+if (!$guestInf) { throw 'Missing generated VBoxGuest.inf' }
+Copy-Item -LiteralPath $guestInf.FullName -Destination build-results\Guest
 
 # Build the modified driver targets. Keep their output separate from a complete package.
 & kmk.exe @options VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxWddm VBoxDispD3D VBoxDX VBoxWddm-inf
@@ -124,16 +138,16 @@ foreach ($target in $wowTargets) {
 }
 & kmk.exe @options @mesaOptions VBOX_WDDM_ARM64_PACKAGE_X86=1 VBoxNine VBoxSVGA VBoxGL
 if ($LASTEXITCODE -ne 0) { throw "Mesa build failed ($LASTEXITCODE)" }
-$null = New-Item -ItemType Directory -Force build-results
-Copy-Item verified-components\* build-results
+$null = New-Item -ItemType Directory -Path build-results\Wddm
+Copy-Item verified-components\* build-results\Wddm
 Save-DriverBinary 'VBoxDrvInst.exe' 'build-results'
 foreach ($name in 'VBoxNine.dll','VBoxSVGA.dll','VBoxGL.dll') {
-    Save-DriverBinary $name 'build-results'
+    Save-DriverBinary $name 'build-results\Wddm'
 }
 $inf = Get-ChildItem 'out\win.arm64\release' -Recurse -Filter VBoxWddm.inf -File | Select-Object -First 1
 if (!$inf) { throw 'Missing generated VBoxWddm.inf' }
-Copy-Item $inf.FullName build-results
-$driverInf = Get-Content build-results\VBoxWddm.inf -Raw
+Copy-Item $inf.FullName build-results\Wddm
+$driverInf = Get-Content build-results\Wddm\VBoxWddm.inf -Raw
 # D3D version slots share VBoxDX, but the installed driver inventory lists each DLL once.
 foreach ($key in 'InstalledDisplayDrivers','UserModeDriverName','UserModeDriverNameWow') {
     if ([regex]::Matches($driverInf, "(?im)^HKR,,\s*$key,").Count -ne 1) {
@@ -154,4 +168,8 @@ foreach ($target in $wowTargets) {
         throw "Missing copy or source entry for $target"
     }
 }
-Get-FileHash build-results\* -Algorithm SHA256
+$revision = $env:GITHUB_SHA
+if (!$revision) { $revision = git rev-parse HEAD }
+& python.exe -B tools\bin\ga-arm64\package.py build-record build-results --commit $revision
+if ($LASTEXITCODE -ne 0) { throw 'Incomplete or inconsistent ARM64 Guest Additions artifact' }
+Get-FileHash build-results\build-files.json -Algorithm SHA256 | Select-Object -ExpandProperty Hash
